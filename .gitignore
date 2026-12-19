@@ -1,8 +1,20 @@
+# Python
 __pycache__/
 *.pyc
 *.pyo
+*.pyd
+
+# Data and state
 data/
 state/
+logs/
 *.log
-*.lock
+
+# Misc
+.misc/
+codebase.txt
 .freebuff/
+
+# OS
+.DS_Store
+Thumbs.db

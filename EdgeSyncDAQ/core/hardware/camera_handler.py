@@ -287,9 +287,7 @@ class CameraHandler:
 
     def get_synced_ts(self, cam_ns):
 
-        avg = self.offset_avg.mean()
-
-        return (cam_ns + avg) / 1e9
+        return (cam_ns + self.offset_avg.mean_ns()) / 1e9
 
 
     #---------------------------------------------------------

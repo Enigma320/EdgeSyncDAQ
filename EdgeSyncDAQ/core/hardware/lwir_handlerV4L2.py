@@ -62,9 +62,15 @@ class LwirCameraHandler:
         # exactly which format the LWIR device requires.
         self.capture.__enter__()
 
+        # Query the format once; do not call ioctl on every frame.
+        self._format = self.camera.get_format(BufferType.VIDEO_CAPTURE)
+        self._width = int(self._format.width)
+        self._height = int(self._format.height)
+        self._pixelformat = str(self._format.pixelformat)
+
         logger.info(
             "LWIR V4L2 format: %s",
-            self.camera.get_format(BufferType.VIDEO_CAPTURE),
+            self._format,
         )
 
         self.calibrate_offset(calibration_frames)
@@ -151,11 +157,9 @@ class LwirCameraHandler:
         The exact conversion depends on the negotiated pixel format.
         """
 
-        fmt = self.camera.get_format(BufferType.VIDEO_CAPTURE)
-        width = int(fmt.width)
-        height = int(fmt.height)
-
-        pixelformat = str(fmt.pixelformat)
+        width = self._width
+        height = self._height
+        pixelformat = self._pixelformat
 
         data = frame.data
 
@@ -234,11 +238,15 @@ class LwirCameraHandler:
         )
 
         counter = 0
+        attempts = 0
+        max_attempts = max(n * 10, 50)
 
-        while counter < n:
+        while counter < n and attempts < max_attempts:
+            attempts += 1
             ret, _ = self.read()
 
             if not ret:
+                time.sleep(0.01)
                 continue
 
             cam_ns = self.last_timestamp_ns
@@ -252,6 +260,13 @@ class LwirCameraHandler:
             if sleep_time:
                 time.sleep(sleep_time)
 
+        if counter < n:
+            logger.warning(
+                "[thermalCamera] V4L2 calibration ended after %d/%d frames",
+                counter,
+                n,
+            )
+
         logger.info(
             "[thermalCamera] V4L2 timestamp calibration finished; "
             "offset_avg=%s",
@@ -263,8 +278,7 @@ class LwirCameraHandler:
     # ------------------------------------------------------------------
 
     def get_synced_ts(self, cam_ns):
-        avg = self.offset_avg.mean()
-        return (cam_ns + avg) / 1e9
+        return (cam_ns + self.offset_avg.mean_ns()) / 1e9
 
     # ------------------------------------------------------------------
     # Cleanup

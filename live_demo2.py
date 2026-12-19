@@ -3,6 +3,7 @@ import time
 import csv
 import cv2
 import matplotlib.pyplot as plt
+from collections import deque
 
 DATA_DIR = "data"
 # IMU_CSV = os.path.join(DATA_DIR, "imu.csv")
@@ -16,6 +17,7 @@ IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".bmp")
 last_file = None
 current_folder = None
 last_imu_update = 0
+IMU_CSV = None
 
 # --------------------------------------------------
 # IMU column detection
@@ -37,82 +39,121 @@ def find_column(headers, candidates):
     return None
 
 
+# Incremental reader state: only new lines are parsed on each call.
+_imu_state = {
+    "path": None,
+    "offset": 0,
+    "columns": None,
+    "data": None,
+}
+
+
+def _reset_imu_state(path):
+    _imu_state["path"] = path
+    _imu_state["offset"] = 0
+    _imu_state["columns"] = None
+    _imu_state["data"] = None
+
+
+def _parse_imu_columns(headers):
+    names = {
+        "ax": find_column(headers, ["ax", "accx", "accelerationx"]),
+        "ay": find_column(headers, ["ay", "accy", "accelerationy"]),
+        "az": find_column(headers, ["az", "accz", "accelerationz"]),
+        "gx": find_column(headers, ["gx", "gyrox", "gyroscopex"]),
+        "gy": find_column(headers, ["gy", "gyroy", "gyroscopey"]),
+        "gz": find_column(headers, ["gz", "gyroz", "gyroscopez"]),
+        "time": find_column(
+            headers,
+            ["time", "timestamp", "ts", "timestampns"]
+        )
+    }
+
+    required = ["ax", "ay", "az", "gx", "gy", "gz"]
+
+    if not all(names[k] for k in required):
+        print("IMU CSV columns not recognized:", headers)
+        return None
+
+    columns = {
+        key: (headers.index(col) if col is not None else None)
+        for key, col in names.items()
+    }
+    return columns
+
+
 def read_imu_data(IMU_CSV):
-    # IMU_CSV = os.path.join(DATA_DIR, "imu.csv")
     if not os.path.exists(IMU_CSV):
         return None
     try:
+        size = os.path.getsize(IMU_CSV)
+        if _imu_state["path"] != IMU_CSV or size < _imu_state["offset"]:
+            _reset_imu_state(IMU_CSV)
+
         with open(IMU_CSV, "r", newline="") as file:
-            reader = csv.DictReader(file)
+            file.seek(_imu_state["offset"])
 
-            if not reader.fieldnames:
-                return None
+            if _imu_state["columns"] is None:
+                header_line = file.readline()
+                if not header_line or not header_line.endswith("\n"):
+                    return None
+                headers = next(csv.reader([header_line]))
+                columns = _parse_imu_columns(headers)
+                if columns is None:
+                    return None
+                _imu_state["columns"] = columns
+                _imu_state["data"] = {
+                    key: deque(maxlen=MAX_POINTS)
+                    for key in ("ax", "ay", "az", "gx", "gy", "gz", "time")
+                }
+                _imu_state["offset"] = file.tell()
 
-            headers = reader.fieldnames
+            columns = _imu_state["columns"]
+            data = _imu_state["data"]
 
-            columns = {
-                "ax": find_column(headers, ["ax", "accx", "accelerationx"]),
-                "ay": find_column(headers, ["ay", "accy", "accelerationy"]),
-                "az": find_column(headers, ["az", "accz", "accelerationz"]),
-                "gx": find_column(headers, ["gx", "gyrox", "gyroscopex"]),
-                "gy": find_column(headers, ["gy", "gyroy", "gyroscopey"]),
-                "gz": find_column(headers, ["gz", "gyroz", "gyroscopez"]),
-                "time": find_column(
-                    headers,
-                    ["time", "timestamp", "ts", "timestampns"]
-                )
-            }
+            while True:
+                line_start = file.tell()
+                line = file.readline()
+                if not line:
+                    break
+                # Do not parse a line that is still being written.
+                if not line.endswith("\n"):
+                    file.seek(line_start)
+                    break
 
-            required = ["ax", "ay", "az", "gx", "gy", "gz"]
+                if line.strip():
+                    row = next(csv.reader([line]))
+                    try:
+                        for key in ("ax", "ay", "az", "gx", "gy", "gz"):
+                            data[key].append(float(row[columns[key]]))
+                        if columns["time"] is not None:
+                            data["time"].append(float(row[columns["time"]]))
+                        else:
+                            data["time"].append(len(data["time"]))
+                    except (ValueError, TypeError, IndexError):
+                        pass
 
-            if not all(columns[k] for k in required):
-                print("IMU CSV columns not recognized:", headers)
-                return None
+                _imu_state["offset"] = file.tell()
 
-            data = {key: [] for key in required}
-            data["time"] = []
+        if not data["time"]:
+            return None
 
-            for row in reader:
-                try:
-                    for key in required:
-                        data[key].append(
-                            float(row[columns[key]])
-                        )
+        result = {key: list(values) for key, values in data.items()}
 
-                    if columns["time"]:
-                        data["time"].append(
-                            float(row[columns["time"]])
-                        )
-                    else:
-                        data["time"].append(
-                            len(data["time"])
-                        )
+        # Convert nanosecond timestamps to relative seconds
+        if max(abs(t) for t in result["time"]) > 1e12:
+            first_time = result["time"][0]
+            result["time"] = [
+                (t - first_time) / 1e9
+                for t in result["time"]
+            ]
+        else:
+            first_time = result["time"][0]
+            result["time"] = [
+                t - first_time for t in result["time"]
+            ]
 
-                except (ValueError, TypeError, KeyError):
-                    # Ignore incomplete rows while the CSV is being written
-                    continue
-
-            if not data["time"]:
-                return None
-
-            # Display only the latest MAX_POINTS samples
-            for key in data:
-                data[key] = data[key][-MAX_POINTS:]
-
-            # Convert nanosecond timestamps to relative seconds
-            if max(abs(t) for t in data["time"]) > 1e12:
-                first_time = data["time"][0]
-                data["time"] = [
-                    (t - first_time) / 1e9
-                    for t in data["time"]
-                ]
-            else:
-                first_time = data["time"][0]
-                data["time"] = [
-                    t - first_time for t in data["time"]
-                ]
-
-            return data
+        return result
 
     except (OSError, csv.Error) as e:
         print("IMU read error:", e)
@@ -168,6 +209,7 @@ def update_imu_plot(IMU_CSV):
 
 last_file = None
 current_folder = None
+frame_folder = None
 
 cv2.namedWindow("Live Frame Viewer", cv2.WINDOW_NORMAL)
 
@@ -196,14 +238,15 @@ while True:
 
         # Reset when a new recording folder is detected
         if latest_folder != current_folder:
-            current_folder = os.path.join(latest_folder, "frame_m")
-            IMU_CSV = os.path.join(latest_folder, "imu.csv") 
+            current_folder = latest_folder
+            frame_folder = os.path.join(current_folder, "frame_m")
+            IMU_CSV = os.path.join(latest_folder, "imu.csv")
             last_file = None
-            print(f"Reading folder: {current_folder}")
+            print(f"Reading folder: {frame_folder}")
 
         # Read image filenames
         files = [
-            f for f in os.listdir(current_folder)
+            f for f in os.listdir(frame_folder)
             if f.lower().endswith(IMAGE_EXTENSIONS)
         ]
 
@@ -216,7 +259,7 @@ while True:
 
             if latest_file != last_file:
                 image_path = os.path.join(
-                    current_folder, latest_file
+                    frame_folder, latest_file
                 )
 
                 image = cv2.imread(image_path)
@@ -226,7 +269,7 @@ while True:
                     last_file = latest_file
 
         # Update IMU plots periodically
-        if time.time() - last_imu_update >= IMU_PLOT_INTERVAL:
+        if IMU_CSV and time.time() - last_imu_update >= IMU_PLOT_INTERVAL:
             update_imu_plot(IMU_CSV)
             last_imu_update = time.time()
 

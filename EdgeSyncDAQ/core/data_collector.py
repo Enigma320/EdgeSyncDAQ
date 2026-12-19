@@ -50,8 +50,10 @@ class DataCollector:
             compress_frames=True,
             cam1_fps_limit = None, # set it to None for max fps
             cam2_fps_limit = None,
-            cam1_exposure = 10 ,
+            cam1_exposure = 5000,
             cam1_gain = 10,
+            enable_auto_exposure = False,
+            lwir_backend = "opencv", # "opencv" or "v4l2" (linuxpy native timestamps)
             use_imu_FIFO = True,
             fifo_max_samples=200,
             enable_sensor_queue=True,
@@ -84,6 +86,7 @@ class DataCollector:
         self.duration = duration
         self.cam1_exposure = cam1_exposure
         self.cam1_gain = cam1_gain
+        self.enable_auto_exposure = bool(enable_auto_exposure)
         
         ### for live demo #TODO
         # self.latest_readings = {
@@ -139,12 +142,25 @@ class DataCollector:
             max_exposure_change=2.0
         ) if enable_basler_cam else None
         
-        self.cam2 = LwirCameraHandler(
-            max_fps_limit=cam2_fps_limit,
-            offset_avg_size=cam2_offset_avg_size,
-            calibration_frames=cam2_calibration_frames,
-            use_outlier_rejection=use_cam2_outlier_rejection
-        ) if enable_thermal_cam else None
+        self.lwir_backend = str(lwir_backend).lower()
+        if enable_thermal_cam and self.lwir_backend == "v4l2":
+            # Import lazily: linuxpy is optional.
+            from .hardware.lwir_handlerV4L2 import LwirCameraHandler as LwirV4L2Handler
+            self.cam2 = LwirV4L2Handler(
+                max_fps_limit=cam2_fps_limit,
+                offset_avg_size=cam2_offset_avg_size,
+                calibration_frames=cam2_calibration_frames,
+                use_outlier_rejection=use_cam2_outlier_rejection
+            )
+        elif enable_thermal_cam:
+            self.cam2 = LwirCameraHandler(
+                max_fps_limit=cam2_fps_limit,
+                offset_avg_size=cam2_offset_avg_size,
+                calibration_frames=cam2_calibration_frames,
+                use_outlier_rejection=use_cam2_outlier_rejection
+            )
+        else:
+            self.cam2 = None
         
         self.sens = SensorHandler(
             imu_rate=target_imu_rate,
@@ -190,8 +206,10 @@ class DataCollector:
         )
         
         
-    def get_diagnostics(self):    
-        return self.diag.get_snapshot(self.sensor_q_size, self.frame_q_size, self.thread_status, self.start_time)
+    def get_diagnostics(self):
+        return self.diag.get_snapshot(
+            self.sensor_q_size, self.frame_q_size, self.thread_status,
+            self.start_time, record=self.is_running)
 
     
     def reset_diagnostics(self):
@@ -250,12 +268,13 @@ class DataCollector:
 
     def stop_async(self):
         """Stop data collection asynchronously"""
+        # Set the event first so a stop during starting_delay cancels startup.
+        self.stop_event.set()
         if not self.is_running:
             logger.info("Data collector is not running")
             return
-            
+
         logger.info("Stopping data collection")
-        self.stop_event.set()
         self._join_threads()
         self.completion_time = time.time()
         self.close_hardware()
@@ -308,8 +327,10 @@ class DataCollector:
         try:
             if hasattr(self, 'cam2') and self.cam2:
                 try:
-                    # Stop camera grabbing if active
-                    if hasattr(self.cam2, 'camera') and self.cam2.camera:
+                    if hasattr(self.cam2, 'close'):
+                        self.cam2.close()
+                        logger.info('lwir camera closed')
+                    elif hasattr(self.cam2, 'camera') and self.cam2.camera:
                         try:
                             self.cam2.camera.release()
                             logger.info('lwir camera closed')
@@ -355,14 +376,14 @@ class DataCollector:
 
     def lwir_loop(self):
         #logger.info("camera loop running")
-        cam = self.cam2.camera
-        
+        cam = self.cam2
+
         # to have record FPS in free run mode.
         sleep_time = 0.0
         if self.cam2_fps_limit:
             sleep_time = 1 / self.cam2_fps_limit
         ts_is_outlier = False # from cam use_cam2_moving_average
-        
+
         while not self.stop_event.is_set():
             try:
                 ret, grab = cam.read()
@@ -374,7 +395,7 @@ class DataCollector:
                 continue
             if ret:
                 img = grab
-                cam_ns = int(cam.get(cv2.CAP_PROP_POS_MSEC) * 1e6)
+                cam_ns = cam.last_timestamp_ns
                 sys_ns = time.time_ns()
                 delta = sys_ns - cam_ns
                 
@@ -389,12 +410,11 @@ class DataCollector:
                         self.diag.data['delta_t_outliers_count'] += 1
 
                 # Use integer nanoseconds for both camera record and frame filename
-                ts_ns = cam_ns + int(self.cam2.offset_avg.mean())
-                ts = ts_ns / 1e9
+                ts_ns = cam_ns + self.cam2.offset_avg.mean_ns()
                 #,camId,ts,delta
-                patload_data = (1, ts, delta, ts_is_outlier)
+                payload_data = (1, ts_ns, delta, ts_is_outlier)
                 self._save_sensor_procedure('camera',
-                        patload_data,                       
+                        payload_data,                       
                         False,
                     )
                 self._save_frame_procedure('frame_t', img, ts_ns)
@@ -406,7 +426,10 @@ class DataCollector:
                 #exit(0)
             
         try:
-            cam.release()
+            if hasattr(cam, 'close'):
+                cam.close()
+            else:
+                cam.release()
         except Exception as e:
             error_msg = f"[DataCollector] Error stopping camera2: {str(e)}"
             logger.warning(error_msg)
@@ -438,7 +461,8 @@ class DataCollector:
                 continue
             if grab.GrabSucceeded():
                 img = grab.Array.copy()
-                self.cam.control_exposure(frame = img)
+                if self.enable_auto_exposure:
+                    self.cam.control_exposure(frame=img)
                 cam_ns = grab.TimeStamp
                 sys_ns = time.time_ns()
                 delta = sys_ns - cam_ns
@@ -453,14 +477,13 @@ class DataCollector:
                                    
                 # ts = self.cam.get_synced_ts(cam_ns)
                 # self._save_frame_procedure('frame_m', img, ts)                    
-                ts_ns = cam_ns + int(self.cam.offset_avg.mean())
-                ts = ts_ns / 1e9
+                ts_ns = cam_ns + self.cam.offset_avg.mean_ns()
 
                 self._save_frame_procedure('frame_m', img, ts_ns)
-                                
-                patload_data = (0, ts, delta, ts_is_outlier)
+
+                payload_data = (0, ts_ns, delta, ts_is_outlier)
                 self._save_sensor_procedure('camera',
-                        patload_data,
+                        payload_data,
                         False,
                     )
             # time.sleep(1000)
@@ -476,9 +499,8 @@ class DataCollector:
 
     def imu_fifo_loop(self):
         """ Continuously poll FIFO and push accel+gyro samples """
-        # In direct mode, pace the loop at the target rate so the thread does not
-        # tight-spin on SPI.
-        direct_sleep = 0.0 if self.sens.use_fifo else (1.0 / self.target_imu_rate)
+        # Direct mode gates on DATA_RDY_INT inside read_direct(); a short backoff
+        # in the empty branch avoids tight-spinning without missing 1000 Hz samples.
         while not self.stop_event.is_set():
             samples = self.sens.read_fifo(max_samples=self.sens.fifo_max_samples if hasattr(self.sens, 'fifo_max_samples') else None)
             if samples:
@@ -499,18 +521,24 @@ class DataCollector:
                 #     self.diag._imu_window_start = current_time
                     
             else:
-                time.sleep(0.001)
-            if direct_sleep > 0:
-                time.sleep(direct_sleep)
+                time.sleep(0.0002)
 
     def mag_loop(self):
         logger.info("mag loop running")
-        sleep_t = 1.0 / self.target_mag_rate
+        period = 1.0 / self.target_mag_rate
+        next_t = time.monotonic()
         while not self.stop_event.is_set():
             mag = self.sens.read_mag()
             if mag:
-                self._save_sensor_procedure('mag', mag)                
-            time.sleep(sleep_t)
+                self._save_sensor_procedure('mag', mag)
+            # Sleep only the remaining part of the period; read_mag() waits
+            # for conversion time (~10 ms) itself.
+            next_t += period
+            delay = next_t - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+            else:
+                next_t = time.monotonic()
             
 
     def board_loop(self):
@@ -541,12 +569,20 @@ class DataCollector:
             
     def bmp_loop(self):
         logger.info("bmp loop running")
-        sleep_t = 1.0 / self.target_bmp_rate
+        period = 1.0 / self.target_bmp_rate
+        next_t = time.monotonic()
         while not self.stop_event.is_set():
             bmp = self.sens.read_bmp()
             if bmp:
                 self._save_sensor_procedure('bmp', bmp)
-            time.sleep(sleep_t)
+            # Sleep only the remaining part of the period; read_bmp() waits
+            # for conversion time (~50 ms) itself.
+            next_t += period
+            delay = next_t - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+            else:
+                next_t = time.monotonic()
     
     def gps_loop(self):
         """
@@ -562,9 +598,8 @@ class DataCollector:
                 self._save_sensor_procedure('gps', gps_data)
                     
             else:
-                # No data received, sleep briefly before polling again
-                # This prevents the loop from consuming 100% CPU when idle
-                time.sleep(1.0 / self.target_gps_rate) # Use the config constant
+                # read_gps_data() already waited for serial data; brief backoff.
+                time.sleep(0.01)
 
     def start(self):
         """Legacy blocking start method"""

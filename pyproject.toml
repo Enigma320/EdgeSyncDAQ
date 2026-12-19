@@ -1,0 +1,9 @@
+[project]
+name = "edgesyncdaq"
+version = "2.2.2"
+description = "EdgeSyncDAQ multi-modal recorder"
+requires-python = ">=3.8"
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"

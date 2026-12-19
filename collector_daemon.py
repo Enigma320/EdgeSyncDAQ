@@ -65,12 +65,14 @@ class PersistentCollector:
                 error_msg = "Failed to start collector "
                 logger.error(error_msg)
                 self._update_state({"status": "error", "errors": [error_msg]})
+                self.state_manager.clear_pid()
                 return False
-                
+
         except Exception as e:
             error_msg = f"Exception starting collector: {str(e)}"
             logger.exception(error_msg)
             self._update_state({"status": "error", "errors": [error_msg]})
+            self.state_manager.clear_pid()
             return False
     
     def stop(self):
@@ -97,7 +99,12 @@ class PersistentCollector:
             try:
                 # Process commands
                 self._process_commands()
-                
+
+                # A manual stop sets self.running = False; do not fall through
+                # into completion handling.
+                if not self.running:
+                    break
+
                 # Check if collector is completed
                 if hasattr(self.collector, 'is_completed') and self.collector.is_completed():
                     self._handle_completion()
@@ -368,9 +375,10 @@ def main():
         return
     
     # Start daemon mode (wait for commands)
+    state_manager.save_pid(os.getpid())
     print(f"Collector daemon started with PID {os.getpid()}")
     print("Waiting for commands...")
-    
+
     # Main daemon loop
     while True:
         try:
@@ -387,6 +395,7 @@ def main():
             time.sleep(1)
         except KeyboardInterrupt:
             print("Daemon shutting down...")
+            state_manager.clear_pid()
             break
         except Exception as e:
             print(f"Daemon error: {e}")

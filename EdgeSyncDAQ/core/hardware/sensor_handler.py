@@ -84,6 +84,8 @@ class SensorHandler:
         mode_str = "FIFO Burst" if self.use_fifo else "Direct Register"
         logger.info(f"[Sensors] Initialized in {mode_str} mode")
 
+        self._last_sample_ts = None
+
     def write_reg(self, spi_handle, reg, value):
         reg &= 0x7F  # Always mask for write
         spi_handle.xfer2([reg, value])
@@ -265,14 +267,22 @@ class SensorHandler:
                 return self.read_direct()
 
             try:
-                # read FIFO count (two registers)
+                # Read FIFO count as one 2-byte burst and check overflow flag.
                 with self._lock:
-                    cnt_h = self.read_regs(self.spi, REG_FIFO_COUNT_H, 1)[0]
-                    cnt_l = self.read_regs(self.spi, REG_FIFO_COUNT_L, 1)[0]
-                count = (cnt_h << 8) | cnt_l
+                    cnt = self.read_regs(self.spi, REG_FIFO_COUNT_H, 2)
+                    status = self.read_regs(self.spi, REG_INT_STATUS, 1)
+                count = (cnt[0] << 8) | cnt[1]
+                overflow = count >= 512 or (bool(status) and bool(status[0] & 0x10))
             except Exception as e:
                 # SPI hiccup
                 logger.exception(f"FIFO count read error: {e}")
+                return []
+
+            if overflow:
+                logger.warning(
+                    f"[IMU] FIFO overflow detected (count={count}); resetting FIFO"
+                )
+                self._reset_fifo()
                 return []
 
             if count < self.bytes_per_sample:
@@ -299,7 +309,17 @@ class SensorHandler:
             samples = []
             ts_now = ts_start
             dt = 1.0 / self.imu_rate if self.imu_rate > 0 else 0.001
-            # assign timestamps backwards (oldest first)
+
+            # Backward timestamps, clamped so consecutive bursts never overlap.
+            newest_ts = ts_now - dt
+            oldest_ts = ts_now - n_samples * dt
+            if self._last_sample_ts is not None and oldest_ts <= self._last_sample_ts:
+                oldest_ts = self._last_sample_ts + dt
+            if n_samples > 1 and oldest_ts >= newest_ts:
+                newest_ts = oldest_ts + dt * (n_samples - 1)
+            step = (newest_ts - oldest_ts) / (n_samples - 1) if n_samples > 1 else dt
+            self._last_sample_ts = newest_ts
+
             for i in range(n_samples):
                 base = i * self.bytes_per_sample
                 ax = to_int16(data[base], data[base+1]) / self.accel_scale
@@ -308,10 +328,23 @@ class SensorHandler:
                 gx = to_int16(data[base+6], data[base+7]) / self.gyro_scale
                 gy = to_int16(data[base+8], data[base+9]) / self.gyro_scale
                 gz = to_int16(data[base+10], data[base+11]) / self.gyro_scale
-                sample_ts = ts_now - (n_samples - i) * dt
+                sample_ts = oldest_ts + i * step
                 latency = ts_end - ts_start
                 samples.append((sample_ts, ax, ay, az, gx, gy, gz, latency))
             return samples
+
+    def _reset_fifo(self):
+        """Reset the MPU-9250 FIFO after an overflow to restore sample framing."""
+        try:
+            with self._lock:
+                self.write_reg(self.spi, REG_USER_CTRL, 0x04)  # FIFO reset
+            time.sleep(0.005)
+            with self._lock:
+                self.write_reg(self.spi, REG_USER_CTRL, 0x60)  # FIFO_EN + I2C_MST_EN
+                self.write_reg(self.spi, 0x27, 0x00)  # disable SLV0
+            self._last_sample_ts = None
+        except Exception as e:
+            logger.exception(f"[IMU] FIFO reset error: {e}")
 
     def read_direct(self):
         """
@@ -352,14 +385,16 @@ class SensorHandler:
 
     def read_mag(self):
         try:
-            # Hold the SPI lock across the full SLV0 transaction so the IMU
-            # loop cannot interleave on the same bus during the 10 ms wait.
+            # Setup SLV0 for read 7 bytes (data + ST2)
             with self._lock:
-                # Setup SLV0 for read 7 bytes (data + ST2)
                 self.write_reg(self.spi, 0x25, 0x0C | 0x80)  # SLV0_ADDR read
                 self.write_reg(self.spi, 0x26, 0x03)  # SLV0_REG HXL
                 self.write_reg(self.spi, 0x27, 0x87)  # SLV0_CTRL en + 7 bytes
-                time.sleep(0.01)
+
+            # Release the bus during conversion; the MPU I2C master runs on its own.
+            time.sleep(0.01)
+
+            with self._lock:
                 ts = time.time()
                 raw = self.read_regs(self.spi, 0x49, 7)  # EXT_SENS_DATA
                 ts_end = time.time()

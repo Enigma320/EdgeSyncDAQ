@@ -66,7 +66,7 @@ EdgeSyncDAQ separates user control, hardware acquisition, runtime diagnostics, a
 
 ## Reference Hardware Platform
 
-EdgeSyncDAQ was developed and benchmarked on a compact, self-contained enclosure (**150 mm × 140 mm × 8.6 mm**) powered by a **24 V DC** supply stepped down to **5.1 V** via an XL4016 buck converter, with active cooling provided by two counter-flowing 24 V fans and dedicated heatsinks on the compute board and cameras.
+EdgeSyncDAQ was developed and benchmarked on a compact, self-contained enclosure (**150 mm × 140 mm × 86 mm**) powered by a **24 V DC** supply stepped down to **5.1 V** via an XL4016 buck converter, with active cooling provided by two counter-flowing 24 V fans and dedicated heatsinks on the compute board and cameras.
 
 | Component | Model / Spec | Interface | Acquisition Method |
 | :--- | :--- | :--- | :--- |
@@ -91,7 +91,7 @@ EdgeSyncDAQ/
 ├── plot_ablation.py                     # Seaborn heatmap generator for basic ablation results
 ├── plot_ablation_with_bytes.py          # Headless Matplotlib heatmap & summary generator
 ├── live_demo.py / live_demo2.py         # Standalone OpenCV/Matplotlib live frame & IMU viewers
-├── rpl_recorder/
+├── EdgeSyncDAQ/
 │   ├── __init__.py                      # Package exports (v2.2.2)
 │   ├── core/
 │   │   ├── data_collector.py            # Central multi-threaded pipeline orchestrator
@@ -111,7 +111,6 @@ EdgeSyncDAQ/
 │       ├── file_lock.py                 # Cross-process sidecar flock & POSIX atomic JSON I/O
 │       ├── sensory.py                   # Pylon exposure/gain & camera availability utilities
 │       ├── force_release.py             # Emergency USB/process reset for locked Basler cameras
-│       └── threading.py                 # Shared-memory & parallel consumer benchmarking utilities
 └── state/
     ├── collector_settings.json          # Default acquisition & ablation configuration
     ├── collector_state.json             # Live daemon telemetry & status IPC file
@@ -203,7 +202,8 @@ Parameters are configured via `state/collector_settings.json` or directly in the
   "ensure_gps_lock": true,
   "cam1_fps_limit": null,
   "cam2_fps_limit": null,
-  "cam1_exposure": 10,
+  "cam1_exposure": 5000,
+  "enable_auto_exposure": false,
   "cam1_gain": 10,
   "use_imu_FIFO": true,
   "fifo_max_samples": 200,
@@ -237,7 +237,7 @@ Each recording session creates a timestamped directory under `data/`:
 ```text
 data/YYYY-MM-DD_HH-MM-SS/
 ├── frame_m/             # Monochrome frames (<synced_ts_ns>.jpg or .npy)
-├── frame_t/             # Thermal LWIR frames (<synced_ts>.jpg or .npy)
+├── frame_t/             # Thermal LWIR frames (<ts_ns>.jpg or .npy)
 ├── imu.csv              # ts,ax,ay,az,gx,gy,gz
 ├── mag.csv              # ts,mx,my,mz
 ├── bmp.csv              # ts,temp,pressure

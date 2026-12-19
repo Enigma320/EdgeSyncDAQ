@@ -37,13 +37,14 @@ while True:
 
         # Reset when a new recording folder is detected
         if latest_folder != current_folder:
-            current_folder = os.path.join(latest_folder, "frame_m")
+            current_folder = latest_folder
+            frame_folder = os.path.join(current_folder, "frame_m")
             last_file = None
-            print(f"Reading folder: {current_folder}")
+            print(f"Reading folder: {frame_folder}")
 
         # Read image filenames
         files = [
-            f for f in os.listdir(current_folder)
+            f for f in os.listdir(frame_folder)
             if f.lower().endswith(IMAGE_EXTENSIONS)
         ]
 
@@ -56,7 +57,7 @@ while True:
 
             if latest_file != last_file:
                 image_path = os.path.join(
-                    current_folder, latest_file
+                    frame_folder, latest_file
                 )
 
                 image = cv2.imread(image_path)

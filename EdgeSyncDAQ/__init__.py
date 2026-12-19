@@ -1,15 +1,4 @@
-r"""
-
-version info.
-
-all works - manual FPS, No shared memory and multi-proccessing
-same UI as before.
-the whole code has been standardized
-
-All bahar's codes removed :)))
-timing issue exist for now. should be exchanged by perf_counter
-
-"""
+r"""EdgeSyncDAQ package."""
 
 
 from .core.hardware.sensor_handler import SensorHandler

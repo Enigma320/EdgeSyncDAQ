@@ -30,7 +30,12 @@ class PostProcessor :
 
             for row in reader:
                 cam_id = int(row["cam_id"])
-                delta = float(row["delta"])
+                # Parse delta as an exact integer nanosecond value.
+                delta_text = row["delta"].strip()
+                try:
+                    delta = int(delta_text)
+                except ValueError:
+                    delta = int(round(float(delta_text)))
                 is_outlier = row["is_outlier"].strip().lower() in {
                     "1", "true"
                 }
@@ -42,8 +47,12 @@ class PostProcessor :
             values = deltas[cam_id]
 
             if values:
-                avg = statistics.mean(values)
-                std = statistics.pstdev(values)
+                # Shift to small integers before float statistics to keep
+                # nanosecond precision in the standard deviation.
+                base = values[0]
+                shifted = [v - base for v in values]
+                avg = base + statistics.mean(shifted)
+                std = statistics.pstdev(shifted)
                 if cam_id == 0 :
                     self.delta_avg_basler = avg
                     self.delta_std_basler = std

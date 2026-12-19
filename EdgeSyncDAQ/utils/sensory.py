@@ -67,7 +67,7 @@ def check_camera_availability():
         from pypylon import pylon
         
         # Initialize Pylon
-        pylon.pylon_initialize()
+        pylon.PylonInitialize()
         
         # Get factory and devices
         tl_factory = pylon.TlFactory.GetInstance()

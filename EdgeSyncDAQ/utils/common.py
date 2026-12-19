@@ -145,7 +145,8 @@ class MovingAverageWithOutlierRejection:
         std_dev = math.sqrt(max(0.0, variance))
 
         if std_dev > 0:
-            z_score = abs(value - (self._baseline + mean)) / std_dev
+            # Subtract the baseline first to avoid float64 precision loss on ~1.7e18 ns.
+            z_score = abs((value - self._baseline) - mean) / std_dev
             if z_score > self.outlier_threshold:
                 # Outlier detected! Reject it and return False
                 return False
@@ -190,15 +191,21 @@ class MovingAverageWithOutlierRejection:
             return 0.0
         return self._baseline + (self.sum / len(self.data))
 
+    def mean_ns(self):
+        """Exact mean rounded to whole nanoseconds (avoids float64 precision loss)."""
+        if not self.data:
+            return 0
+        return self._baseline + round(self.sum / len(self.data))
+
 
 def precise_sleep(duration, busy_wait_threshold=0.001):
     if duration <= 0:
         return
+    end = time.perf_counter() + duration
     # Sleep for the bulk using OS scheduler
     if duration > busy_wait_threshold:
         time.sleep(duration - busy_wait_threshold)
     # Fine-tune with busy-wait
-    end = time.perf_counter() + duration
     while time.perf_counter() < end:
         pass
 

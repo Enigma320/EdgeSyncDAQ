@@ -52,61 +52,40 @@ class GPSHandler:
             return None
 
         try:
-            # Read a line (sentence) from the serial port
-            # readline() waits up to self.timeout seconds
-            line_bytes = self.serial_conn.readline()
+            # Drain lines until a GGA sentence is found or the serial timeout
+            # expires, so non-GGA sentences (RMC/VTG/GSA/GSV) do not leave
+            # stale data in the UART buffer.
+            deadline = time.monotonic() + self.timeout
+            while time.monotonic() < deadline:
+                line_bytes = self.serial_conn.readline()
+                if not line_bytes:
+                    return None
 
-            if line_bytes:
-                # Decode bytes to string
                 line_str = line_bytes.decode('ascii', errors='replace').strip()
-                # print(f"Raw GPS line: {line_str}") # Debug: see raw NMEA
 
-                if line_str.startswith('$'): # Basic NMEA sentence check
-                    # Parse the NMEA sentence
+                if not line_str.startswith('$'):
+                    continue
+
+                try:
                     msg = pynmea2.parse(line_str)
-                    # print(f"Parsed NMEA type: {type(msg)}") # Debug
+                except pynmea2.ParseError:
+                    continue
 
-                    # Example: Focus on GGA (Global Positioning System Fix Data)
-                    # You can add checks for other types like RMC if needed
-                    if isinstance(msg, pynmea2.GGA):
-                        # Get system timestamp when sentence was received
-                        sys_timestamp = time.time()
+                if isinstance(msg, pynmea2.GGA):
+                    sys_timestamp = time.time()
 
-                        # Optional: Parse UTC time from the sentence and convert to system time
-                        # This attempts to use the GPS time stamp, but still relies on system time for the date initially
-                        # gps_utc_timestamp = None
-                        # if msg.timestamp: # msg.timestamp is a datetime.time object
-                        #     # This is tricky because NMEA only gives time, not date.
-                        #     # We can use system date and GPS time.
-                        #     # For true precision, PPS + msg timestamp correlation is needed.
-                        #     today = datetime.date.today() # Or use a more robust date source if available
-                        #     try:
-                        #         gps_datetime = datetime.datetime.combine(today, msg.timestamp)
-                        #         # Convert to UTC timestamp (assuming system time is roughly UTC or you know the offset)
-                        #         # This is still subject to serial latency.
-                        #         gps_utc_timestamp = calendar.timegm(gps_datetime.timetuple()) + msg.timestamp.microsecond / 1e6
-                        #     except Exception as e:
-                        #         print(f"Error converting GPS time: {e}")
+                    data = {
+                        'latitude': msg.latitude,
+                        'longitude': msg.longitude,
+                        'altitude': msg.altitude, # Meters above sea level
+                        'altitude_units': msg.altitude_units,
+                        'num_sats': msg.num_sats,
+                        'gps_qual': msg.gps_qual, # 0 = Invalid, 1 = GPS Fix, 2 = DGPS fix
+                        'horizontal_dil': msg.horizontal_dil, # Horizontal Dilution of Precision
+                        'sys_timestamp': sys_timestamp # Timestamp when sentence was received by Pi
+                    }
+                    return data
 
-                        # Extract relevant data
-                        data = {
-                            'latitude': msg.latitude,
-                            'longitude': msg.longitude,
-                            'altitude': msg.altitude, # Meters above sea level
-                            'altitude_units': msg.altitude_units,
-                            'num_sats': msg.num_sats,
-                            'gps_qual': msg.gps_qual, # 0 = Invalid, 1 = GPS Fix, 2 = DGPS fix
-                            'horizontal_dil': msg.horizontal_dil, # Horizontal Dilution of Precision
-                            # 'gps_utc_time': gps_utc_timestamp, # Optional GPS-derived timestamp
-                            'sys_timestamp': sys_timestamp # Timestamp when sentence was received by Pi
-                        }
-                        #print(f"Valid GPS GGA Data: {data}") # Debug
-                        return data
-
-        except pynmea2.ParseError as e:
-            # Common for partially received or checksum errors, especially at startup
-            # print(f"NMEA Parse Error: {e}") # Can be noisy
-            pass
         except serial.SerialException as e:
             logger.exception(f"[GPSHandler] Serial Error reading GPS: {e}")
         except Exception as e:

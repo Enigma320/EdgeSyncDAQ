@@ -16,10 +16,6 @@ logging.basicConfig(
 )
 
 logger = logging.getLogger(__name__)
-console_handler = logging.StreamHandler()  
-console_handler.setLevel(logging.INFO)
-
-logger.addHandler(console_handler)
 
 def run_standalone(duration=5.0, **kwargs):
     """Run data collection in blocking mode (legacy compatibility)"""
@@ -85,7 +81,6 @@ if __name__ == "__main__":
     
     parser = argparse.ArgumentParser(description='RPL Recorder')
     parser.add_argument('duration', nargs='?', type=float, default=60, help='Recording duration in seconds')
-    parser.add_argument('--async', action='store_true', help='Use async mode with monitoring')
     parser.add_argument('--daemon', action='store_true', help='Run as background daemon')
     parser.add_argument('--stop', action='store_true', help='Stop running daemon')
     

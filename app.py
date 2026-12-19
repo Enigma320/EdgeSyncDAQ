@@ -10,7 +10,6 @@ from collections import deque
 from pathlib import Path
 import logging
 import json
-import streamlit as st
 
 STARTUP_SETTINGS_FILE = Path("state/startup_settings.json")
 
@@ -43,8 +42,9 @@ CONFIG_DEFAULTS = {
     "compress_frames": True,
     "cam1_fps_limit": None,
     "cam2_fps_limit": None,
-    "cam1_exposure": 10,
+    "cam1_exposure": 5000,
     "cam1_gain": 10,
+    "enable_auto_exposure": False,
     "use_imu_FIFO": True,
     "fifo_max_samples": 200,
     "enable_sensor_queue": True,
@@ -61,22 +61,13 @@ CONFIG_DEFAULTS = {
     "cam2_calibration_frames": 10,
     "use_cam1_outlier_rejection": True,
     "use_cam2_outlier_rejection": True,
+    "starting_delay": 0,
+    "exposure_interval": 10,
 }
 
 cfg_loaded = read_json_file(path) or {}
 cfg_default = {**CONFIG_DEFAULTS, **cfg_loaded}
 
-console_handler = logging.StreamHandler()  
-console_handler_er = logging.StreamHandler()  
-console_handler_war = logging.StreamHandler()  
-console_handler.setLevel(logging.INFO)
-console_handler_er.setLevel(logging.ERROR)
-console_handler_war.setLevel(logging.WARNING)
-
-
-logger.addHandler(console_handler)
-logger.addHandler(console_handler_er)
-logger.addHandler(console_handler_war)
 
 st.set_page_config(
     page_title="RPL Recorder Control Panel",
@@ -332,19 +323,19 @@ def get_latest_frame_m(data_dir="data"):
         
     latest_dir = max(subdirs, key=lambda d: d.name)
     
-    # مسیر پوشه دوربین اصلی (frame_m)
+        # Main camera folder (frame_m)
     frame_m_dir = latest_dir / "frame_m"
     
     if not frame_m_dir.exists() or not frame_m_dir.is_dir():
         return None
         
-    # پیدا کردن تمام فایل‌های تصویری داخل پوشه (فرض بر این است که فرمت jpg یا png است)
+        # Find image files in folder (jpg or png)
     image_files = [f for f in frame_m_dir.iterdir() if f.is_file() and f.suffix.lower() in ['.jpg', '.jpeg', '.png']]
     
     if not image_files:
         return None
         
-    # پیدا کردن جدیدترین فایل بر اساس نام (چون نام فایل‌ها معمولا تایم‌ستمپ یا شماره فریم است)
+        # Find newest file by name (filenames are timestamps or frame numbers)
     latest_image_file = max(image_files, key=lambda f: f.name)
     
     try:
@@ -540,7 +531,7 @@ with tab1:
         with settings_col1:
             cam1_exp_disabled = st.checkbox(
                 "Disable Basler exposure control",
-                value=True,
+                value=cfg_default.get("cam1_exposure") is None,
                 key="cam1_exp_disabled"
             )
 
@@ -560,7 +551,7 @@ with tab1:
         with settings_col2:
             cam1_gain_disabled = st.checkbox(
                 "Disable Basler gain control",
-                value=True,
+                value=cfg_default.get("cam1_gain") is None,
                 key="cam1_gain_disabled"
             )
 
@@ -587,6 +578,11 @@ with tab1:
     else:
         cam1_exposure = cfg_default["cam1_exposure"]
         cam1_gain = cfg_default["cam1_gain"]
+
+    enable_auto_exposure = st.checkbox(
+        "Enable Basler auto-exposure (changes exposure during recording)",
+        value=bool(cfg_default.get("enable_auto_exposure", False))
+    )
 
     # Sensor sampling
     with st.expander("📡 Sampling & GPS", expanded=True):
@@ -756,6 +752,7 @@ with tab1:
                 'cam2_fps_limit': cam2_fps_limit,
                 'cam1_exposure': cam1_exposure,
                 'cam1_gain': cam1_gain,
+                'enable_auto_exposure': enable_auto_exposure,
 
                 # IMU / FIFO
                 'use_imu_FIFO': use_imu_FIFO,
@@ -824,16 +821,12 @@ with tab2:
         st.markdown("---")
         st.subheader("🔴 Live IMU Telemetry (from CSV)")
         
-        # Read the latest line from the file right now
-        # latest_imu = get_latest_imu_data()
-        # latest_gps = get_latest_gps_data()
-        # latest_bmp = get_latest_bmp_data()
-        # latest_mag = get_latest_mag_data()
+                # Read the latest line from the file right now
+        latest_imu = get_latest_imu_data()
+        latest_gps = get_latest_gps_data()
+        latest_bmp = get_latest_bmp_data()
+        latest_mag = get_latest_mag_data()
 
-        latest_imu = None
-        latest_gps = None
-        latest_bmp = None
-        latest_mag = None
         
         # ==========================
         # Store live sensor history
@@ -872,7 +865,7 @@ with tab2:
                 "temp": latest_bmp["temp"],
                 "pressure": latest_bmp["pressure"]
             })
-        # داخل حلقه آپدیت
+                # Update loop
         # latest_m = get_latest_frame_m()
         
         # camera_m_placeholder = st.empty()
@@ -909,7 +902,7 @@ with tab2:
             st.warning("Waiting for BMP data to be written to disk...")
 
         if latest_gps:
-            # استخراج مقادیر از دیکشنری
+                        # Read values from dictionary
             lat = latest_gps.get('latitude', '')
             lon = latest_gps.get('longitude', '')
             alt = latest_gps.get('altitude', '')
@@ -932,7 +925,7 @@ with tab2:
                 st.metric("Satellites", str(sats))
             
             with gps_c5:
-                # تبدیل کد کیفیت به متن قابل فهم
+                                # Convert quality code to text
                 fix_status = "Searching..."
                 if str(qual) == '1': fix_status = "3D Fix"
                 elif str(qual) == '2': fix_status = "DGPS Fix"
@@ -942,10 +935,8 @@ with tab2:
             st.warning("Waiting for GPS data to be written to disk...")
         
         if latest_mag:
-            # استخراج مقادیر میدان مغناطیسی
-            # فرض بر این است که خروجی تابع شما یک دیکشنری است. 
-            # اگر خروجی یک لیست/آرایه است (مثل فرمت خام سنسور)، آن را به latest_mag[1] و ... تغییر بده
-            mag_x = latest_mag.get('x', 0)
+                        # Read magnetic field values
+            mag_x = latest_mag.get('x', 0)
             mag_y = latest_mag.get('y', 0)
             mag_z = latest_mag.get('z', 0)
 
@@ -1126,7 +1117,7 @@ with tab2:
                 title="IMU Acceleration",
                 height=350,
                 xaxis_title="Time",
-                yaxis_title="m/s²"
+                yaxis_title="g"
             )
 
             st.plotly_chart(
@@ -1160,7 +1151,7 @@ with tab2:
             fig.update_layout(
                 title="Gyroscope",
                 height=350,
-                yaxis_title="rad/s"
+                yaxis_title="dps"
             )
 
             st.plotly_chart(
@@ -1225,7 +1216,6 @@ with tab2:
             
         #board temperature plotting
         board_temp_history = current_state.get('board_temperature_history', [])
-        print("len of board temp", len(board_temp_history))
         if len(board_temp_history) > 1:
             temp_df = pd.DataFrame(board_temp_history)
             

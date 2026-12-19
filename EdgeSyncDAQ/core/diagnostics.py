@@ -21,7 +21,7 @@ class DiagnosticsManager:
     UI/monitoring code via ``get_snapshot``.
     """
     
-    def __init__(self, monitoring_deque_size= 100):
+    def __init__(self, monitoring_deque_size=None):
         """
         Initialize the diagnostics manager.
 
@@ -57,9 +57,10 @@ class DiagnosticsManager:
             'camera1_enqueue_fps': 0.0,#basler
             'camera2_enqueue_fps': 0.0,#datumVision
             'overall_enqueue_fps': 0.0, # both cameras
-            'imu_rate': 0,
+                        'imu_rate': 0,
             'mag_rate': 0,
-            'frame_write_fps': 0, 
+            'bmp_rate': 0.0,
+            'frame_write_fps': 0,  
             'last_update': time.time(),
             'errors': [],
             'thread_status': {},
@@ -118,31 +119,55 @@ class DiagnosticsManager:
             )
             self._last_rate_calc_time = current_time
     
-    def get_snapshot(self, sensor_q_size, frame_q_size, thread_status, start_time):
-        self.update_rates()
-        ts_now = time.time()
-        if start_time:
-            self.data['elapsed_time'] = ts_now - start_time
-        self.data['sensor_queue_size_history'].append(
-            {'timestamp': ts_now, 'size': sensor_q_size}
-        )
-        self.data['frame_queue_size_history'].append(
-            {'timestamp': ts_now, 'size': frame_q_size}
-        )
-                    
-        self.data['frame_write_fps_history'].append({
-            'timestamp': ts_now,
-            'value': self.data['frame_write_fps']
-        })
+    def get_snapshot(self, sensor_q_size, frame_q_size, thread_status, start_time, record=True):
+        """Return a snapshot of the diagnostics data.
 
-        self.data['overall_enqueue_fps_history'].append({
-            'timestamp': ts_now,
-            'value': self.data['overall_enqueue_fps']
-        })    
-        
-        self.data['thread_status'] = thread_status
-        self.data['last_update'] = time.time()
-        return self.data.copy()
+        When ``record`` is True (the default, used while monitoring a
+        running collection), rates are recomputed, queue sizes and FPS
+        values are appended to the rolling histories, and elapsed time /
+        thread status are refreshed. When ``record`` is False, the data is
+        returned unchanged (a frozen copy), so a post-stop read cannot
+        inject an extra sample into the run histories.
+        """
+        if record:
+            self.update_rates()
+            ts_now = time.time()
+            if start_time:
+                self.data['elapsed_time'] = ts_now - start_time
+            self.data['sensor_queue_size_history'].append(
+                {'timestamp': ts_now, 'size': sensor_q_size}
+            )
+            self.data['frame_queue_size_history'].append(
+                {'timestamp': ts_now, 'size': frame_q_size}
+            )
+
+            self.data['frame_write_fps_history'].append({
+                'timestamp': ts_now,
+                'value': self.data['frame_write_fps']
+            })
+
+            self.data['overall_enqueue_fps_history'].append({
+                'timestamp': ts_now,
+                'value': self.data['overall_enqueue_fps']
+            })
+
+            self.data['thread_status'] = thread_status
+            self.data['last_update'] = time.time()
+        return self._snapshot_copy()
+
+    def _snapshot_copy(self):
+        """Return a deep-enough copy of ``data`` (deques/lists become lists)."""
+        out = {}
+        for key, value in self.data.items():
+            if isinstance(value, deque):
+                out[key] = list(value)
+            elif isinstance(value, list):
+                out[key] = list(value)
+            elif isinstance(value, dict):
+                out[key] = dict(value)
+            else:
+                out[key] = value
+        return out
     
     def record_board_temperature(self, timestamp, temp_c):
         """Append a board temperature sample and update full-run stats."""
