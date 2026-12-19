@@ -1,0 +1,44 @@
+ #### done section
+ #TODO what about _frame_times?? in save_frame_synchronously
+in save_sensor_synchronously does ts is needed as input?
+mix cam0,cam1,delta,delta1 - outliers
+camera writing buffer
+FIX frame counts
+seprarate collector
+write __ALL__ headings
+self.diag.data['imu_count'] += 1  -> WHAT about hz OF IMU?
+fix cameras FPS bugs
+change frame_count -> frame_m_count
+change frame_count -> frame_t_count
+remove windows based fps calc. #_imu_window_start for example
+self.sensor_q.put(('delta1_outlier', delta, ts_out), timeout=0.1) # TS or sys_ns?
+what is write count for? #FPS writing
+
+#TODO
+too many duplication in writer
+write FPS,enque FPS in UI 
+what about jitter?
+camera_write_buffer_size
+
+fix session state , UI
+fix UI
+live demo of work
+write ablations
+controll sensor_q by if/else in cam loops
+
+remove background_save_mode 
+
+SPI latency
+
+
+
+## add doctrings and type hints for publish * compatibe with making docs libs.
+###############
+
+
+Outlier timestamps use time.time_ns()
+time.time_ns() returns an integer in nanoseconds, but you format it with {ts:.9f}. This loses precision and produces wrong values.
+
+Fix: use time.time() (seconds) for outlier timestamps, or convert ts = time.time_ns() / 1e9.
+
+Also handle synchronous save for outliers:

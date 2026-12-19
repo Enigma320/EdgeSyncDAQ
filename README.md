@@ -7,51 +7,59 @@
 [![UI](https://img.shields.io/badge/UI-Streamlit-FF4B4B.svg)](https://streamlit.io/)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-**EdgeSyncDAQ** is a decoupled, multi-threaded data acquisition (DAQ) software framework designed for reliable, high-throughput, temporally synchronized multimodal dataset collection on resource-constrained embedded Linux platforms. Running on a Raspberry Pi 5, it concurrently captures and aligns data from a thermal infrared camera, a high-speed monochrome industrial camera, a 1000 Hz inertial measurement unit (IMU), a magnetometer, a barometer, and a GNSS receiver while mitigating SD card I/O and CPU bottlenecks.
+**EdgeSyncDAQ** is a decoupled, multi-threaded data acquisition (DAQ) software framework designed for reliable, high-throughput, temporally synchronized multimodal dataset collection on resource-constrained embedded Linux platforms. Running on a Raspberry Pi 5, it concurrently captures and aligns data from a thermal infrared camera, a high-speed monochrome industrial camera, a 1000 Hz inertial measurement unit (IMU), a magnetometer, a barometer, a GNSS receiver, and onboard system telemetry while mitigating SD card I/O and CPU bottlenecks.
 
 ---
 
 ## Key Features
 
-- **1000 Hz SPI Hardware FIFO IMU Acquisition:** Interfaces directly with MPU-9250 registers over 8 MHz SPI, exploiting the 512-byte hardware FIFO for burst reads that minimize bus congestion, CPU overhead, and timestamp jitter.
-- **Concurrent Dual-Camera Capture:** Dedicated threads stream free-run frames from a Basler monochrome camera (via Pylon SDK) and a DatumVision Ivaster LWIR thermal camera (via OpenCV).
-- **Software-Defined Timestamp Synchronization:** Aligns heterogeneous, unsynchronized streams to a single system clock via rolling hardware-to-system timestamp offset estimation for cameras and backward time interpolation for FIFO IMU bursts.
-- **Two-Part Persistence Optimization:** Mitigates Raspberry Pi SD card I/O limits through memory-buffered batch writes for high-rate scalar sensors (`sensor_q`) and a multi-threaded worker pool (`frame_q`) for concurrent JPEG compression and disk writes.
-- **Decoupled Daemon & Web Control UI:** Runs the acquisition pipeline in a persistent background service (`collector_daemon.py`) controlled remotely through a Streamlit web interface (`app.py`) using atomic, file-locked IPC (`StateManager`).
-- **Built-In Diagnostics & Ablation Support:** Logs per-sensor read latency (`jitter.csv`), camera clock deltas (`delta0.csv`, `delta1.csv`), SoC thermal telemetry (`board.csv`), and real-time queue depths for empirical benchmarking.
+- **1000 Hz SPI Hardware FIFO IMU Acquisition:** Interfaces directly with MPU-9250 registers over 8 MHz SPI, exploiting the 512-byte hardware FIFO for configurable burst reads (`fifo_max_samples`) with a toggleable direct-register polling mode (`use_imu_FIFO=False`) for ablation benchmarking.
+- **Concurrent Dual-Camera Capture & Auto-Exposure:** Dedicated threads stream free-run frames from a Basler monochrome camera (via Pylon SDK with central-ROI proportional auto-exposure control) and a DatumVision Ivaster LWIR thermal camera (via OpenCV V4L2, plus an optional native `linuxpy` V4L2 buffer-timestamp backend).
+- **Robust Software-Defined Timestamp Synchronization:** Aligns heterogeneous streams to a single system clock using an $O(1)$ running-sum `MovingAverageWithOutlierRejection` filter for camera clock offsets (rejecting Linux OS scheduling jitter) and backward time interpolation for FIFO IMU bursts.
+- **Decoupled Persistence Layer (`DataWriter`):** Mitigates Raspberry Pi SD card I/O limits through zero-flush memory-buffered batch writes (relying on the Linux Page Cache) for scalar sensors and a configurable multi-threaded worker pool (`num_frame_saver_threads`, `frame_writer_batch_size`) for JPEG/NumPy frame persistence. Supports synchronous queue-bypass modes for controlled ablation studies.
+- **Real-Time Diagnostics & Automated Post-Processing:** `DiagnosticsManager` tracks per-second enqueue/write FPS, queue depths, CPU utilization, SoC temperature, and clock-offset outliers; `PostProcessor` automatically computes clock-delta statistics and writes an atomic `record_summary.json` upon completion.
+- **Decoupled Daemon, Systemd Auto-Start & Web Control UI:** Runs the acquisition pipeline in a persistent background daemon (`collector_daemon.py`) controlled remotely through a Streamlit web interface (`app.py`) via atomic, file-locked IPC (`StateManager`), with built-in `systemd` boot auto-start controls.
+- **Automated Factorial Ablation & Plotting Suite:** Includes randomized, multi-repetition ablation runners (`run_ablation_reviewed_with_bytes.py`) with disk-integrity verification and headless heatmap generators (`plot_ablation_with_bytes.py`).
 
 ---
 
 ## System Architecture
 
-EdgeSyncDAQ separates hardware interaction, disk I/O, and user control into three decoupled layers:
+EdgeSyncDAQ separates user control, hardware acquisition, runtime diagnostics, and disk persistence into modular components:
 
 ```text
-┌─────────────────────────────────────────────────────────────────────────┐
-│                          Application Layer                              │
-│   Streamlit Web UI (app.py)  ◄═══ File-Locked Atomic IPC ═══►  Daemon   │
-│   (Remote Control & Live UI)          (StateManager)    (collector_daemon)
-└─────────────────────────────────────────────────────────────────┬───────┘
-                                                                  │
-┌─────────────────────────────────────────────────────────────────▼───────┐
-│                         Data Acquisition Layer                          │
-│  [CameraHandler]   [LwirCameraHandler]   [SensorHandler]   [GPSHandler] │
-│  (Basler / Pylon)   (LWIR / OpenCV)      (SPI FIFO IMU,    (UART GNSS)  │
-│                                           Mag, Baro, SoC)               │
-└─────────┬──────────────────┬────────────────────┬───────────────┬───────┘
-          │                  │                    │               │
-          ▼                  ▼                    ▼               ▼
-   ┌───────────────────────────────┐      ┌──────────────────────────────┐
-   │      frame_q (Thread-Safe)    │      │     sensor_q (Thread-Safe)   │
-   └──────────────┬────────────────┘      └──────────────┬───────────────┘
-                  │                                      │
-┌─────────────────▼──────────────────────────────────────▼────────────────┐
-│                         Data Persistence Layer                          │
-│   Multi-Threaded Frame Saver Pool           Batched Sensor Saver Loop   │
-│   (Concurrent JPEG/NumPy Writes)            (Bulk CSV Disk Flushes)     │
-└─────────────────┬──────────────────────────────────────┬────────────────┘
-                  ▼                                      ▼
-       data/<timestamp>/frame_{m,t}/          data/<timestamp>/*.csv
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                             Application Layer                               │
+│   Streamlit Web UI (app.py) ◄═══ Atomic File-Locked IPC ═══► Daemon         │
+│   (Control, Live Plots,     (StateManager + sidecar flock)  (collector_     │
+│    History, Systemd)                                         daemon.py)     │
+└────────────────────────────────────────────────────────────────────┬────────┘
+                                                                     │
+┌────────────────────────────────────────────────────────────────────▼────────┐
+│                       DataCollector (Orchestrator)                          │
+│  ┌───────────────────────────────────────────────────────────────────────┐  │
+│  │                     Hardware Acquisition Layer                        │  │
+│  │  [CameraHandler]  [LwirCameraHandler]  [SensorHandler]  [GPSHandler]  │  │
+│  │   Basler/Pylon     OpenCV / V4L2        SPI FIFO IMU,    UART NMEA    │  │
+│  │   + Auto-Exp       + Outlier-Filtered   Mag, BMP280     [BoardHandler]│  │
+│  │                      Clock Sync                          SoC Temp/CPU │  │
+│  └────────┬───────────────────┬──────────────────┬────────────────┬──────┘  │
+│           ▼                   ▼                  ▼                ▼         │
+│    ┌──────────────────────────────┐      ┌──────────────────────────────┐   │
+│    │    frame_q (Thread-Safe)     │      │    sensor_q (Thread-Safe)    │   │
+│    └──────────────┬───────────────┘      └──────────────┬───────────────┘   │
+│                   │                                     │                   │
+│  ┌────────────────▼─────────────────────────────────────▼────────────────┐  │
+│  │                   DataWriter (Persistence Layer)                      │  │
+│  │   Multi-Threaded Frame Saver Pool        Zero-Flush Batched CSV Saver │  │
+│  │   (JPEG / .npy + optional sync mode)     (Linux Page Cache Coalescing)│  │
+│  └────────────────┬─────────────────────────────────────┬────────────────┘  │
+│                   │                                     │                   │
+│  ┌────────────────▼─────────────────────────────────────▼────────────────┐  │
+│  │              DiagnosticsManager  ──►  PostProcessor                   │  │
+│  │        (Live Rates, Histories)      (Delta Stats & record_summary.json)│  │
+│  └───────────────────────────────────────────────────────────────────────┘  │
+└─────────────────────────────────────────────────────────────────────────────┘
 ```
 
 ---
@@ -62,12 +70,12 @@ EdgeSyncDAQ was developed and benchmarked on a compact, self-contained enclosure
 
 | Component | Model / Spec | Interface | Acquisition Method |
 | :--- | :--- | :--- | :--- |
-| **Compute & Storage** | Raspberry Pi 5 + 256 GB SanDisk Extreme SD | — | Linux (Raspberry Pi OS) |
-| **Thermal IR Camera** | DatumVision Ivaster LWIR (60 Hz, 4.1 mm, 90° FOV) | USB | OpenCV (free-run) |
-| **Monochrome Camera** | Basler acA1920-155um Grayscale (30° FOV) | USB 3.0 | Basler Pylon SDK (free-run) |
+| **Compute & Storage** | Raspberry Pi 5 + 256 GB SanDisk Extreme SD | — | Linux (Raspberry Pi OS) + `BoardHandler` (`psutil` / sysfs) |
+| **Thermal IR Camera** | DatumVision Ivaster LWIR (60 Hz, 4.1 mm, 90° FOV) | USB | OpenCV V4L2 (`lwir_handler.py`) or `linuxpy` (`lwir_handlerV4L2.py`) |
+| **Monochrome Camera** | Basler acA1920-155um Grayscale (30° FOV) | USB 3.0 | Basler Pylon SDK (`Mono8`, free-run + ROI auto-exposure) |
 | **IMU & Magnetometer** | GY-91 (MPU-9250 + AK8963) | GPIO SPI0 (CE0, 8 MHz) | Low-level `spidev` FIFO burst (1000 Hz IMU / 100 Hz Mag) |
 | **Barometer** | GY-91 (BMP280) | GPIO SPI0 (CE1, 500 kHz) | Low-level `spidev` forced polling (10 Hz) |
-| **GNSS Receiver** | U-blox NEO-M8N | GPIO UART (Serial) | Blocking serial NMEA parsing |
+| **GNSS Receiver** | U-blox NEO-M8N | GPIO UART (`/dev/ttyAMA0`, 9600 baud) | Serial NMEA GGA parsing (`pynmea2`) |
 
 ---
 
@@ -75,28 +83,41 @@ EdgeSyncDAQ was developed and benchmarked on a compact, self-contained enclosure
 
 ```text
 EdgeSyncDAQ/
-├── app.py                          # Streamlit web UI for remote control & live monitoring
-├── collector_daemon.py             # Persistent background DAQ daemon
-├── collect.py                      # Standalone CLI recording entrypoint
+├── app.py                               # Streamlit Web UI (Control Panel, Live Dashboard, History, System Info)
+├── collector_daemon.py                  # Persistent background DAQ daemon (--config, --stop)
+├── collect.py                           # CLI entrypoint (standalone or --daemon mode)
+├── run_ablation.py                      # Basic factorial ablation runner (threads × buffer size)
+├── run_ablation_reviewed_with_bytes.py  # Randomized, multi-trial ablation runner with disk verification
+├── plot_ablation.py                     # Seaborn heatmap generator for basic ablation results
+├── plot_ablation_with_bytes.py          # Headless Matplotlib heatmap & summary generator
+├── live_demo.py / live_demo2.py         # Standalone OpenCV/Matplotlib live frame & IMU viewers
 ├── rpl_recorder/
+│   ├── __init__.py                      # Package exports (v2.2.2)
 │   ├── core/
-│   │   ├── data_collector.py       # Central multi-threaded pipeline & persistence manager
-│   │   ├── camera_handler.py       # Basler Pylon SDK interface & timestamp sync
-│   │   ├── lwir_handler.py         # LWIR thermal OpenCV interface & timestamp sync
-│   │   ├── sensor_handler.py       # Low-level SPI driver for MPU-9250 FIFO, AK8963 & BMP280
-│   │   ├── gps_handler.py          # Serial GNSS reader
-│   │   ├── state_manager.py        # Atomic file-based IPC between UI and daemon
-│   │   └── live_functions.py       # Live preview and telemetry helpers
+│   │   ├── data_collector.py            # Central multi-threaded pipeline orchestrator
+│   │   ├── data_writer.py               # Async batched & sync ablation persistence layer
+│   │   ├── diagnostics.py               # Real-time rate, queue, thermal, and CPU telemetry
+│   │   ├── post_processor.py            # Post-run clock-delta statistics & summary writer
+│   │   ├── state_manager.py             # Atomic file-based IPC between UI and daemon
+│   │   └── hardware/
+│   │       ├── camera_handler.py        # Basler Pylon SDK driver, clock sync & auto-exposure
+│   │       ├── lwir_handler.py          # LWIR thermal OpenCV V4L2 driver & clock sync
+│   │       ├── lwir_handlerV4L2.py      # Native linuxpy V4L2 buffer-timestamp LWIR driver
+│   │       ├── sensor_handler.py        # Low-level SPI driver (MPU-9250 FIFO/direct, AK8963, BMP280)
+│   │       ├── gps_handler.py           # Serial UART NMEA GGA reader
+│   │       └── board_handler.py         # Raspberry Pi SoC temperature & CPU monitor
 │   └── utils/
-│       ├── common.py               # Sensor discovery & binary parsing helpers
-│       ├── file_lock.py            # Cross-process file locking
-│       ├── sensory.py              # Hardware connection utilities
-│       └── threading.py            # Concurrent worker & queue utilities
+│       ├── common.py                    # TimeKeeper, MovingAverageWithOutlierRejection, helpers
+│       ├── file_lock.py                 # Cross-process sidecar flock & POSIX atomic JSON I/O
+│       ├── sensory.py                   # Pylon exposure/gain & camera availability utilities
+│       ├── force_release.py             # Emergency USB/process reset for locked Basler cameras
+│       └── threading.py                 # Shared-memory & parallel consumer benchmarking utilities
 └── state/
-    ├── collector_config.json       # Runtime collector configuration
-    ├── collector_settings.json     # Acquisition rates, buffer sizes, and ablation settings
-    ├── collector_state.json        # Live daemon state & status IPC file
-    └── run_history.json            # Historical recording session metadata
+    ├── collector_settings.json          # Default acquisition & ablation configuration
+    ├── collector_state.json             # Live daemon telemetry & status IPC file
+    ├── collector_pid.txt                # Active daemon process ID
+    ├── run_history.json                 # Historical session metadata (last 50 runs)
+    └── commands/                        # Queued IPC command files (start/stop)
 ```
 
 ---
@@ -121,14 +142,19 @@ Download and install the **Basler Pylon Camera Software Suite** for Linux ARM64 
 ```bash
 git clone https://github.com/<your-username>/EdgeSyncDAQ.git
 cd EdgeSyncDAQ
-pip install numpy opencv-python pillow pypylon spidev pyserial streamlit
+
+# Core acquisition, telemetry, and UI dependencies
+pip install numpy opencv-python pillow pypylon spidev pyserial pynmea2 psutil streamlit pandas plotly
+
+# Optional: ablation plotting and native V4L2 LWIR driver
+pip install matplotlib seaborn linuxpy
 ```
 
 ---
 
 ## Usage
 
-### Option A: Background Daemon + Web UI (Recommended)
+### Option A: Background Daemon + Streamlit Web UI (Recommended)
 
 1. **Start the background acquisition daemon:**
    ```bash
@@ -138,45 +164,69 @@ pip install numpy opencv-python pillow pypylon spidev pyserial streamlit
    ```bash
    streamlit run app.py --server.address 0.0.0.0
    ```
-3. Open `http://<raspberry-pi-ip>:8501` in a browser on the same network to configure parameters, monitor live sensor telemetry, and start/stop recordings.
+3. Open `http://<raspberry-pi-ip>:8501` in a browser on the same network to configure sensors, adjust pipeline/ablation flags, monitor live Plotly dashboards, or enable `systemd` auto-start on boot.
 
-### Option B: Standalone CLI Recording
+### Option B: Standalone or Daemon CLI
 
 ```bash
-python3 collect.py
+# Run standalone blocking capture for 60 seconds
+python3 collect.py 60
+
+# Trigger a 120-second recording via the background daemon
+python3 collect.py 120 --daemon
+
+# Stop an active daemon recording
+python3 collect.py --stop
 ```
 
 ---
 
 ## Configuration
 
-Acquisition parameters are controlled via `state/collector_settings.json`:
+Parameters are configured via `state/collector_settings.json` or directly in the Streamlit **Control Panel** (matching `DataCollector.__init__`):
 
 ```json
 {
-  "duration": 120,
+  "duration": 60.0,
+  "enable_basler_cam": true,
+  "enable_thermal_cam": true,
+  "enable_imu": true,
+  "enable_mag": true,
+  "enable_bmp": true,
+  "enable_gps": true,
+  "enable_board_temperature": true,
+  "enable_cpu_monitor": true,
   "target_imu_rate": 1000,
   "target_mag_rate": 100,
   "target_bmp_rate": 10,
-  "target_gps_rate": 100,
+  "target_gps_rate": 1,
   "ensure_gps_lock": true,
-  "sensor_write_buffer_size": 10000,
-  "compression_quality": 90,
+  "cam1_fps_limit": null,
+  "cam2_fps_limit": null,
+  "cam1_exposure": 10,
+  "cam1_gain": 10,
+  "use_imu_FIFO": true,
+  "fifo_max_samples": 200,
+  "enable_sensor_queue": true,
+  "enable_frame_queue": true,
+  "sensor_queue_maxsize": 10000,
+  "frame_queue_maxsize": 100,
+  "sensor_write_buffer_size": 1000,
+  "frame_writer_batch_size": 1,
   "num_frame_saver_threads": 2,
   "compress_frames": true,
-  "camera1_fps": 30,
-  "camera2_fps": 30
+  "compression_quality": 70,
+  "background_save_mode": "enabled",
+  "use_cam1_moving_average": true,
+  "use_cam2_moving_average": true,
+  "cam1_offset_avg_size": 200,
+  "cam1_calibration_frames": 10,
+  "cam2_offset_avg_size": 200,
+  "cam2_calibration_frames": 10,
+  "use_cam1_outlier_rejection": true,
+  "use_cam2_outlier_rejection": true
 }
 ```
-
-| Parameter | Description |
-| :--- | :--- |
-| `duration` | Recording duration in seconds (`0` for continuous recording until stopped). |
-| `target_imu_rate` | MPU-9250 FIFO sampling frequency in Hz (up to `1000`). |
-| `sensor_write_buffer_size` | Number of queued sensor records buffered in RAM before flushing to CSV. |
-| `num_frame_saver_threads` | Number of concurrent worker threads compressing and saving camera frames. |
-| `compress_frames` | `true` to save JPEG images using `compression_quality`; `false` for raw `.npy` arrays. |
-| `camera1_fps` / `camera2_fps` | Target capture frame rate limits for the monochrome and LWIR cameras. |
 
 ---
 
@@ -186,31 +236,41 @@ Each recording session creates a timestamped directory under `data/`:
 
 ```text
 data/YYYY-MM-DD_HH-MM-SS/
-├── frame_m/          # Monochrome frames (<synced_timestamp>.jpg or .npy)
-├── frame_t/          # Thermal LWIR frames (<synced_timestamp>.jpg or .npy)
-├── imu.csv           # ts,ax,ay,az,gx,gy,gz
-├── mag.csv           # ts,mx,my,mz
-├── bmp.csv           # ts,temp,pressure
-├── gps.csv           # ts,latitude,longitude,altitude,altitude_units,num_sats,gps_qual,horizontal_dil
-├── board.csv         # ts,temp (Raspberry Pi 5 SoC temperature in °C)
-├── cam0.csv          # Monochrome camera empirical FPS telemetry
-├── cam1.csv          # Thermal camera empirical FPS telemetry
-├── delta0.csv        # ts,delta (Monochrome hardware-to-system clock offset)
-├── delta1.csv        # ts,delta (Thermal hardware-to-system clock offset)
-└── jitter.csv        # ts,sensor_type,latency (Per-read SPI acquisition latency)
+├── frame_m/             # Monochrome frames (<synced_ts_ns>.jpg or .npy)
+├── frame_t/             # Thermal LWIR frames (<synced_ts>.jpg or .npy)
+├── imu.csv              # ts,ax,ay,az,gx,gy,gz
+├── mag.csv              # ts,mx,my,mz
+├── bmp.csv              # ts,temp,pressure
+├── gps.csv              # ts,latitude,longitude,altitude,altitude_units,num_sats,gps_qual,horizontal_dil
+├── board.csv            # ts,temp,cpu_util (Raspberry Pi 5 SoC °C & CPU %)
+├── camera.csv           # cam_id,ts,delta,is_outlier (0=Basler, 1=LWIR)
+├── jitter.csv           # ts,sensor_type,latency (Per-read SPI acquisition latency)
+└── record_summary.json  # Post-processed session metadata, FPS, thermal & clock-delta stats
 ```
 
 ---
 
 ## Benchmarking & Ablation Studies
 
-To evaluate each architectural optimization on constrained edge hardware, the pipeline supports controlled ablation studies across three axes:
+EdgeSyncDAQ supports controlled ablation experiments across acquisition, synchronization, and persistence layers:
 
-| Ablation Study | Optimized Baseline | Ablated Configuration | Primary Metrics |
+| Ablation Axis | Optimized Baseline | Ablated Configuration | Primary Metrics |
 | :--- | :--- | :--- | :--- |
-| **1. Frame Concurrency** | `num_frame_saver_threads >= 2` | `num_frame_saver_threads = 1` | `frame_q` growth, dropped frame count |
-| **2. Sensor I/O Batching** | `sensor_write_buffer_size = 10000` | `sensor_write_buffer_size = 1` | Disk flush latency, I/O contention impact on FPS |
-| **3. IMU Hardware FIFO** | SPI FIFO burst read (`read_fifo`) | Direct SPI register polling (`read_raw_accel_gyro`) | Per-sample SPI latency (`jitter.csv`), timestamp jitter |
+| **Frame Concurrency** | `num_frame_saver_threads >= 2` | `num_frame_saver_threads = 1` or `background_save_mode = "disabled"` | `frame_q` backlog, drop rate (%), write FPS |
+| **Sensor I/O Batching** | `sensor_write_buffer_size = 1000` | `sensor_write_buffer_size = 1` or `enable_sensor_queue = false` | Effective throughput (MiB/s), CPU %, shutdown time |
+| **IMU Hardware FIFO** | `use_imu_FIFO = true` (`read_fifo`) | `use_imu_FIFO = false` (`read_direct`) | Per-sample SPI latency (`jitter.csv`), CPU % |
+| **Clock Sync Filtering** | `use_cam*_moving_average = true`, `use_cam*_outlier_rejection = true` | Disabled moving average / outlier rejection | Clock-delta mean & std (`camera.csv`, `record_summary.json`) |
+
+### Running the Factorial Ablation Suite
+
+```bash
+# Run randomized multi-trial sweep (threads × sensor_write_buffer_size)
+# Preserves recordings for disk-count verification and outputs CSV + JSONL
+python3 run_ablation_reviewed_with_bytes.py
+
+# Generate high-DPI heatmaps and aggregated summary statistics
+python3 plot_ablation_with_bytes.py --input ablation_results_reviewed.csv --output ablation_plots
+```
 
 ---
 
