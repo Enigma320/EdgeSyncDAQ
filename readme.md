@@ -13,10 +13,10 @@
 
 ## Key Features
 
-- **1000 Hz SPI Hardware FIFO IMU Acquisition:** Interfaces directly with MPU-9250 registers over 8 MHz SPI, exploiting the 512-byte hardware FIFO for configurable burst reads (`fifo_max_samples`) with a toggleable direct-register polling mode (`use_imu_FIFO=False`) for ablation benchmarking.
+- **1000 Hz SPI Hardware FIFO IMU Acquisition:** Interfaces directly with MPU-9250 registers over 8 MHz SPI, exploiting the 512-byte hardware FIFO (42 samples of 12 bytes; default `fifo_max_samples` = 40) for configurable burst reads (`fifo_max_samples`) with a toggleable direct-register polling mode (`use_imu_FIFO=False`) for ablation benchmarking.
 - **Concurrent Dual-Camera Capture & Auto-Exposure:** Dedicated threads stream free-run frames from a Basler monochrome camera (via Pylon SDK with central-ROI proportional auto-exposure control) and a DatumVision Ivaster LWIR thermal camera (via OpenCV V4L2, plus an optional native `linuxpy` V4L2 buffer-timestamp backend).
 - **Robust Software-Defined Timestamp Synchronization:** Aligns heterogeneous streams to a single system clock using an $O(1)$ running-sum `MovingAverageWithOutlierRejection` filter for camera clock offsets (rejecting Linux OS scheduling jitter) and backward time interpolation for FIFO IMU bursts.
-- **Decoupled Persistence Layer (`DataWriter`):** Mitigates Raspberry Pi SD card I/O limits through zero-flush memory-buffered batch writes (relying on the Linux Page Cache) for scalar sensors and a configurable multi-threaded worker pool (`num_frame_saver_threads`, `frame_writer_batch_size`) for JPEG/NumPy frame persistence. Supports synchronous queue-bypass modes for controlled ablation studies.
+- **Decoupled Persistence Layer (`DataWriter`):** Mitigates Raspberry Pi SD card I/O limits through zero-flush memory-buffered batch writes (relying on the Linux Page Cache; default `sensor_write_buffer_size` = 1,000 samples per write) for scalar sensors and a configurable multi-threaded worker pool (`num_frame_saver_threads`, `frame_writer_batch_size`) for JPEG/NumPy frame persistence. Supports synchronous queue-bypass modes for controlled ablation studies.
 - **Real-Time Diagnostics & Automated Post-Processing:** `DiagnosticsManager` tracks per-second enqueue/write FPS, queue depths, CPU utilization, SoC temperature, and clock-offset outliers; `PostProcessor` automatically computes clock-delta statistics and writes an atomic `record_summary.json` upon completion.
 - **Decoupled Daemon, Systemd Auto-Start & Web Control UI:** Runs the acquisition pipeline in a persistent background daemon (`collector_daemon.py`) controlled remotely through a Streamlit web interface (`app.py`) via atomic, file-locked IPC (`StateManager`), with built-in `systemd` boot auto-start controls.
 - **Automated Factorial Ablation & Plotting Suite:** Includes randomized, multi-repetition ablation runners (`run_ablation_reviewed_with_bytes.py`) with disk-integrity verification and headless heatmap generators (`plot_ablation_with_bytes.py`).
@@ -92,7 +92,7 @@ EdgeSyncDAQ/
 ├── plot_ablation_with_bytes.py          # Headless Matplotlib heatmap & summary generator
 ├── live_demo.py / live_demo2.py         # Standalone OpenCV/Matplotlib live frame & IMU viewers
 ├── EdgeSyncDAQ/
-│   ├── __init__.py                      # Package exports (v2.2.2)
+│   ├── __init__.py                      # Package exports (v2.3.0)
 │   ├── core/
 │   │   ├── data_collector.py            # Central multi-threaded pipeline orchestrator
 │   │   ├── data_writer.py               # Async batched & sync ablation persistence layer
@@ -142,12 +142,14 @@ Download and install the **Basler Pylon Camera Software Suite** for Linux ARM64 
 git clone https://github.com/<your-username>/EdgeSyncDAQ.git
 cd EdgeSyncDAQ
 
-# Core acquisition, telemetry, and UI dependencies
-pip install numpy opencv-python pillow pypylon spidev pyserial pynmea2 psutil streamlit pandas plotly
+# All runtime dependencies are pinned in pyproject.toml
+pip install -e .
 
 # Optional: ablation plotting and native V4L2 LWIR driver
-pip install matplotlib seaborn linuxpy
+pip install -e ".[all]"
 ```
+
+Install the Basler Pylon SDK first. `pypylon` does not include the SDK.
 
 ---
 
@@ -205,8 +207,9 @@ Parameters are configured via `state/collector_settings.json` or directly in the
   "cam1_exposure": 5000,
   "enable_auto_exposure": false,
   "cam1_gain": 10,
+  "lwir_backend": "opencv",
   "use_imu_FIFO": true,
-  "fifo_max_samples": 200,
+  "fifo_max_samples": 40,
   "enable_sensor_queue": true,
   "enable_frame_queue": true,
   "sensor_queue_maxsize": 10000,
@@ -239,12 +242,12 @@ data/YYYY-MM-DD_HH-MM-SS/
 ├── frame_m/             # Monochrome frames (<synced_ts_ns>.jpg or .npy)
 ├── frame_t/             # Thermal LWIR frames (<ts_ns>.jpg or .npy)
 ├── imu.csv              # ts,ax,ay,az,gx,gy,gz
-├── mag.csv              # ts,mx,my,mz
+├── mag.csv              # ts,mx_uT,my_uT,mz_uT (µT, FUSE ROM sensitivity corrected)
 ├── bmp.csv              # ts,temp,pressure
-├── gps.csv              # ts,latitude,longitude,altitude,altitude_units,num_sats,gps_qual,horizontal_dil
+├── gps.csv              # ts,latitude,longitude,altitude,altitude_units,num_sats,gps_qual,horizontal_dil,rx_ts (ts = NMEA UTC fix time; rx_ts = receive time)
 ├── board.csv            # ts,temp,cpu_util (Raspberry Pi 5 SoC °C & CPU %)
 ├── camera.csv           # cam_id,ts,delta,is_outlier (0=Basler, 1=LWIR)
-├── jitter.csv           # ts,sensor_type,latency (Per-read SPI acquisition latency)
+├── jitter.csv           # ts,sensor_type,latency (time from sample time to end of read: FIFO dwell + SPI transfer)
 └── record_summary.json  # Post-processed session metadata, FPS, thermal & clock-delta stats
 ```
 

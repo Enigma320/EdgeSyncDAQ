@@ -44,7 +44,7 @@ ABLATION_CONFIG = {
     'cam1_exposure': 5000,
     'cam1_gain': 0,
     'use_imu_FIFO': True,
-    'fifo_max_samples': 200,
+    'fifo_max_samples': 40,
     'use_cam1_moving_average': True,
     'use_cam2_moving_average': True,
     'cam1_offset_avg_size': 200,

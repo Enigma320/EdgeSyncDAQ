@@ -4,7 +4,7 @@ import cv2
 import numpy as np
 
 from linuxpy.video.device import Device, VideoCapture, BufferType
-from ...utils.common import MovingAverageWithOutlierRejection
+from ...utils.common import MovingAverageWithOutlierRejection, TimeKeeper
 
 
 logger = logging.getLogger(__name__)
@@ -94,10 +94,10 @@ class LwirCameraHandler:
         Convert the V4L2 buffer timestamp to Unix epoch nanoseconds.
 
         For CLOCK_MONOTONIC:
-            epoch_ns = v4l2_monotonic_ns + realtime_ns - monotonic_ns
+            epoch_ns = v4l2_monotonic_ns + anchored_epoch_ns - monotonic_ns
 
-        The clock-domain offset is sampled once so the high-frequency
-        frame path does not repeatedly calculate it.
+        The clock-domain offset is sampled once from TimeKeeper, so an NTP
+        step during the recording cannot move the frame timestamps.
         """
         buff = frame.buff
         raw_ts = self._timeval_to_ns(buff.timestamp)
@@ -106,7 +106,7 @@ class LwirCameraHandler:
         if flags & self.V4L2_TIMESTAMP_MONOTONIC:
             if self._clock_offset_ns is None:
                 self._clock_offset_ns = (
-                    time.time_ns() - time.monotonic_ns()
+                    TimeKeeper.get_time_ns() - time.monotonic_ns()
                 )
 
             return raw_ts + self._clock_offset_ns
@@ -250,7 +250,7 @@ class LwirCameraHandler:
                 continue
 
             cam_ns = self.last_timestamp_ns
-            sys_ns = time.time_ns()
+            sys_ns = TimeKeeper.get_time_ns()
 
             delta = sys_ns - cam_ns
 

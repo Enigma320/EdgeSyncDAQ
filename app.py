@@ -45,8 +45,9 @@ CONFIG_DEFAULTS = {
     "cam1_exposure": 5000,
     "cam1_gain": 10,
     "enable_auto_exposure": False,
+    "lwir_backend": "opencv",
     "use_imu_FIFO": True,
-    "fifo_max_samples": 200,
+    "fifo_max_samples": 40,
     "enable_sensor_queue": True,
     "enable_frame_queue": True,
     "sensor_queue_maxsize": 10000,
@@ -402,6 +403,8 @@ def update_autostart():
             f"Failed to update auto-start: {e.stderr}"
         )
 
+    save_startup_delay()
+
 
 
 def load_startup_delay():
@@ -414,12 +417,22 @@ def load_startup_delay():
 
 def save_startup_settings(auto_start, delay):
     settings = {
-        "auto_start_recording": auto_start,
+        "auto_start_recording": bool(auto_start),
         "delay_seconds": int(delay)
     }
+    try:
+        STARTUP_SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with open(STARTUP_SETTINGS_FILE, "w") as f:
+            json.dump(settings, f, indent=4)
+    except OSError as e:
+        logger.error(f"Failed to save startup settings: {e}")
 
-    with open(STARTUP_SETTINGS_FILE, "w") as f:
-        json.dump(settings, f, indent=4)
+def save_startup_delay():
+    """Save the current widgets to startup_settings.json."""
+    save_startup_settings(
+        st.session_state.get("autostart_toggle", False),
+        st.session_state.get("startup_delay_input", 30),
+    )
 
 # ============ TABS ============
 tab1, tab2, tab3, tab4= st.tabs(["🎛️ Control Panel", "📊 Live Dashboard", "📜 Run History", "⚙️ System Info"])
@@ -445,21 +458,18 @@ with tab1:
     if "autostart_message" in st.session_state:
         st.info(st.session_state.autostart_message)
 
+    if "startup_delay_input" not in st.session_state:
+        st.session_state.startup_delay_input = load_startup_delay()
+
     delay = st.number_input(
         "Startup Delay (seconds)",
         min_value=0,
         max_value=3600,
-        value=load_startup_delay(),
         step=5,
+        key="startup_delay_input",
+        on_change=save_startup_delay,
         help="Time to wait before starting data collection after boot."
     )
-
-    # if st.button("Save Startup Settings"):
-    #     save_startup_settings(
-    #         auto_start=auto_start_recording,
-    #         delay=delay
-    #     )
-    #     st.success("Startup settings saved!")
     st.header("Control Panel")
     current_state = get_current_state()
     current_status = current_state.get('status', 'idle')
@@ -524,6 +534,17 @@ with tab1:
     # Defaults so these names are always bound, even if the Basler block is skipped.
     cam1_exposure = cfg_default["cam1_exposure"]
     cam1_gain = cfg_default["cam1_gain"]
+
+    lwir_backend_default = str(cfg_default.get("lwir_backend", "opencv")).lower()
+    if lwir_backend_default not in ("opencv", "v4l2"):
+        lwir_backend_default = "opencv"
+    lwir_backend = st.selectbox(
+        "LWIR backend",
+        options=["opencv", "v4l2"],
+        index=("opencv", "v4l2").index(lwir_backend_default),
+        disabled=not enable_thermal_cam,
+        help="opencv: OpenCV V4L2 capture. v4l2: linuxpy native V4L2 buffer timestamps."
+    )
 
     if enable_basler_cam:
         settings_col1, settings_col2 = st.columns(2)
@@ -670,9 +691,10 @@ with tab1:
             use_imu_FIFO = st.checkbox(
                 "Use IMU hardware FIFO", value=bool(cfg_default["use_imu_FIFO"])
             )
+            # The MPU-9250 FIFO holds 512 bytes = 42 accel+gyro samples.
             fifo_max_samples = st.number_input(
-                "FIFO max samples", min_value=1, max_value=1000,
-                value=int(cfg_default["fifo_max_samples"]), step=1
+                "FIFO max samples", min_value=1, max_value=42,
+                value=min(int(cfg_default["fifo_max_samples"]), 42), step=1
             )
         with q2:
             enable_frame_queue = st.checkbox(
@@ -753,6 +775,7 @@ with tab1:
                 'cam1_exposure': cam1_exposure,
                 'cam1_gain': cam1_gain,
                 'enable_auto_exposure': enable_auto_exposure,
+                'lwir_backend': lwir_backend,
 
                 # IMU / FIFO
                 'use_imu_FIFO': use_imu_FIFO,
@@ -822,7 +845,7 @@ with tab2:
         st.subheader("🔴 Live IMU Telemetry (from CSV)")
         
                 # Read the latest line from the file right now
-        latest_imu = get_latest_imu_data()
+        latest_imu = get_latest_imu_data()
         latest_gps = get_latest_gps_data()
         latest_bmp = get_latest_bmp_data()
         latest_mag = get_latest_mag_data()
@@ -865,13 +888,6 @@ with tab2:
                 "temp": latest_bmp["temp"],
                 "pressure": latest_bmp["pressure"]
             })
-                # Update loop
-        # latest_m = get_latest_frame_m()
-        
-        # camera_m_placeholder = st.empty()
-        
-        # if latest_m is not None:
-        #     camera_m_placeholder.image(latest_m, width='stretch')
         if latest_imu:
             accel = latest_imu['accel']
             gyro = latest_imu['gyro']
@@ -936,7 +952,7 @@ with tab2:
         
         if latest_mag:
                         # Read magnetic field values
-            mag_x = latest_mag.get('x', 0)
+            mag_x = latest_mag.get('x', 0)
             mag_y = latest_mag.get('y', 0)
             mag_z = latest_mag.get('z', 0)
 
@@ -957,14 +973,6 @@ with tab2:
 
         # --- SYSTEM METRICS (From State Manager) ---
         st.subheader("System Performance")
-        m1, m2, m3, m4, m5 = st.columns(5)
-        #with m1: st.metric("📸 Frames", f"{current_state.get('frame_count', 0):,}", f"{current_state.get('camera_fps', 0):.1f} FPS")
-        # with m2: st.metric("📱 IMU", f"{current_state.get('imu_count', 0):,}", f"{current_state.get('imu_rate', 0):.0f} Hz")
-        # with m3: st.metric("🧭 Mag", f"{current_state.get('mag_count', 0):,}", f"{current_state.get('mag_rate', 0):.0f} Hz")
-        # with m4: st.metric("🌡️ BMP", f"{current_state.get('bmp_count', 0):,}", f"{current_state.get('bmp_rate', 0):.0f} Hz")
-        # with m5: st.metric("📍 GPS", f"{current_state.get('gps_count', 0):,}", f"{current_state.get('gps_rate', 0):.0f} Hz")
-        # st.subheader("System Performance")
-
         p1, p2, p3, p4, p5 = st.columns(5)
 
         with p1:
@@ -1358,121 +1366,6 @@ with tab2:
     if st.session_state.auto_refresh and current_status == 'running':
         time.sleep(1.0) # Reduced from 2.0s to 1.0s for a snappier live data feel
         st.rerun()
-# with tab2:
-#     st.header("Live Dashboard")
-#     st.session_state.auto_refresh = st.checkbox("Auto-refresh dashboard", value=st.session_state.auto_refresh)
-
-#     current_state = get_current_state()
-#     current_status = current_state.get('status', 'idle')
-
-#     if current_status == 'running':
-#         st.session_state.queue_history['sensor'].append(current_state.get('sensor_queue_size', 0))
-#         st.session_state.queue_history['frame'].append(current_state.get('frame_queue_size', 0))
-
-#         st.subheader("Recording Progress")
-#         elapsed = current_state.get('elapsed_time', 0)
-#         duration_val = current_state.get('duration', 0)
-#         progress = min(elapsed / duration_val, 1.0) if duration_val > 0 else 0
-
-#         pcol1, pcol2 = st.columns([4, 1])  # Removed third column
-#         with pcol1:
-#             st.progress(progress)
-#         with pcol2:
-#             st.metric("Elapsed", f"{elapsed:.1f}s")
-
-#         st.subheader("Real-time Metrics")
-#         m1, m2, m3, m4, m5 = st.columns(5)
-#         with m1: st.metric("📸 Frames", f"{current_state.get('frame_count', 0):,}", f"{current_state.get('camera_fps', 0):.1f} FPS")
-#         with m2: st.metric("📱 IMU", f"{current_state.get('imu_count', 0):,}", f"{current_state.get('imu_rate', 0):.0f} Hz")
-#         with m3: st.metric("🧭 Mag", f"{current_state.get('mag_count', 0):,}", f"{current_state.get('mag_rate', 0):.0f} Hz")
-#         with m4: st.metric("🌡️ BMP", f"{current_state.get('bmp_count', 0):,}", f"{current_state.get('bmp_rate', 0):.0f} Hz")
-#         with m5: st.metric("📍 GPS", f"{current_state.get('gps_count', 0):,}", f"{current_state.get('gps_rate', 0):.0f} Hz")
-
-#         st.subheader("Queue Size Over Time")
-#         if len(st.session_state.queue_history['sensor']) > 1 or len(st.session_state.queue_history['frame']) > 1:
-#             fig = go.Figure()
-#             if len(st.session_state.queue_history['sensor']) > 1:
-#                 fig.add_trace(go.Scatter(
-#                     x=list(range(len(st.session_state.queue_history['sensor']))),
-#                     y=list(st.session_state.queue_history['sensor']),
-#                     mode='lines+markers',
-#                     line=dict(color='#4CAF50'),
-#                     marker=dict(size=4),
-#                     name="Sensor Queue"
-#                 ))
-#             if len(st.session_state.queue_history['frame']) > 1:
-#                 fig.add_trace(go.Scatter(
-#                     x=list(range(len(st.session_state.queue_history['frame']))),
-#                     y=list(st.session_state.queue_history['frame']),
-#                     mode='lines+markers',
-#                     line=dict(color='#FF5733'),
-#                     marker=dict(size=4),
-#                     name="Frame Queue"
-#                 ))
-#             fig.update_layout(
-#                 title="Queue Size (Last 60 updates)",
-#                 xaxis_title="Updates (2s intervals)",
-#                 yaxis_title="Queue Size",
-#                 height=300,
-#                 margin=dict(l=40, r=20, t=40, b=40),
-#                 plot_bgcolor='rgba(0,0,0,0)',
-#                 paper_bgcolor='rgba(0,0,0,0)'
-#             )
-#             st.plotly_chart(fig, width='stretch')
-#         else:
-#             st.info("Collecting queue data...")
-
-#         thread_status = current_state.get('thread_status', {})
-#         if thread_status:
-#             st.subheader("Thread Status")
-#             cols = st.columns(min(3, len(thread_status)))
-#             for i, (name, status) in enumerate(thread_status.items()):
-#                 emoji = "🟢" if status.get('is_alive', False) else "🔴"
-#                 col_idx = i % len(cols) if len(cols) > 0 else 0
-#                 with cols[col_idx] if len(cols) > 0 else st:
-#                     st.markdown(f"**{name}**: {emoji}")
-
-#         errors = current_state.get('errors', [])
-#         if errors:
-#             st.subheader("⚠️ Recent Errors")
-#             seen = set()
-#             for err in reversed(errors):
-#                 if err not in seen:
-#                     seen.add(err)
-#                     st.error(err)
-#                 if len(seen) >= 5:
-#                     break
-
-#     elif current_status == 'completed':
-#         st.success("✅ Recording completed successfully!")
-#         st.subheader("Final Results")
-#         # ONLY show Frames, IMU, Elapsed — NO GPS/BMP here (as requested)
-#         fc1, fc2, fc3 = st.columns(3)
-#         with fc1: st.metric("📸 Total Frames", f"{current_state.get('frame_count', 0):,}")
-#         with fc2: st.metric("📱 IMU Samples", f"{current_state.get('imu_count', 0):,}")
-#         with fc3: st.metric("⏱️ Duration", f"{current_state.get('elapsed_time', 0):.1f}s")
-
-#     elif current_status == 'error':
-#         st.error("⚠️ Error occurred during recording.")
-#         errors = current_state.get('errors', [])
-#         if errors:
-#             st.subheader("Error Details")
-#             for err in list(dict.fromkeys(reversed(errors)))[:5]:
-#                 st.error(err)
-#     else:
-#         st.info("🔴 No active recording. Start a new session from the Control Panel.")
-#         history = get_run_history()
-#         if history:
-#             st.subheader("Last Completed Run")
-#             last = history[-1]
-#             lc1, lc2, lc3 = st.columns(3)
-#             with lc1: st.metric("Duration", last.get('Duration', 'N/A'))
-#             with lc2: st.metric("Frames", f"{last.get('Frames', 0):,}")
-#             with lc3: st.metric("IMU Samples", f"{last.get('IMU Samples', 0):,}")
-
-#     if st.session_state.auto_refresh and current_status == 'running':
-#         time.sleep(2)
-#         st.rerun()
 
 # ============ TAB 3: RUN HISTORY ============
 with tab3:

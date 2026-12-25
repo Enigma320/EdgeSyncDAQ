@@ -11,7 +11,9 @@ import logging
 import datetime
 import cv2
 from .hardware import SensorHandler, CameraHandler, LwirCameraHandler, GPSHandler, BoardHandler
+from .hardware.sensor_handler import DEFAULT_FIFO_MAX_SAMPLES
 from ..utils.sensory import *
+from ..utils.common import TimeKeeper
 from .diagnostics import DiagnosticsManager
 from .data_writer import DataWriter
 from .post_processor import PostProcessor
@@ -55,7 +57,7 @@ class DataCollector:
             enable_auto_exposure = False,
             lwir_backend = "opencv", # "opencv" or "v4l2" (linuxpy native timestamps)
             use_imu_FIFO = True,
-            fifo_max_samples=200,
+            fifo_max_samples=DEFAULT_FIFO_MAX_SAMPLES,
             enable_sensor_queue=True,
             enable_frame_queue=True,
             sensor_queue_maxsize=10000,
@@ -75,12 +77,15 @@ class DataCollector:
             use_cam2_outlier_rejection=True,
             starting_delay = 0, #delay before start in seconds
             #use_cam_delta_outlier_rejection=True,
-            exposure_interval = 10,
-            **kwargs
+            exposure_interval = 10
             ):
         """
         
         """
+        # Anchor one session clock before any handler measures a clock offset.
+        # All data timestamps then use this anchored clock, so NTP steps
+        # cannot move timestamps during the recording.
+        TimeKeeper.reset_anchor()
         self.exposure_interval = exposure_interval
         # 2. Add a lock for thread-safe UI access
         self.duration = duration
@@ -202,14 +207,15 @@ class DataCollector:
             sensor_write_buffer_size=sensor_write_buffer_size,
             frame_writer_batch_size=frame_writer_batch_size,
             compress_frames=compress_frames,
-            compression_quality=compression_quality
+            compression_quality=compression_quality,
+            diag_lock=self.diag.lock
         )
         
         
     def get_diagnostics(self):
         return self.diag.get_snapshot(
             self.sensor_q_size, self.frame_q_size, self.thread_status,
-            self.start_time, record=self.is_running)
+            self.start_time, record=self.is_running)
 
     
     def reset_diagnostics(self):
@@ -223,7 +229,10 @@ class DataCollector:
             
         try:
                 
-            self._wait_for_gps_lock()
+            self.stop_event.clear()  # clear stop events from before
+            if not self._wait_for_gps_lock():
+                logger.info("Start cancelled while waiting for GPS lock")
+                return False
             self.reset_diagnostics()
             
             ###TODO
@@ -233,22 +242,21 @@ class DataCollector:
                 )
                 
             self.start_time = None
-            self.stop_event.clear()  # clear stop events from before
 
             # Interruptible starting delay (seconds).
-            deadline = time.time() + max(0.0, float(self.starting_delay or 0))
-            while time.time() < deadline:
+            deadline = time.monotonic() + max(0.0, float(self.starting_delay or 0))
+            while time.monotonic() < deadline:
                 if self.stop_event.is_set():
                     logger.info("Start cancelled during starting delay")
                     return False
-                time.sleep(min(0.05, max(0.0, deadline - time.time())))
+                time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
             if self.stop_event.is_set():
                 logger.info("Start cancelled during starting delay")
                 return False
 
             # Mark as running only after the delay, so an early stop is a no-op.
             self.is_running = True
-            self.start_time = time.time()
+            self.start_time = TimeKeeper.get_time()
             self.completion_time = None
             self.diag.data['start_timestamp'] = self.start_time
             
@@ -276,7 +284,7 @@ class DataCollector:
 
         logger.info("Stopping data collection")
         self._join_threads()
-        self.completion_time = time.time()
+        self.completion_time = TimeKeeper.get_time()
         self.close_hardware()
 
         elapsed_time = (
@@ -366,7 +374,7 @@ class DataCollector:
             
         # Check if duration has elapsed
         if self.is_running and self.duration > 0 and self.start_time:
-            elapsed = time.time() - self.start_time
+            elapsed = TimeKeeper.get_time() - self.start_time
             if elapsed >= self.duration:
                 logger.info(f"Data collection completed after {elapsed:.2f} seconds")
                 self.stop_async()
@@ -396,7 +404,7 @@ class DataCollector:
             if ret:
                 img = grab
                 cam_ns = cam.last_timestamp_ns
-                sys_ns = time.time_ns()
+                sys_ns = TimeKeeper.get_time_ns()
                 delta = sys_ns - cam_ns
                 
                 """
@@ -407,7 +415,7 @@ class DataCollector:
                     is_accepted = self.cam2.offset_avg.update(delta)
                     if not is_accepted:
                         ts_is_outlier = True
-                        self.diag.data['delta_t_outliers_count'] += 1
+                        self.diag.increment('delta_t_outliers_count')
 
                 # Use integer nanoseconds for both camera record and frame filename
                 ts_ns = cam_ns + self.cam2.offset_avg.mean_ns()
@@ -441,7 +449,9 @@ class DataCollector:
         ts_is_outlier = False # from cam use_cam2_moving_average   
         # set_exposure_and_gain(cam, self.cam1_exposure, self.cam1_gain)
         try:
-            cam.StartGrabbing(pylon.GrabStrategy_LatestImageOnly)
+            # OneByOne returns every frame in order. LatestImageOnly lets the
+            # driver drop frames without any count.
+            cam.StartGrabbing(pylon.GrabStrategy_OneByOne)
         except Exception as e:
             error_msg = f"[DataCollector] Failed to start camera grabbing: {str(e)}"
             logger.warning(error_msg)
@@ -452,42 +462,56 @@ class DataCollector:
             try:
                 grab = cam.RetrieveResult(2000, pylon.TimeoutHandling_ThrowException)
             except Exception as e:
-                # transient camera error
+                # transient camera error (timeout or acquire failure)
+                self.diag.increment('cam1_grab_failures')
                 error_msg = f"[DataCollector] Camera retrieve error: {str(e)}"
                 logger.warning(error_msg)
                 self.diag.data['errors'].append(error_msg)
                 continue
             if not grab:
+                self.diag.increment('cam1_grab_failures')
                 continue
-            if grab.GrabSucceeded():
-                img = grab.Array.copy()
-                if self.enable_auto_exposure:
-                    self.cam.control_exposure(frame=img)
-                cam_ns = grab.TimeStamp
-                sys_ns = time.time_ns()
-                delta = sys_ns - cam_ns
-               
-                #  Ablation study - conditionally update the moving average               
-                if self.use_cam1_moving_average:
-                    ts_is_outlier = False
-                    is_accepted = self.cam.offset_avg.update(delta)
-                    if not is_accepted:
-                        ts_is_outlier = True
-                        self.diag.data['delta_m_outliers_count'] += 1
-                                   
-                # ts = self.cam.get_synced_ts(cam_ns)
-                # self._save_frame_procedure('frame_m', img, ts)                    
-                ts_ns = cam_ns + self.cam.offset_avg.mean_ns()
+            try:
+                if grab.GrabSucceeded():
+                    img = grab.Array.copy()
+                    if self.enable_auto_exposure:
+                        self.cam.control_exposure(frame=img)
+                    cam_ns = grab.TimeStamp
+                    sys_ns = TimeKeeper.get_time_ns()
+                    delta = sys_ns - cam_ns
+                   
+                    #  Ablation study - conditionally update the moving average               
+                    if self.use_cam1_moving_average:
+                        ts_is_outlier = False
+                        is_accepted = self.cam.offset_avg.update(delta)
+                        if not is_accepted:
+                            ts_is_outlier = True
+                            self.diag.increment('delta_m_outliers_count')
+                                       
+                    # ts = self.cam.get_synced_ts(cam_ns)
+                    # self._save_frame_procedure('frame_m', img, ts)                    
+                    ts_ns = cam_ns + self.cam.offset_avg.mean_ns()
 
-                self._save_frame_procedure('frame_m', img, ts_ns)
+                    self._save_frame_procedure('frame_m', img, ts_ns)
 
-                payload_data = (0, ts_ns, delta, ts_is_outlier)
-                self._save_sensor_procedure('camera',
-                        payload_data,
-                        False,
+                    payload_data = (0, ts_ns, delta, ts_is_outlier)
+                    self._save_sensor_procedure('camera',
+                            payload_data,
+                            False,
+                        )
+                else:
+                    self.diag.increment('cam1_grab_failures')
+                    error_msg = (
+                        f"[DataCollector] Camera grab failed: {grab.GetErrorCode()}"
                     )
-            # time.sleep(1000)
-            grab.Release()
+                    logger.warning(error_msg)
+                    self.diag.data['errors'].append(error_msg)
+            except Exception as e:
+                error_msg = f"[DataCollector] Basler frame processing error: {str(e)}"
+                logger.warning(error_msg)
+                self.diag.data['errors'].append(error_msg)
+            finally:
+                grab.Release()
 
             
         try:
@@ -546,7 +570,7 @@ class DataCollector:
         sleep_t = 1.0 / self.target_board_rate
         
         while not self.stop_event.is_set():
-            ts = time.time()
+            ts = TimeKeeper.get_time()
             temp_c = None
             cpu_p = None
             
@@ -603,7 +627,10 @@ class DataCollector:
 
     def start(self):
         """Legacy blocking start method"""
-        self._wait_for_gps_lock()
+        self.stop_event.clear()
+        if not self._wait_for_gps_lock():
+            logger.info("Start cancelled while waiting for GPS lock")
+            return
         self.reset_diagnostics()
         ###TODO
         if self.board and self.enable_board_temperature:
@@ -612,10 +639,9 @@ class DataCollector:
             )
         self.is_running = True
 
-        self.start_time = time.time()
+        self.start_time = TimeKeeper.get_time()
         self.completion_time = None
         self.diag.data['start_timestamp'] = self.start_time
-        self.stop_event.clear()
         
         #  Open files directly if bypassing queue for ablation
         if self.sensor_q is None:
@@ -636,7 +662,7 @@ class DataCollector:
     def stop(self):
         """Legacy blocking stop method"""
         self.stop_event.set()
-        self.completion_time = time.time()
+        self.completion_time = TimeKeeper.get_time()
         self._join_threads()
         self.close_hardware()        
 
@@ -717,26 +743,64 @@ class DataCollector:
                 
         logger.info("All threads started successfully")
     
+    @staticmethod
+    def _drain_queue_as_dropped(q, drop_key, kind, diag):
+        """Remove items left in a queue and count them as dropped."""
+        if q is None:
+            return 0
+        missing = 0
+        while True:
+            try:
+                q.get_nowait()
+                missing += 1
+            except queue.Empty:
+                break
+        if missing:
+            diag.increment(drop_key, missing)
+            msg = (
+                f"[DataCollector] {kind} saver did not write "
+                f"{missing} queued items"
+            )
+            logger.error(msg)
+            diag.data['errors'].append(msg)
+        return missing
+
     def _join_threads(self):       
         # 1. Wait for all producer/reader threads (short timeout)
         for t in self.threads:
             if t is not None and not t.name.startswith("dsaver_") and t.is_alive():
                 t.join(timeout=2.0)
-        # 2. Wait for frame saver threads to finish flushing the image queue
+                if t.is_alive():
+                    msg = f"[DataCollector] Thread {t.name} did not stop within 2.0 s"
+                    logger.warning(msg)
+                    self.diag.data['errors'].append(msg)
+        # 2. Wait for saver threads to finish flushing the queues
         for t in self.threads:
             if t is not None and t.name.startswith("dsaver_") and t.is_alive():
                 t.join(timeout=60.0)  # Give 60 seconds to write remaining images and sensor data
+                if t.is_alive():
+                    msg = f"[DataCollector] Saver thread {t.name} did not finish within 60 s"
+                    logger.error(msg)
+                    self.diag.data['errors'].append(msg)
+        # 3. Count items that no saver thread wrote, so stop never loses data silently.
+        self._drain_queue_as_dropped(self.frame_q, 'frames_dropped', 'Frame', self.diag)
+        self._drain_queue_as_dropped(self.sensor_q, 'sensors_dropped', 'Sensor', self.diag)
     
     def _wait_for_gps_lock(self):
+        """Wait for a GPS fix. Return False if stop_event was set."""
         if self.gps and self.ensure_gps_lock:
-            if not self.gps.has_lock():
+            if self.stop_event.is_set():
+                return False
+            if not self.gps.has_lock(stop_event=self.stop_event):
                 logger.info("Waiting for GPS lock...")
-                while not self.gps.has_lock():
-                    time.sleep(1)
-                else:
-                    logger.info("GPS lock acquired")
+                while not self.gps.has_lock(stop_event=self.stop_event):
+                    if self.stop_event.is_set():
+                        logger.info("GPS lock wait cancelled")
+                        return False
+                logger.info("GPS lock acquired")
         else:
             logger.info("bypass gps")
+        return not self.stop_event.is_set()
             
     def _save_sensor_procedure(self, name, data, count=True):
         try:
@@ -746,9 +810,9 @@ class DataCollector:
                 self.writer.save_sensor_synchronously(name, data)
             
             if count:
-                self.diag.data[f'{name}_count'] += 1
+                self.diag.increment(f'{name}_count')
         except queue.Full:
-            self.diag.data['sensors_dropped'] += 1
+            self.diag.increment('sensors_dropped')
             logger.warning(f"[DataCollector] {name} queue full")
     
     def _save_frame_procedure(self, imtype, img, ts=None):
@@ -756,14 +820,14 @@ class DataCollector:
         if self.frame_q is None or self.background_save_mode == "disabled":
             # --- ABLATION STUDY LOGIC ---
             self.writer.save_frame_synchronously(imtype, img, ts)
-            self.diag.data[f'{imtype}_count'] += 1
+            self.diag.increment(f'{imtype}_count')
         else:
             try:
                 self.frame_q.put((imtype, img, ts), timeout=0.5)
-                self.diag.data[f'{imtype}_count'] += 1
+                self.diag.increment(f'{imtype}_count')
             except queue.Full:
-                self.diag.data['frames_dropped'] += 1
-                error_msg = f"[DataCollector] Queue full - {imtype} dropped at {str(time.time_ns())}"
+                self.diag.increment('frames_dropped')
+                error_msg = f"[DataCollector] Queue full - {imtype} dropped at {str(TimeKeeper.get_time_ns())}"
                 logger.warning(error_msg)
                 #self.diag.data['errors'].append(error_msg)
     

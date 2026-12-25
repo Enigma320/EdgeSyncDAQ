@@ -29,9 +29,9 @@ It is much faster to simply try to pull items from the queue using
 
 _SENSOR_FILES: Dict[str, Tuple[str, str]] = {
     'imu':     ('imu.csv',     'ts,ax,ay,az,gx,gy,gz\n'),
-    'mag':     ('mag.csv',     'ts,mx,my,mz\n'),
+    'mag':     ('mag.csv',     'ts,mx_uT,my_uT,mz_uT\n'),
     'bmp':     ('bmp.csv',     'ts,temp,pressure\n'),
-    'gps':     ('gps.csv',     'ts,latitude,longitude,altitude,altitude_units,num_sats,gps_qual,horizontal_dil\n'),
+    'gps':     ('gps.csv',     'ts,latitude,longitude,altitude,altitude_units,num_sats,gps_qual,horizontal_dil,rx_ts\n'),
     'board':   ('board.csv',   'ts,temp,cpu_util\n'),
     'camera':  ('camera.csv',  'cam_id,ts,delta,is_outlier\n'),
     'latency': ('jitter.csv',  'ts,sensor_type,latency\n'),
@@ -68,12 +68,15 @@ class DataWriter:
         frame_writer_batch_size: int = 1,
         compress_frames: bool = True,
         compression_quality: int = 95,
+        diag_lock: Optional[threading.Lock] = None,
     ) -> None:
         
         self.data_dir = data_dir
         self.sensor_q = sensor_q
         self.frame_q = frame_q
         self.diag = diagnostics # Reference to DiagnosticsManager.data dict
+        # Shared with DataCollector so all threads update counters under one lock.
+        self._diag_lock = diag_lock if diag_lock is not None else threading.Lock()
         self.sync_write_lock = threading.Lock()
         self.sync_files = {}
         self.compression_quality = compression_quality#config.get('compression_quality', 70)
@@ -81,7 +84,15 @@ class DataWriter:
         self.sensor_write_buffer_size = sensor_write_buffer_size
         self.frame_writer_batch_size = frame_writer_batch_size
         self.ext = ".jpg" if self.compress_frames else ".npy"
-        
+
+    @staticmethod
+    def _gps_ts(data):
+        """Use the NMEA UTC fix time when it is valid; else the receive time."""
+        utc_ts = data.get('utc_timestamp')
+        if utc_ts is not None:
+            return utc_ts
+        return data['sys_timestamp']
+
     def open_sync_files(self):# TODO IF WE HAVE IMU and ... 
         """Opens file handles for synchronous writing (used for ablation study)."""
         self.sync_files = {
@@ -95,9 +106,9 @@ class DataWriter:
         }
         # Write headers
         self.sync_files['imu'].write('ts,ax,ay,az,gx,gy,gz\n')
-        self.sync_files['mag'].write('ts,mx,my,mz\n')
+        self.sync_files['mag'].write('ts,mx_uT,my_uT,mz_uT\n')
         self.sync_files['bmp'].write('ts,temp,pressure\n')
-        self.sync_files['gps'].write('ts,latitude,longitude,altitude,altitude_units,num_sats,gps_qual,horizontal_dil\n')
+        self.sync_files['gps'].write('ts,latitude,longitude,altitude,altitude_units,num_sats,gps_qual,horizontal_dil,rx_ts\n')
         self.sync_files['board'].write('ts,temp,cpu_util\n')
         self.sync_files['camera'].write('cam_id,ts,delta,is_outlier\n')
         self.sync_files['latency'].write('ts,sensor_type,latency\n')
@@ -126,7 +137,7 @@ class DataWriter:
                     num_sats = data.get('num_sats', '')
                     gps_qual = data.get('gps_qual', '')
                     h_dil = data.get('horizontal_dil', '')
-                    line = f"{data['sys_timestamp']},{lat},{lon},{alt},{alt_units},{num_sats},{gps_qual},{h_dil}\n"
+                    line = f"{self._gps_ts(data)},{lat},{lon},{alt},{alt_units},{num_sats},{gps_qual},{h_dil},{data['sys_timestamp']}\n"
                     self.sync_files['gps'].write(line)
                     
                 elif typ == 'board':
@@ -144,7 +155,7 @@ class DataWriter:
             error_msg = f"[DataWriter] Synchronous sensor save error: {str(e)}"
             logger.warning(error_msg)
             self.diag['errors'].append(error_msg)
-            self.diag['sensors_dropped'] += 1
+            self._inc_diag('sensors_dropped')
 
     def save_frame_synchronously(self, typ, data, ts):
         """Directly saves frame to disk without using the queue.
@@ -186,9 +197,9 @@ class DataWriter:
                 open(os.path.join(self.data_dir, 'jitter.csv'), 'w') as f_jitter:
 
                 f_imu.write('ts,ax,ay,az,gx,gy,gz\n')
-                f_mag.write('ts,mx,my,mz\n')
+                f_mag.write('ts,mx_uT,my_uT,mz_uT\n')
                 f_bmp.write('ts,temp,pressure\n')
-                f_gps.write('ts,latitude,longitude,altitude,altitude_units,num_sats,gps_qual,horizontal_dil\n')
+                f_gps.write('ts,latitude,longitude,altitude,altitude_units,num_sats,gps_qual,horizontal_dil,rx_ts\n')
                 f_board.write('ts,temp,cpu_util\n')
                 f_camera.write('cam_id,ts,delta,is_outlier\n')
                 f_jitter.write('ts,sensor_type,latency\n')#TODO
@@ -224,7 +235,7 @@ class DataWriter:
                             num_sats = data.get('num_sats', '')
                             gps_qual = data.get('gps_qual', '')
                             h_dil = data.get('horizontal_dil', '')
-                            sensor_buffers['gps'].append(f"{data['sys_timestamp']},{lat},{lon},{alt},{alt_units},{num_sats},{gps_qual},{h_dil}\n")
+                            sensor_buffers['gps'].append(f"{self._gps_ts(data)},{lat},{lon},{alt},{alt_units},{num_sats},{gps_qual},{h_dil},{data['sys_timestamp']}\n")
                         elif typ == 'board':
                             # data is a tuple: (ts, temp_c, cpu_p)
                             temp_val = data[1] if data[1] is not None else ""
@@ -239,9 +250,9 @@ class DataWriter:
                     #TODO
                     """
                     "To mitigate the I/O bottleneck of the SD card, the persistence layer utilizes a zero-flush batching strategy.
-                    High-frequency sensor data is accumulated in memory buffers up to 10,000 samples. By relying on the Linux kernel's
-                    Page Cache and removing explicit flush() calls, the system reduces random write amplification, allowing the OS to
-                    coalesce small CSV updates into efficient, sequential block writes."
+                    High-frequency sensor data is accumulated in memory buffers up to sensor_write_buffer_size samples (default 1,000).
+                    By relying on the Linux kernel's Page Cache and removing explicit flush() calls, the system reduces random write
+                    amplification, allowing the OS to coalesce small CSV updates into efficient, sequential block writes."
                     """
                     for sensor_type, buffer in sensor_buffers.items():
                         if buffer:
@@ -321,13 +332,18 @@ class DataWriter:
             )
         else:
             np.save(fname, data)
-        self.diag["write_count"] += 1 # for write FPS
-
+        self._inc_diag("write_count") # for write FPS
+    
     def _log_error(self, msg: str, drop_key: Optional[str] = None) -> None:
         logger.warning(msg)
         self.diag['errors'].append(msg)
         if drop_key:
-            self.diag[drop_key] += 1
+            self._inc_diag(drop_key)
+
+    def _inc_diag(self, key: str, amount: int = 1) -> None:
+        """Increment a diagnostics counter from several saver threads."""
+        with self._diag_lock:
+            self.diag[key] = self.diag.get(key, 0) + amount
     
     def close_sync_files(self):
         """Closes file handles used for synchronous writing."""

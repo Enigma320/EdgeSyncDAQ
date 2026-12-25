@@ -1,6 +1,7 @@
 import time
-#import threading
+import threading
 from collections import deque
+from ..utils.common import TimeKeeper
 from typing import Any, Deque, Dict, List, Optional
 
 
@@ -61,11 +62,12 @@ class DiagnosticsManager:
             'mag_rate': 0,
             'bmp_rate': 0.0,
             'frame_write_fps': 0,  
-            'last_update': time.time(),
+            'last_update': TimeKeeper.get_time(),
             'errors': [],
             'thread_status': {},
             'delta_m_outliers_count': 0,
-            'delta_t_outliers_count': 0
+            'delta_t_outliers_count': 0,
+            'cam1_grab_failures': 0
         }
          
         # Counters for rate calculation
@@ -89,7 +91,14 @@ class DiagnosticsManager:
         self._last_mag_count = 0
         self._last_bmp_count = 0
         self._last_rate_calc_time = time.monotonic()
-        #self.lock = threading.Lock()
+        # One lock for counters that several threads increment.
+        self.lock = threading.Lock()
+
+    def increment(self, key, amount=1):
+        """Add to a numeric counter in a thread-safe way."""
+        with self.lock:
+            self.data[key] = self.data.get(key, 0) + amount
+
     def update_rates(self):
         """Return current diagnostic information"""
         # Update rates periodically
@@ -131,7 +140,7 @@ class DiagnosticsManager:
         """
         if record:
             self.update_rates()
-            ts_now = time.time()
+            ts_now = TimeKeeper.get_time()
             if start_time:
                 self.data['elapsed_time'] = ts_now - start_time
             self.data['sensor_queue_size_history'].append(
@@ -152,7 +161,7 @@ class DiagnosticsManager:
             })
 
             self.data['thread_status'] = thread_status
-            self.data['last_update'] = time.time()
+            self.data['last_update'] = TimeKeeper.get_time()
         return self._snapshot_copy()
 
     def _snapshot_copy(self):
@@ -167,7 +176,7 @@ class DiagnosticsManager:
                 out[key] = dict(value)
             else:
                 out[key] = value
-        return out
+        return out
     
     def record_board_temperature(self, timestamp, temp_c):
         """Append a board temperature sample and update full-run stats."""
@@ -218,7 +227,7 @@ class DiagnosticsManager:
         """Build a JSON-serializable summary of the completed recording."""
 
         if end_timestamp is None:
-            end_timestamp = time.time()
+            end_timestamp = TimeKeeper.get_time()
 
         if elapsed_time is None:
             elapsed_time = self.data.get('elapsed_time', 0.0)
@@ -256,6 +265,7 @@ class DiagnosticsManager:
                 "thermal_enqueued": self.data.get('frame_t_count', 0),
                 "total_enqueued": total_frames_enqueued,
                 "dropped": self.data.get('frames_dropped', 0),
+                "basler_grab_failures": self.data.get('cam1_grab_failures', 0),
 
                 "camera1_enqueue_fps":
                     self.data.get('camera1_enqueue_fps', 0.0),

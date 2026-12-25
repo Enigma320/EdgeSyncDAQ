@@ -1,7 +1,7 @@
 from pypylon import pylon
 import time
 import logging
-from ...utils.common import MovingAverageWithOutlierRejection
+from ...utils.common import MovingAverageWithOutlierRejection, TimeKeeper
 from ...utils.sensory import set_exposure, set_gain
 import numpy as np
 
@@ -118,7 +118,7 @@ class CameraHandler:
             try:
                 if grab.GrabSucceeded():
 
-                    sys_ns = time.time_ns()
+                    sys_ns = TimeKeeper.get_time_ns()
                     cam_ns = grab.TimeStamp
 
                     delta = sys_ns - cam_ns

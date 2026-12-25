@@ -7,6 +7,10 @@ class TimeKeeper:
     To fix the monotonic clock transitions, you need to decouple your data pipeline from the operating system's wall clock,
     which is vulnerable to NTP adjustments. By creating a unified timekeeper, you can anchor your session to a single absolute
     timestamp while using hardware performance counters for all subsequent elapsed time.
+
+    Call reset_anchor() once, before you create the handlers that calibrate their
+    clock offsets. Do not call it again while a recording runs. After that, an
+    NTP step cannot move the timestamps of the session.
     """
     _wall_anchor_s = time.time()
     _perf_anchor_s = time.perf_counter()
@@ -113,12 +117,17 @@ class MovingAverageWithOutlierRejection:
     Instead of a strict statistical Z-score, a more computationally efficient and robust method for real-time systems
     is a Dynamic Threshold (similar to a modified Z-score using Median Absolute Deviation, but simplified for speed).
     """
-    def __init__(self, size=200, outlier_threshold=3.0, use_outlier_rejection=True):
+    def __init__(self, size=200, outlier_threshold=3.0, use_outlier_rejection=True,
+                 max_consecutive_rejections=10, reanchor_tolerance_sigma=4.0):
         self.size = size
         self.data = collections.deque(maxlen=size)
         self.outlier_threshold = outlier_threshold
         self.use_outlier_rejection = use_outlier_rejection
-        
+        # A run of consistent rejected values means the level moved (e.g. a
+        # clock step). Re-anchor to the new level after this many values.
+        self.max_consecutive_rejections = max_consecutive_rejections
+        self.reanchor_tolerance_sigma = reanchor_tolerance_sigma
+
         # Running sums of values shifted relative to a baseline (x - x0).
         # The raw delta is ~1.7e18 ns, so squaring it directly would lose all
         # variance in float64. Shifting first keeps the variance accurate.
@@ -126,6 +135,9 @@ class MovingAverageWithOutlierRejection:
         self.sum = 0.0
         self.sum_sq = 0.0
         self._since_rebuild = 0
+        self._reject_run = 0
+        self._reject_ref = None
+        self.reanchor_count = 0
 
     def update(self, value):
         # If we disabled rejection for ablation, just accept everything
@@ -148,11 +160,38 @@ class MovingAverageWithOutlierRejection:
             # Subtract the baseline first to avoid float64 precision loss on ~1.7e18 ns.
             z_score = abs((value - self._baseline) - mean) / std_dev
             if z_score > self.outlier_threshold:
+                if self.max_consecutive_rejections and self.max_consecutive_rejections > 0:
+                    tolerance = max(self.reanchor_tolerance_sigma * std_dev, 1.0)
+                    if self._reject_ref is None or abs(value - self._reject_ref) > tolerance:
+                        # This is a different value, start a new run.
+                        self._reject_ref = value
+                        self._reject_run = 0
+                    self._reject_run += 1
+                    if self._reject_run >= self.max_consecutive_rejections:
+                        # A stable run of rejected values: the level has moved.
+                        # Re-anchor the filter to the new level and accept it.
+                        self.reset(value)
+                        self.reanchor_count += 1
+                        return True
                 # Outlier detected! Reject it and return False
                 return False
 
+        self._reject_run = 0
+        self._reject_ref = None
         self._append_value(value)
         return True
+
+    def reset(self, value=None):
+        """Drop all history and start a new baseline (use after a clock step)."""
+        self.data.clear()
+        self._baseline = None
+        self.sum = 0.0
+        self.sum_sq = 0.0
+        self._since_rebuild = 0
+        self._reject_run = 0
+        self._reject_ref = None
+        if value is not None:
+            self._append_value(value)
 
     def _rebuild(self):
         self._baseline = self.data[0] if self.data else None

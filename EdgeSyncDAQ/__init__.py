@@ -51,4 +51,4 @@ __all__ = [
     "check_camera_availability",
 ]
 
-__version__ = "2.2.2"
+__version__ = "2.3.0"

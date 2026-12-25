@@ -49,7 +49,7 @@ ABLATION_CONFIG = {
 
     # IMU FIFO
     "use_imu_FIFO": True,
-    "fifo_max_samples": 200,
+    "fifo_max_samples": 40,
 
     # Timestamp correction
     "use_cam1_moving_average": True,

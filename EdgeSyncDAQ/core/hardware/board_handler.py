@@ -2,6 +2,7 @@ import time
 import logging
 import psutil
 import os
+from ...utils.common import TimeKeeper
 
 logger = logging.getLogger(__name__)
 
@@ -28,15 +29,15 @@ class BoardHandler:
             with open("/sys/class/thermal/thermal_zone0/temp", "r") as f:
                 temp_millicelsius = int(f.read().strip())
             temp_celsius = temp_millicelsius / 1000.0
-            ts = time.time()
+            ts = TimeKeeper.get_time()
             return (ts, temp_celsius)
         except (FileNotFoundError, PermissionError, OSError) as e:
             logger.warning(f"[BoardHandler] Error reading temperature file: {e}")
-            ts = time.time()
+            ts = TimeKeeper.get_time()
             return (ts, None)
         except ValueError as e:
             logger.warning(f"[BoardHandler] Error converting temperature value: {e}")
-            ts = time.time()
+            ts = TimeKeeper.get_time()
             return (ts, None)
 
     def read_cpu_usage(self):
@@ -47,11 +48,11 @@ class BoardHandler:
         try:
             # interval=None makes it non-blocking, comparing to last call
             cpu_percent = psutil.cpu_percent(interval=None)
-            ts = time.time()
+            ts = TimeKeeper.get_time()
             return (ts, cpu_percent)
         except Exception as e:
             logger.warning(f"[BoardHandler] Error reading CPU usage: {e}")
-            ts = time.time()
+            ts = TimeKeeper.get_time()
             return (ts, None)
 
     def close(self):

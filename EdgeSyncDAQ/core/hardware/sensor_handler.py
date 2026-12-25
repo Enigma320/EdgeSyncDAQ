@@ -1,5 +1,5 @@
 import spidev
-from ...utils.common import to_int16
+from ...utils.common import to_int16, TimeKeeper
 import time
 import logging
 import threading
@@ -13,8 +13,16 @@ BMP_CS = 1
 
 # SPI config
 SPI_BUS = 0
-MPU_SPI_SPEED = 8000000    # 1 MHz default; you can increase if wiring allows
+MPU_SPI_SPEED = 8000000    # 8 MHz; you can lower it if the wiring is long
 BMP_SPI_SPEED = 500000
+
+# MPU-9250 FIFO is 512 bytes. One accel+gyro sample is 12 bytes, so the FIFO
+# holds at most 42 samples (about 42 ms at 1000 Hz).
+FIFO_CAPACITY_BYTES = 512
+FIFO_MAX_SAMPLES = FIFO_CAPACITY_BYTES // 12  # 42
+DEFAULT_FIFO_MAX_SAMPLES = 40                  # 2 samples of headroom
+# AK8963 16-bit output sensitivity (datasheet, typical).
+AK8963_UT_PER_LSB = 0.15
 
 # MPU registers (used)
 REG_PWR_MGMT_1 = 0x6B
@@ -33,6 +41,7 @@ REG_INT_STATUS = 0x3A
 AK8963_HXL = 0x03
 AK8963_CNTL1 = 0x0A
 AK8963_WHOAMI = 0x00
+AK8963_ASAX = 0x10  # FUSE ROM sensitivity adjustment bytes (X, Y, Z)
 
 
 # --- NEW REGISTERS for No FIFO version---
@@ -49,10 +58,17 @@ implemented for GY-91 module with the MPU-9250 IMU
 class SensorHandler:
     # Target IMU rate is needed here because of FIFO burst-polling method
     # Mag and BMP are polled sequentially - Rate is controlled by the collector
-    def __init__(self, imu_rate, use_fifo=True, fifo_max_samples=200):  # <--- Added use_fifo parameter
+    def __init__(self, imu_rate, use_fifo=True, fifo_max_samples=DEFAULT_FIFO_MAX_SAMPLES):  # <--- Added use_fifo parameter
         self.imu_rate = imu_rate
         self.use_fifo = use_fifo                   # <--- Save the configuration
-        self.fifo_max_samples = max(1, int(fifo_max_samples))
+        requested = max(1, int(fifo_max_samples))
+        if requested > FIFO_MAX_SAMPLES:
+            logger.warning(
+                f"[Sensors] fifo_max_samples={requested} exceeds the {FIFO_MAX_SAMPLES}-sample "
+                f"FIFO capacity; using {FIFO_MAX_SAMPLES}"
+            )
+            requested = FIFO_MAX_SAMPLES
+        self.fifo_max_samples = requested
 
         # Shared SPI0 lock: imu and mag loops use the same bus
         self._lock = threading.Lock()
@@ -130,15 +146,48 @@ class SensorHandler:
         # Bypass off
         self.write_reg(self.spi, 0x37, 0x00)
 
-    def _init_mag(self):
-        # Set AK8963 to continuous 16-bit 100Hz via SLV0 write
-        self.write_reg(self.spi, 0x25, 0x0C)  # SLV0_ADDR write (0x0C)
-        self.write_reg(self.spi, 0x26, 0x0A)  # SLV0_REG CNTL1
-        self.write_reg(self.spi, 0x63, 0x16)  # SLV0_DO value
-        self.write_reg(self.spi, 0x27, 0x81)  # SLV0_CTRL en + 1 byte
-        time.sleep(0.01)
+    def _write_ak8963_reg(self, reg, value, wait=0.01):
+        """Write one AK8963 register through the MPU-9250 I2C master (SLV0)."""
+        self.write_reg(self.spi, 0x25, 0x0C)   # SLV0_ADDR write (0x0C)
+        self.write_reg(self.spi, 0x26, reg)    # SLV0_REG
+        self.write_reg(self.spi, 0x63, value)  # SLV0_DO
+        self.write_reg(self.spi, 0x27, 0x81)   # SLV0_CTRL en + 1 byte
+        time.sleep(wait)
         # disable SLV0 afterwards so it doesn't interfere with FIFO
         self.write_reg(self.spi, 0x27, 0x00)
+
+    def _read_ak8963_regs(self, reg, length, wait=0.01):
+        """Read AK8963 registers through the MPU-9250 I2C master (SLV0)."""
+        self.write_reg(self.spi, 0x25, 0x0C | 0x80)  # SLV0_ADDR read
+        self.write_reg(self.spi, 0x26, reg)          # SLV0_REG
+        self.write_reg(self.spi, 0x27, 0x80 | length)  # SLV0_CTRL en + length bytes
+        time.sleep(wait)
+        data = self.read_regs(self.spi, 0x49, length)  # EXT_SENS_DATA_00
+        self.write_reg(self.spi, 0x27, 0x00)
+        return data
+
+    def _init_mag(self):
+        self.mag_scale = (1.0, 1.0, 1.0)
+        try:
+            # FUSE ROM access mode: read the sensitivity adjustment (ASA) bytes.
+            self._write_ak8963_reg(AK8963_CNTL1, 0x0F, wait=0.02)
+            asa = self._read_ak8963_regs(AK8963_ASAX, 3, wait=0.01)
+            if len(asa) >= 3 and all(0 < v < 0xFF for v in asa[:3]):
+                self.mag_scale = tuple(
+                    ((v - 128) * 0.5) / 128.0 + 1.0 for v in asa[:3]
+                )
+                logger.info(
+                    f"[Sensors] AK8963 FUSE ROM ASA={asa[:3]}, scale={self.mag_scale}"
+                )
+            else:
+                logger.warning(
+                    f"[Sensors] AK8963 FUSE ROM read invalid ({asa}); using unit scale"
+                )
+        except Exception as e:
+            logger.exception(f"[Sensors] AK8963 FUSE ROM read failed: {e}")
+
+        # Set AK8963 to continuous 16-bit 100Hz via SLV0 write
+        self._write_ak8963_reg(AK8963_CNTL1, 0x16, wait=0.01)
     def _parse_bmp_cal(self, cal):
         """Parse the BMP280 compensation coefficients from the calibration block."""
         if len(cal) < 24:
@@ -196,68 +245,6 @@ class SensorHandler:
     # ----------------------------
     # High-level read methods
     # ----------------------------
-    # def read_fifo(self, max_samples=None):
-    #     """
-    #     Dispatcher: If use_fifo is True, reads from FIFO.
-    #     If False, reads single sample directly from registers.
-    #     The `max_samples` argument allows software ablation studies for burst-size sweeps.
-    #     Returns list of (ts, ax, ay, az, gx, gy, gz, latency)
-    #     """
-    #     # if not self.use_fifo:
-    #     #     return self.read_direct()
-
-    #     try:
-    #         # read FIFO count (two registers)
-    #         cnt_h = self.read_regs(self.spi, REG_FIFO_COUNT_H, 1)[0]
-    #         cnt_l = self.read_regs(self.spi, REG_FIFO_COUNT_L, 1)[0]
-    #         count = (cnt_h << 8) | cnt_l
-    #     except Exception as e:
-    #         # SPI hiccup
-    #         logger.exception(f"[IMU] FIFO count read error {e}")
-    #         return []
-
-    #     if count < self.bytes_per_sample:
-    #         return []
-
-    #     limit = self.fifo_max_samples if max_samples is None else min(int(max_samples), self.fifo_max_samples)
-    #     n_samples = count // self.bytes_per_sample
-    #     if n_samples > limit:
-    #         n_samples = limit
-
-    #     read_len = n_samples * self.bytes_per_sample
-    #     try:
-    #         out = [REG_FIFO_R_W | 0x80] + [0x00] * read_len
-
-    #         ts_start = time.time()
-    #         resp = self.spi.xfer2(out)
-    #         ts_end = time.time()
-    #         data = resp[1:]
-    #     except Exception as e:
-    #         logger.exception(f"[IMU] FIFO burst read error: {e}")
-    #         return []
-
-    #     samples = []
-    #     ts_now = ts_start
-    #     if self.last_ts_now is None:
-    #         dt = 1.0 / self.imu_rate if self.imu_rate > 0 else 0.001
-    #     else:
-    #         dt = (ts_now - self.last_ts_now) / n_samples
-            
-    #     self.last_ts_now = ts_now
-
-    #     # assign timestamps backwards (oldest first)
-    #     for i in range(n_samples):
-    #         base = i * self.bytes_per_sample
-    #         ax = to_int16(data[base], data[base+1]) / self.accel_scale
-    #         ay = to_int16(data[base+2], data[base+3]) / self.accel_scale
-    #         az = to_int16(data[base+4], data[base+5]) / self.accel_scale
-    #         gx = to_int16(data[base+6], data[base+7]) / self.gyro_scale
-    #         gy = to_int16(data[base+8], data[base+9]) / self.gyro_scale
-    #         gz = to_int16(data[base+10], data[base+11]) / self.gyro_scale
-    #         sample_ts = ts_now - (n_samples - i) * dt
-    #         latency = ts_end - ts_now
-    #         samples.append((sample_ts, ax, ay, az, gx, gy, gz, latency))
-    #     return samples
     def read_fifo(self, max_samples=None):
             """
             Read current FIFO count, if >= one sample, burst-read FIFO_R_W for multiple samples.
@@ -298,9 +285,9 @@ class SensorHandler:
             try:
                 out = [REG_FIFO_R_W | 0x80] + [0x00] * read_len
                 with self._lock:
-                    ts_start = time.time()
+                    ts_start = TimeKeeper.get_time()
                     resp = self.spi.xfer2(out)
-                    ts_end = time.time()
+                    ts_end = TimeKeeper.get_time()
                 data = resp[1:]
             except Exception as e:
                 logger.exception(f"FIFO burst read error: {e}")
@@ -310,14 +297,16 @@ class SensorHandler:
             ts_now = ts_start
             dt = 1.0 / self.imu_rate if self.imu_rate > 0 else 0.001
 
-            # Backward timestamps, clamped so consecutive bursts never overlap.
+            # Uniform spacing at the configured hardware rate. The newest sample
+            # is one period before the burst read. A late burst keeps its
+            # spacing: if it would overlap the previous burst, move the whole
+            # burst later; do not squeeze the spacing.
             newest_ts = ts_now - dt
-            oldest_ts = ts_now - n_samples * dt
+            oldest_ts = newest_ts - (n_samples - 1) * dt
             if self._last_sample_ts is not None and oldest_ts <= self._last_sample_ts:
-                oldest_ts = self._last_sample_ts + dt
-            if n_samples > 1 and oldest_ts >= newest_ts:
-                newest_ts = oldest_ts + dt * (n_samples - 1)
-            step = (newest_ts - oldest_ts) / (n_samples - 1) if n_samples > 1 else dt
+                shift = (self._last_sample_ts + dt) - oldest_ts
+                oldest_ts += shift
+                newest_ts += shift
             self._last_sample_ts = newest_ts
 
             for i in range(n_samples):
@@ -328,8 +317,10 @@ class SensorHandler:
                 gx = to_int16(data[base+6], data[base+7]) / self.gyro_scale
                 gy = to_int16(data[base+8], data[base+9]) / self.gyro_scale
                 gz = to_int16(data[base+10], data[base+11]) / self.gyro_scale
-                sample_ts = oldest_ts + i * step
-                latency = ts_end - ts_start
+                sample_ts = oldest_ts + i * dt
+                # Time from this sample's acquisition to the end of the read
+                # (FIFO dwell plus SPI transfer).
+                latency = ts_end - sample_ts
                 samples.append((sample_ts, ax, ay, az, gx, gy, gz, latency))
             return samples
 
@@ -359,9 +350,9 @@ class SensorHandler:
                 status = self.read_regs(self.spi, REG_INT_STATUS, 1)
                 if not status or not (status[0] & 0x01):
                     return []
-                ts_start = time.time()
+                ts_start = TimeKeeper.get_time()
                 data = self.read_regs(self.spi, REG_ACCEL_XOUT_H, 14)
-                ts_end = time.time()
+                ts_end = TimeKeeper.get_time()
             
             if len(data) < 14:
                 return []
@@ -395,16 +386,17 @@ class SensorHandler:
             time.sleep(0.01)
 
             with self._lock:
-                ts = time.time()
+                ts = TimeKeeper.get_time()
                 raw = self.read_regs(self.spi, 0x49, 7)  # EXT_SENS_DATA
-                ts_end = time.time()
+                ts_end = TimeKeeper.get_time()
                 # disable again to avoid background interference
                 self.write_reg(self.spi, 0x27, 0x00)
             if len(raw) < 7:
                 return None
-            mx = to_int16(raw[1], raw[0])
-            my = to_int16(raw[3], raw[2])
-            mz = to_int16(raw[5], raw[4])
+            # Apply the FUSE ROM sensitivity adjustment and convert to uT.
+            mx = to_int16(raw[1], raw[0]) * self.mag_scale[0] * AK8963_UT_PER_LSB
+            my = to_int16(raw[3], raw[2]) * self.mag_scale[1] * AK8963_UT_PER_LSB
+            mz = to_int16(raw[5], raw[4]) * self.mag_scale[2] * AK8963_UT_PER_LSB
             # print(f"[BMP] ADC values - mz: {mz}, my: {my}, mx: {mx}")
             latency = ts_end - ts
             return (ts, mx, my, mz, latency)
@@ -425,9 +417,9 @@ class SensorHandler:
             self.write_reg(self.spi_bmp, 0xF4, 0x55)  # 010 << 5 | 101 << 2 | 01
             time.sleep(0.05)  # Max conversion time ~37ms for these oversampling settings
 
-            ts = time.time()
+            ts = TimeKeeper.get_time()
             data = self.read_regs(self.spi_bmp, 0xF7, 6)
-            ts_end = time.time()
+            ts_end = TimeKeeper.get_time()
             latency = ts_end - ts
             
             time_stamp = ts
