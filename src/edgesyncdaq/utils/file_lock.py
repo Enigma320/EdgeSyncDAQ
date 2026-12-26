@@ -4,12 +4,30 @@ These helpers protect the state files that the Streamlit UI and the
 background daemon read and write.
 """
 
-import fcntl
+from __future__ import annotations
+
 import os
 import tempfile
 import json
+import logging
+import threading
 from contextlib import contextmanager
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # Windows development hosts
+    fcntl = None
+
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
+
+logger = logging.getLogger(__name__)
+
+# Paths whose lock is held by the current thread, for reentrant use.
+_HELD_LOCKS = threading.local()
 
 __all__ = [
     # Locking
@@ -30,6 +48,10 @@ def file_lock(filepath):
     never opened for locking, so its metadata does not change while a reader
     reads it.
 
+    On Linux it uses ``fcntl.flock``. On Windows it uses ``msvcrt.locking``
+    on one byte of the sidecar file. If neither is available the lock is a
+    no-op.
+
     Args:
         filepath (str | os.PathLike): Path of the protected data file.
 
@@ -39,18 +61,51 @@ def file_lock(filepath):
     filepath = Path(filepath)
     filepath.parent.mkdir(parents=True, exist_ok=True)
     lock_path = Path(f"{filepath}.lock")
+    key = os.path.abspath(str(filepath))
+    held = getattr(_HELD_LOCKS, "paths", None)
+    if held is None:
+        held = set()
+        _HELD_LOCKS.paths = held
+    if key in held:
+        # The current thread already holds this lock.
+        yield
+        return
     fd = None
 
     try:
-        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600) #0o600 is the safe default for a lock file
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
+        # 0o600 is a safe default for a lock file.
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        locked = False
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                locked = True
+            elif msvcrt is not None:
+                # Windows locks a byte range, so make sure one byte exists.
+                os.lseek(fd, 0, os.SEEK_SET)
+                if os.fstat(fd).st_size == 0:
+                    os.write(fd, b"\0")
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                locked = True
+            held.add(key)
+            try:
+                yield
+            finally:
+                held.discard(key)
+        finally:
+            if locked:
+                try:
+                    if fcntl is not None:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    elif msvcrt is not None:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                except OSError as e:
+                    logger.warning("Could not unlock %s: %s", lock_path, e)
     finally:
         if fd is not None:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            finally:
-                os.close(fd)
+            os.close(fd)
 
 
 def atomic_write(filename, data):
@@ -58,53 +113,31 @@ def atomic_write(filename, data):
 
     The function writes a temporary file in the same folder, then renames it
     over the target. A reader sees either the old file or the new file, not
-    a partial file.
+    a partial file. No ``fsync`` is used: these are low-rate UI/IPC state
+    files.
 
     Args:
         filename (str | os.PathLike): Target file path.
         data (str): Text to write.
     """
     dir_name = os.path.dirname(filename) or '.'
-    # Create a temp file in the same directory (so os.rename is atomic)
-    with tempfile.NamedTemporaryFile(mode='w', dir=dir_name, delete=False) as tmp_file:
-        tmp_file.write(data)
-        temp_name = tmp_file.name
-
-    # os.rename is strictly atomic on POSIX systems (Linux/Raspberry Pi)
-    os.rename(temp_name, filename)
-
-# def atomic_write(filepath, data):
-#     """
-#     Atomically replace a file using a temporary file in the same directory.
-
-#     No fsync() is used intentionally: these files are low-rate UI/IPC state,
-#     and forcing storage synchronization would add unnecessary latency.
-#     """
-#     filepath = Path(filepath)
-#     filepath.parent.mkdir(parents=True, exist_ok=True)
-#     temp_name = None
-
-#     try:
-#         with tempfile.NamedTemporaryFile(
-#             mode='w',
-#             encoding='utf-8',
-#             dir=filepath.parent,
-#             prefix=f'.{filepath.name}.',
-#             suffix='.tmp',
-#             delete=False,
-#         ) as tmp_file:
-#             tmp_file.write(data)
-#             tmp_file.flush()
-#             temp_name = tmp_file.name
-
-#         os.replace(temp_name, filepath)
-#         temp_name = None
-#     finally:
-#         if temp_name is not None:
-#             try:
-#                 os.unlink(temp_name)
-#             except OSError:
-#                 pass
+    Path(dir_name).mkdir(parents=True, exist_ok=True)
+    temp_name = None
+    try:
+        # Create a temp file in the same directory (so os.replace is atomic)
+        with tempfile.NamedTemporaryFile(
+            mode='w', encoding='utf-8', dir=dir_name, delete=False
+        ) as tmp_file:
+            temp_name = tmp_file.name
+            tmp_file.write(data)
+        os.replace(temp_name, filename)
+        temp_name = None
+    finally:
+        if temp_name is not None:
+            try:
+                os.unlink(temp_name)
+            except OSError:
+                pass
 
 
 def read_json_file(filepath, default=None):
@@ -120,32 +153,23 @@ def read_json_file(filepath, default=None):
     """
     filepath = Path(filepath)
     if not filepath.exists():
-        print(f"⚠️ JS file not found {filepath}")
+        logger.warning("JSON file not found: %s", filepath)
         return default
 
     try:
         with file_lock(filepath):
-            with open(filepath, 'r') as f:
+            with open(filepath, 'r', encoding='utf-8') as f:
                 content = f.read().strip()
                 if not content:
                     return default
                 return json.loads(content)
     except (json.JSONDecodeError, FileNotFoundError, OSError) as e:
-        print(f"⚠️ Could not read JSON file {filepath}: {e}")
+        logger.warning("Could not read JSON file %s: %s", filepath, e)
         return default
     except Exception as e:
-        print(f"⚠️ Unexpected error reading JSON file {filepath}: {e}")
+        logger.warning("Unexpected error reading JSON file %s: %s", filepath, e)
         return default
 
-
-# def write_json_file(filepath, data):
-#     """Safely write a JSON file atomically."""
-#     try:
-#         json_str = json.dumps(data, indent=2)
-#         filepath.parent.mkdir(parents=True, exist_ok=True)
-#         atomic_write(str(filepath), json_str)
-#     except Exception as e:
-#         print(f"❌ Failed to write {filepath}: {e}")
 
 def write_json_file(filepath, data):
     r"""Serialize an object to JSON and write it atomically.
@@ -161,8 +185,9 @@ def write_json_file(filepath, data):
 
     try:
         json_str = json.dumps(data, indent=2, ensure_ascii=False)
-        atomic_write(filepath, json_str)
+        with file_lock(filepath):
+            atomic_write(filepath, json_str)
         return True
     except Exception as e:
-        print(f"❌ Failed to write JSON file {filepath}: {e}")
+        logger.error("Failed to write JSON file %s: %s", filepath, e)
         return False

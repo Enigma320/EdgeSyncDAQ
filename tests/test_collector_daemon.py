@@ -6,6 +6,7 @@ PID and state in memory.
 
 import importlib
 import sys
+import threading
 from unittest import mock
 
 import pytest
@@ -104,14 +105,34 @@ def test_start_failure_keeps_pid_file(daemon_module):
     assert ok is False
     assert state_manager.load_pid() == 4242
     assert state_manager.load_state()["status"] == "error"
+    # Invalid config must not overwrite the last saved config.
+    assert state_manager.config is None
 
 
-def test_signal_exit_clears_pid_file(daemon_module):
+def test_state_fields_include_board_temperature_history_key(daemon_module):
+    daemon, _ = make_daemon(daemon_module)
+    collector = mock.Mock()
+    collector.data_dir = "data/session"
+    daemon.collector = collector
+
+    fields = daemon._diagnostic_state_fields(
+        {"board_temperature_history": [{"timestamp": 1, "temp": 42.0}]}
+    )
+
+    assert fields["board_temperature_history"] == [
+        {"timestamp": 1, "temp": 42.0}
+    ]
+    assert not any("NOTES" in key for key in fields)
+
+
+def test_signal_handler_only_requests_shutdown(daemon_module):
     daemon, state_manager = make_daemon(daemon_module)
     daemon.collector = mock.Mock()
     daemon.running = True
+    daemon.shutdown_event = threading.Event()
 
-    with pytest.raises(SystemExit):
-        daemon._signal_handler(15, None)
+    daemon._signal_handler(15, None)
 
-    assert state_manager.load_pid() is None
+    assert daemon.shutdown_event.is_set()
+    assert daemon.collector.stop_async.call_count == 0
+    assert state_manager.load_pid() == 4242

@@ -1,4 +1,5 @@
 r"""Basler Pylon helpers for exposure, gain, and camera availability."""
+from __future__ import annotations
 
 from pypylon import pylon
 
@@ -18,8 +19,13 @@ def set_exposure(camera, exposure_time):
         #camera.ExposureAuto.SetValue(mode)
         set_exposure_auto(camera)
     else:
+        # Manual exposure needs ExposureAuto off.
+        try:
+            camera.ExposureAuto.SetValue("Off")
+        except Exception as e:
+            logger.warning(f"Could not disable ExposureAuto: {e}")
         camera.ExposureTime.SetValue(exposure_time)
-        print(f"Exposure set to {camera.ExposureTime.GetValue()} µs")
+        logger.info("Exposure set to %s us", camera.ExposureTime.GetValue())
 
 
 def set_gain(camera, gain):
@@ -33,10 +39,15 @@ def set_gain(camera, gain):
     if isinstance(gain, str) and gain.lower()=='auto':
         set_gain_auto(camera)
     else:
+        # Manual gain needs GainAuto off.
+        try:
+            camera.GainAuto.SetValue("Off")
+        except Exception as e:
+            logger.warning(f"Could not disable GainAuto: {e}")
         # For many Basler cameras "Gain" directly controls Analog Gain.
         # If your camera has multiple gain selectors, you can set "GainSelector" first.
         camera.Gain.SetValue(gain)
-        print(f"Gain set to {camera.Gain.GetValue()} dB")
+        logger.info("Gain set to %s dB", camera.Gain.GetValue())
 
 
 def set_exposure_and_gain(camera, exposure_time_us, gain_db):
@@ -63,7 +74,7 @@ def is_any_basler_camera_connected() -> bool:
         return len(devices) > 0
     except Exception as e:
         # Could not query the transport layer (runtime missing, etc.)
-        print(f"Error accessing pylon: {e}")
+        logger.warning("Error accessing pylon: %s", e)
         return False
 
 
@@ -74,12 +85,7 @@ def check_camera_availability():
         bool: ``True`` if the first camera opens and closes correctly.
     """
     try:
-        from pypylon import pylon
-
-        # Initialize Pylon
-        pylon.PylonInitialize()
-
-        # Get factory and devices
+        # Get factory and devices (pypylon manages the runtime lifetime)
         tl_factory = pylon.TlFactory.GetInstance()
         devices = tl_factory.EnumerateDevices()
 
@@ -113,11 +119,6 @@ def check_camera_availability():
     except Exception as e:
         logger.error(f"basler Camera check failed: {e}")
         return False
-    finally:
-        try:
-            pylon.PylonTerminate()
-        except:
-            pass
 
 
 def set_exposure_auto(camera, mode='Continuous'):
@@ -131,7 +132,7 @@ def set_exposure_auto(camera, mode='Continuous'):
     # The "ExposureAuto" node is an enumeration.
     # Valid values are typically "Off", "Once", "Continuous".
     camera.ExposureAuto.SetValue(mode)
-    print(f"ExposureAuto set to {camera.ExposureAuto.GetValue()}")
+    logger.info("ExposureAuto set to %s", camera.ExposureAuto.GetValue())
 
 
 def set_gain_auto(camera, mode='Continuous'):
@@ -143,7 +144,7 @@ def set_gain_auto(camera, mode='Continuous'):
             or ``"Continuous"``. Default: ``"Continuous"``.
     """
     camera.GainAuto.SetValue(mode)
-    print(f"GainAuto set to {camera.GainAuto.GetValue()}")
+    logger.info("GainAuto set to %s", camera.GainAuto.GetValue())
 
 
 if __name__ == "__main__":
@@ -171,13 +172,12 @@ if __name__ == "__main__":
 
         # Optionally grab a test image to verify
         # grab_result = camera.GrabOne(1000)  # 1000 ms timeout
-        # print("Image grabbed:", grab_result.GetWidth(), "x", grab_result.GetHeight())
 
         # Close the camera
         camera.Close()
 
     except Exception as e:
-        print(f"[utils] Error: {e}")
+        logger.error("[utils] Error: %s", e)
 
     finally:
         # Shut down the pylon runtime

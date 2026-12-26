@@ -11,6 +11,7 @@ Example:
     >>> collector = DataCollector(duration=10.0)
     >>> collector.start_async()
 """
+from __future__ import annotations
 
 from ._version import __version__
 from .core.hardware.sensor_handler import SensorHandler
@@ -22,13 +23,9 @@ from .core.state_manager import StateManager
 
 from .utils import (
     TimeKeeper,
-    get_all_supported_sensors,
-    all_recording_sensors,
     MovingAverage,
     MovingAverageWithOutlierRejection,
-    precise_sleep,
     to_int16,
-    time_stamp_verification,
     set_exposure,
     set_gain,
     set_exposure_and_gain,
@@ -48,13 +45,9 @@ __all__ = [
     "LwirCameraHandler",
     "StateManager",
     "TimeKeeper",
-    "get_all_supported_sensors",
-    "all_recording_sensors",
     "MovingAverage",
     "MovingAverageWithOutlierRejection",
-    "precise_sleep",
     "to_int16",
-    "time_stamp_verification",
     "set_exposure",
     "set_gain",
     "set_exposure_and_gain",

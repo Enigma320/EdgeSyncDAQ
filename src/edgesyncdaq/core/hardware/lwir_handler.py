@@ -1,4 +1,5 @@
 r"""LWIR thermal camera handler for the OpenCV/V4L2 backend."""
+from __future__ import annotations
 
 import time
 import logging
@@ -50,16 +51,22 @@ class LwirCameraHandler:
     # The camera timestamp needs the offset filter to reach the session clock.
     timestamps_pre_synced = False
 
-    def __init__(self, max_fps_limit=None, offset_avg_size=200, calibration_frames=10, use_outlier_rejection=True):
-
-        # Hardcode the known good video node
-        camera_index = 0
+    def __init__(self, max_fps_limit=None, offset_avg_size=200, calibration_frames=10, use_outlier_rejection=True, camera_index=0, use_lower_envelope=False):
+        self.camera_index = camera_index
+        self.use_lower_envelope = bool(use_lower_envelope)
         self.fps_limit = max_fps_limit
 
         self.camera = cv2.VideoCapture(camera_index, cv2.CAP_V4L2)
 
         if not self.camera.isOpened():
             logger.error(f"Error: Could not open thermal camera at index {camera_index}")
+            try:
+                self.camera.release()
+            except Exception:
+                pass
+            raise RuntimeError(
+                f"Could not open thermal camera at index {camera_index}"
+            )
         else:
             logger.info("Thermal camera opened successfully!")
             # Keep one frame in the driver queue. With a longer queue, a paced
@@ -82,14 +89,17 @@ class LwirCameraHandler:
             self.POS_MSEC_DOMAIN: MovingAverageWithOutlierRejection(
                 size=offset_avg_size,
                 use_outlier_rejection=use_outlier_rejection,
+                use_lower_envelope=self.use_lower_envelope,
             ),
             self.MONOTONIC_DOMAIN: MovingAverageWithOutlierRejection(
                 size=offset_avg_size,
                 use_outlier_rejection=use_outlier_rejection,
+                use_lower_envelope=self.use_lower_envelope,
             ),
         }
 
-        self.calibrate_offset(calibration_frames)
+        # Calibration runs at recording start, after the GPS wait and delay.
+        self.calibration_frames = calibration_frames
 
     @property
     def offset_avg(self):
@@ -200,35 +210,48 @@ class LwirCameraHandler:
         self._last_ts_in_domain = cam_ns
         return cam_ns
 
-    def calibrate_offset(self, n=10):
+    def calibrate_offset(self, n=10, stop_event=None):
         r"""Estimate the camera-to-session clock offset.
 
         Args:
             n (int, optional): Number of accepted frames to collect.
                 Default: ``10``.
+            stop_event (threading.Event | None, optional): When set, the
+                calibration stops early. Default: ``None``.
         """
         logger.info(f"[Camera] Calibrating camera timestamp offset using {n} frames... (will be calibrated actively during data collection)")
 
-        sleep_time = 0  # to limit camera fps by using sleep function.
-        if self.fps_limit:
-            sleep_time = 1 / self.fps_limit
+        period = 1.0 / self.fps_limit if self.fps_limit else 0.0
+        next_t = time.monotonic()
 
         counter = 0
         attempts = 0
         max_attempts = max(n * 10, 50)
 
         while self.camera.isOpened() and counter < n and attempts < max_attempts:
+            if stop_event is not None and stop_event.is_set():
+                break
             attempts += 1
             ret, _ = self.read()
             if ret:
                 sys_ns = TimeKeeper.get_time_ns()
                 cam_ns = self.last_timestamp_ns
                 delta = sys_ns - cam_ns
-                self.offset_avg.update(delta)
+                self.offset_avg.update(delta, t_cam=cam_ns)
                 counter += 1
 
-            if self.fps_limit:  # it's simulate FPS for camera in free run mode
-                time.sleep(sleep_time)
+            if period:
+                # Drain frames until the next pacing slot instead of sleeping,
+                # so the driver queue never holds an old frame.
+                next_t += period
+                while time.monotonic() < next_t:
+                    if stop_event is not None and stop_event.is_set():
+                        break
+                    ok, _ = self.read()
+                    if not ok:
+                        time.sleep(0.005)
+                if time.monotonic() >= next_t:
+                    next_t = time.monotonic()
 
         if counter < n:
             logger.warning(
@@ -246,7 +269,7 @@ class LwirCameraHandler:
         Returns:
             float: Session time in seconds.
         """
-        return (cam_ns + self.offset_avg.mean_ns()) / 1e9
+        return (cam_ns + self.offset_avg.mean_ns(t_cam=cam_ns)) / 1e9
 
     def close(self):
         r"""Release the OpenCV capture."""

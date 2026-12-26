@@ -77,6 +77,8 @@ ABLATION_CONFIG = {
     "frame_writer_batch_size": 16,
     "compress_frames": True,
     "compression_quality": 70,
+    # Disable time-based flushes so the buffer-size ablation is meaningful.
+    "max_flush_interval": None,
 
     # These two are overridden for each experiment.
     "num_frame_saver_threads": 2,
@@ -125,7 +127,8 @@ def run_single_experiment(threads, buffer_size):
         # Sample diagnostics during the experiment.
         # This is necessary because queue-size histories are populated
         # when get_diagnostics() is called.
-        deadline = time.monotonic() + RUN_DURATION
+        loop_started = time.monotonic()
+        deadline = loop_started + RUN_DURATION
 
         while True:
             remaining = deadline - time.monotonic()
@@ -137,15 +140,15 @@ def run_single_experiment(threads, buffer_size):
 
         # stop_async() joins the acquisition/writer threads and lets the
         # frame saver drain the queue before returning.
+        stop_started = time.monotonic()
+        recording_seconds = stop_started - loop_started
         collector.stop_async()
+        shutdown_seconds = time.monotonic() - stop_started
 
         # Get the final diagnostics only after the run has actually stopped.
         diag = collector.get_diagnostics()
 
-        actual_duration = max(
-            float(diag.get("elapsed_time", RUN_DURATION)),
-            1e-6,
-        )
+        actual_duration = max(recording_seconds, 1e-6)
 
         # frame_m_count/frame_t_count are enqueue-success counts, not
         # completed disk-write counts.
@@ -154,10 +157,14 @@ def run_single_experiment(threads, buffer_size):
             + diag.get("frame_t_count", 0)
         )
         frames_dropped = diag.get("frames_dropped", 0)
+        frames_queue_dropped = diag.get("frames_queue_dropped", 0)
 
-        total_frame_events = frames_enqueued + frames_dropped
+        # Attempted frames = enqueued + rejected at the queue. Write and
+        # drain failures happen after enqueue, so add them to the loss count.
+        total_frame_events = frames_enqueued + frames_queue_dropped
+        total_dropped = frames_dropped + frames_queue_dropped
         drop_rate = (
-            frames_dropped / total_frame_events * 100
+            total_dropped / total_frame_events * 100
             if total_frame_events > 0
             else 0.0
         )
@@ -182,20 +189,28 @@ def run_single_experiment(threads, buffer_size):
             for f in data_dir.rglob("*")
             if f.is_file()
         )
-        write_bandwidth = (
-            total_size_bytes / (1024 * 1024) / actual_duration
+        # Include the shutdown drain in the sustained write rate.
+        total_seconds = actual_duration + shutdown_seconds
+        sustained_write = (
+            total_size_bytes / (1024 * 1024) / total_seconds
+            if total_seconds > 0
+            else 0.0
         )
 
         result = {
             "threads": threads,
             "buffer_size": buffer_size,
+            "frames_dropped": frames_dropped,
+            "frames_queue_dropped": frames_queue_dropped,
             "drop_rate_percent": drop_rate,
+            "shutdown_seconds": shutdown_seconds,
             "avg_queue_backlog": avg_queue_backlog,
             "max_queue_backlog": max_queue_backlog,
             "avg_enqueue_fps": avg_enqueue_fps,
             "avg_write_fps": avg_write_fps,
             "avg_cpu_percent": avg_cpu_percent,
-            "write_bandwidth_mbs": write_bandwidth,
+            "sustained_write_mib_s": sustained_write,
+            "write_bandwidth_mbs": sustained_write,
         }
 
         print(f"Result: {result}")
@@ -214,14 +229,24 @@ def run_single_experiment(threads, buffer_size):
 
         if collector is not None:
             data_dir = Path(collector.data_dir)
+            alive = [
+                t.name
+                for t in collector.threads
+                if t is not None and t.is_alive()
+            ]
 
             # Remove experiment data only after all writer threads have stopped.
-            try:
-                if data_dir.exists():
-                    shutil.rmtree(data_dir)
-                    print(f"Cleaned up {data_dir}")
-            except Exception as e:
-                print(f"Failed to cleanup {data_dir}: {e}")
+            if alive:
+                print(
+                    f"Not removing {data_dir}: threads still alive: {alive}"
+                )
+            else:
+                try:
+                    if data_dir.exists():
+                        shutil.rmtree(data_dir)
+                        print(f"Cleaned up {data_dir}")
+                except Exception as e:
+                    print(f"Failed to cleanup {data_dir}: {e}")
 
 
 def main():
@@ -239,12 +264,16 @@ def main():
     fieldnames = [
         "threads",
         "buffer_size",
+        "frames_dropped",
+        "frames_queue_dropped",
         "drop_rate_percent",
+        "shutdown_seconds",
         "avg_queue_backlog",
         "max_queue_backlog",
         "avg_enqueue_fps",
         "avg_write_fps",
         "avg_cpu_percent",
+        "sustained_write_mib_s",
         "write_bandwidth_mbs",
     ]
 

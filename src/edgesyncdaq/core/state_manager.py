@@ -1,11 +1,16 @@
 r"""File-based IPC state store shared by the daemon and the Streamlit UI."""
+from __future__ import annotations
 
 # state_manager.py
 import json
+import logging
 import os
 import time
+import uuid
 from pathlib import Path
-from ..utils.file_lock import write_json_file, read_json_file
+from ..utils.file_lock import write_json_file, read_json_file, file_lock
+
+logger = logging.getLogger(__name__)
 
 __all__ = ["StateManager"]
 
@@ -63,9 +68,11 @@ class StateManager:
         Returns:
             bool: ``True`` if the file was written.
         """
-        state_data['last_update'] = time.time()
+        # Do not mutate the caller-owned dict.
+        state_copy = dict(state_data)
+        state_copy['last_update'] = time.time()
 
-        return write_json_file(self.state_file, state_data)
+        return write_json_file(self.state_file, state_copy)
 
     def load_state(self):
         r"""Load the daemon state.
@@ -101,7 +108,7 @@ class StateManager:
             try:
                 self.pid_file.unlink()
             except Exception as e:
-                print(f"⚠️ Could not delete PID file: {e}")
+                logger.warning("Could not delete PID file: %s", e)
 
     # ============ CONFIG ============
     def save_config(self, config):
@@ -127,10 +134,12 @@ class StateManager:
         Args:
             run_record (dict): Metadata of a completed run.
         """
-        history = self.load_history()
-        history.append(run_record)
-        history = history[-50:]  # Keep last 50
-        write_json_file(self.history_file, history)
+        # Hold the lock across read-modify-write so two updates do not race.
+        with file_lock(self.history_file):
+            history = self.load_history()
+            history.append(run_record)
+            history = history[-50:]  # Keep last 50
+            write_json_file(self.history_file, history)
 
     def load_history(self):
         r"""Load the saved run history.
@@ -149,7 +158,10 @@ class StateManager:
                 ``"stop"``.
             params (dict, optional): Command arguments. Default: ``None``.
         """
-        cmd_file = self.commands_dir / f"cmd_{int(time.time()*1000)}.json"
+        cmd_file = (
+            self.commands_dir
+            / f"cmd_{time.time_ns()}_{uuid.uuid4().hex[:8]}.json"
+        )
         cmd_data = {
             'type': command_type,
             'params': params or {},
@@ -160,27 +172,49 @@ class StateManager:
     def get_pending_commands(self):
         r"""Return all queued commands and delete their files.
 
-        Commands are read in file modification-time order, so the daemon
-        handles them in the order the UI saved them.
+        Commands are read in the nanosecond timestamp order stored in their
+        file names, so the daemon handles them in the order the UI saved
+        them even when the filesystem has coarse modification times.
 
         Returns:
             list[dict]: Pending command dictionaries.
         """
         commands = []
-        cmd_files = sorted(self.commands_dir.glob("cmd_*.json"), key=lambda x: x.stat().st_mtime)
+
+        def _order(path):
+            parts = path.name.split("_")
+            if len(parts) >= 3:
+                try:
+                    return (0, int(parts[1]), path.name)
+                except ValueError:
+                    pass
+            try:
+                return (1, path.stat().st_mtime_ns, path.name)
+            except OSError:
+                return (2, 0, path.name)
+
+        def _remove_command_file(path):
+            for target in (path, Path(f"{path}.lock")):
+                try:
+                    target.unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError as e:
+                    logger.warning("Error removing %s: %s", target, e)
+
+        cmd_files = sorted(
+            self.commands_dir.glob("cmd_*.json"), key=_order
+        )
 
         for cmd_file in cmd_files:
             try:
                 data = read_json_file(cmd_file)
                 if data:
                     commands.append(data)
-                cmd_file.unlink()
+                _remove_command_file(cmd_file)
             except Exception as e:
-                print(f"Error processing {cmd_file}: {e}")
-                try:
-                    cmd_file.unlink()
-                except:
-                    pass
+                logger.warning("Error processing %s: %s", cmd_file, e)
+                _remove_command_file(cmd_file)
         return commands
 
     def _get_default_state(self):
@@ -202,6 +236,8 @@ class StateManager:
             "frame_m_count": 0,
             "frame_t_count": 0,
             "frames_dropped": 0,
+            "frames_queue_dropped": 0,
+            "data_dir": None,
 
             # Sensor statistics
             "sensors_dropped": 0,

@@ -91,8 +91,7 @@ EdgeSyncDAQ/
 ├── collector_daemon.py                  # Persistent background DAQ daemon (--config, --stop)
 ├── collect.py                           # CLI entrypoint (standalone or --daemon mode)
 ├── prepare_daq.py                       # Keeps collector_daemon.log to its newest 5000 lines before a run
-├── live_demo.py                         # Merged live viewer: newest camera frame + IMU plots
-├── live_demo_enhanced.py                # Enhanced live viewer: mono/thermal frames and all sensor plots
+├── live_demo.py                         # Live viewer: camera frames, tabbed sensor plots, --minimal mode
 ├── docs/                                # Sphinx API documentation
 │   ├── conf.py
 │   ├── index.rst
@@ -187,6 +186,11 @@ Install the Basler Pylon SDK first. `pypylon` does not include the SDK.
    ```
 3. Open `http://<raspberry-pi-ip>:8501` in a browser on the same network to configure sensors, adjust pipeline/ablation flags, monitor live Plotly dashboards, or enable `systemd` auto-start on boot.
 
+   **Network trust boundary:** the Streamlit UI has no login. It can start
+   recordings and run `sudo systemctl` for auto-start. Bind it to `0.0.0.0`
+   only on a trusted, isolated LAN. For other networks, use a firewall or an
+   SSH tunnel and bind the server to `127.0.0.1` instead.
+
 ### Option B: Standalone or Daemon CLI
 
 ```bash
@@ -202,25 +206,25 @@ python3 collect.py --stop
 
 ### Option C: Live Viewers
 
-Watch a recording while it is written, or view a finished session. Both viewers follow the newest folder in `data/`.
+Watch a recording while it is written, or view a finished session. The viewer follows the newest folder in `data/`.
 
 ```bash
-# Merged viewer: newest camera frame + IMU plots
+# Lightweight mode: newest monochrome frame + 2-panel IMU plot
+python3 live_demo.py --minimal
+
+# Full mode: mono and thermal frames, plus tabbed IMU, magnetometer,
+# environment, system, and GPS plots
 python3 live_demo.py
 
-# Enhanced viewer: mono and thermal frames, IMU, magnetometer,
-# barometer, board telemetry, and GPS track
-python3 live_demo_enhanced.py
-
 # View one session, or list the sessions
-python3 live_demo_enhanced.py --session data/YYYY-MM-DD_HH-MM-SS
-python3 live_demo_enhanced.py --list
+python3 live_demo.py --session data/YYYY-MM-DD_HH-MM-SS
+python3 live_demo.py --list
 
 # Show only the plots
-python3 live_demo_enhanced.py --no-camera
+python3 live_demo.py --no-camera
 ```
 
-Keys: `q` or `Esc` quits. In the enhanced viewer, `p` pauses or resumes updates, and `r` reads the files again from the start.
+Use the tab buttons above the plots, or keys `1` to `5`, to switch sensor tabs. Keys: `q` or `Esc` quits. `p` pauses or resumes updates. `r` reads the files again from the start.
 
 ---
 

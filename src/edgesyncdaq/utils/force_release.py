@@ -4,15 +4,20 @@ r"""Emergency release of a locked Basler camera.
 Only kills processes that belong to the recorder (daemon, CLI, Streamlit UI).
 It does not kill unrelated Python processes.
 """
+from __future__ import annotations
+
+import glob
+import json
 import os
 import time
 import subprocess
+from pathlib import Path
 
 # Command-line patterns that identify recorder processes only.
 RECORDER_PATTERNS = (
-    "collector_daemon.py",
-    "collect.py",
-    "streamlit run .*app.py",
+    r"python[0-9.]* ([^ ]*/)?collector_daemon\.py( |$)",
+    r"python[0-9.]* ([^ ]*/)?collect\.py( |$)",
+    r"streamlit run ([^ ]*/)?app\.py( |$)",
 )
 
 
@@ -34,27 +39,80 @@ def _kill_matching(pattern):
         print(f"Could not kill processes matching {pattern}: {e}")
 
 
+def _find_basler_usb_devices(sysfs_root="/sys/bus/usb/devices"):
+    r"""Return ``authorized`` paths for USB devices with Basler vendor ID."""
+    paths = []
+    for vendor_file in glob.glob(os.path.join(sysfs_root, "*", "idVendor")):
+        try:
+            with open(vendor_file, "r", encoding="ascii") as f:
+                vendor = f.read().strip().lower()
+        except OSError:
+            continue
+        if vendor == "2676":
+            authorized = os.path.join(os.path.dirname(vendor_file), "authorized")
+            if os.path.exists(authorized):
+                paths.append(authorized)
+    return paths
+
+
+def _kill_recorded_daemon():
+    r"""Kill the daemon PID saved in state/collector_pid.txt, if it is alive."""
+    pid_path = Path(__file__).resolve().parents[3] / "state" / "collector_pid.txt"
+    try:
+        with open(pid_path, "r", encoding="utf-8") as f:
+            pid = int(json.load(f).get("pid"))
+        os.kill(pid, 0)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return
+    try:
+        subprocess.run(["sudo", "kill", "-9", str(pid)], check=False)
+        print(f"Killed recorder daemon PID {pid}")
+    except Exception as e:
+        print(f"Could not kill daemon PID {pid}: {e}")
+
+
 def force_release_camera():
     r"""Kill recorder processes and reset the Basler USB device.
 
-    This helper is for recovery on the Raspberry Pi. It kills only the
-    recorder processes listed in :data:`RECORDER_PATTERNS`, resets the USB
-    device, clears shared memory files, and waits for the device to come
-    back.
+    This helper is for recovery on the Raspberry Pi. It first kills the
+    daemon recorded in the state file, then the remaining recorder processes
+    listed in :data:`RECORDER_PATTERNS`. It resets every USB device with the
+    Basler vendor ID, clears shared memory files, and waits for the device
+    to come back.
     """
     print("Force releasing Basler camera...")
 
+    _kill_recorded_daemon()
     # Kill only recorder processes (not all Python processes).
     for pattern in RECORDER_PATTERNS:
         _kill_matching(pattern)
 
-    # Reset USB device
-    os.system("sudo sh -c 'echo 0 > /sys/bus/usb/devices/4-1/authorized'")
+    # Reset Basler USB devices found by vendor ID (2676 = Basler AG).
+    devices = _find_basler_usb_devices()
+    if not devices:
+        print("No Basler USB device found under /sys/bus/usb/devices")
+    for authorized in devices:
+        subprocess.run(
+            ["sudo", "tee", authorized],
+            input="0\n",
+            text=True,
+            stdout=subprocess.DEVNULL,
+            check=False,
+        )
     time.sleep(1)
-    os.system("sudo sh -c 'echo 1 > /sys/bus/usb/devices/4-1/authorized'")
+    for authorized in devices:
+        subprocess.run(
+            ["sudo", "tee", authorized],
+            input="1\n",
+            text=True,
+            stdout=subprocess.DEVNULL,
+            check=False,
+        )
 
     # Clean shared memory used by the recorder
-    os.system("sudo rm -rf /dev/shm/img_shm_*")
+    shm_paths = glob.glob("/dev/shm/img_shm_*")
+    if shm_paths:
+        subprocess.run(["sudo", "rm", "-rf", *shm_paths], check=False)
 
     # Wait for device to reinitialize
     time.sleep(3)

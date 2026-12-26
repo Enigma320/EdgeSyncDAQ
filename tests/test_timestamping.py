@@ -56,6 +56,10 @@ def make_fifo_sensor(dt_nominal):
     sens.actual_imu_rate = 1.0 / dt_nominal
     sens._last_sample_ts = None
     sens._last_burst_ts = None
+    sens._fifo_grid_last_ns = None
+    sens._fifo_phase_ns = 0
+    from collections import deque
+    sens._fifo_phase_obs = deque(maxlen=sens.PHASE_WINDOW)
     sens.spi = FakeSpi()
     return sens
 
@@ -64,34 +68,35 @@ def test_fifo_bursts_follow_a_faster_imu_clock_without_forward_ratchet():
     dt_nominal = 0.003
     real_dt = dt_nominal * 0.96  # IMU clock runs 4% faster than the Pi clock
     sens = make_fifo_sensor(dt_nominal)
-    fake_now = [1000.0]
+    fake_now_ns = [1_000 * 1_000_000_000]
     newest = []
     last_samples = []
 
     with mock.patch.object(
         sensor_handler.TimeKeeper,
-        "get_time",
-        side_effect=lambda: fake_now[0],
+        "get_time_ns",
+        side_effect=lambda: fake_now_ns[0],
     ):
         for _ in range(400):
-            fake_now[0] += 10 * real_dt
+            fake_now_ns[0] += int(round(10 * real_dt * 1e9))
             sens.spi.set_samples(10)
             samples = sens.read_fifo()
             assert len(samples) == 10
+            assert all(isinstance(s[0], int) for s in samples)
             # No sample may be stamped after the read time.
             assert all(s[7] >= 0 for s in samples)
-            assert samples[-1][0] <= fake_now[0]
+            assert samples[-1][0] <= fake_now_ns[0]
             newest.append(samples[-1][0])
             last_samples = samples
 
     # The tracked period follows the real IMU clock.
     assert sens._dt_est == pytest.approx(real_dt, rel=0.01)
-    spacing = last_samples[1][0] - last_samples[0][0]
-    assert spacing == pytest.approx(real_dt, rel=0.01)
+    spacing_ns = last_samples[1][0] - last_samples[0][0]
+    assert spacing_ns == pytest.approx(real_dt * 1e9, rel=0.01)
     # The newest sample stays anchored near the arrival time; it does not
     # drift ahead of the Pi clock.
-    age = fake_now[0] - newest[-1]
-    assert 0.0 < age <= 2.0 * dt_nominal
+    age_ns = fake_now_ns[0] - newest[-1]
+    assert 0 <= age_ns <= 2.0 * dt_nominal * 1e9
 
 
 def test_first_burst_spacing_uses_actual_divider_rate():
@@ -101,13 +106,45 @@ def test_first_burst_spacing_uses_actual_divider_rate():
 
     with mock.patch.object(
         sensor_handler.TimeKeeper,
-        "get_time",
-        side_effect=lambda: 10.0,
+        "get_time_ns",
+        side_effect=lambda: 10_000_000_000,
     ):
         samples = sens.read_fifo()
 
+    assert all(isinstance(s[0], int) for s in samples)
     spacing = samples[1][0] - samples[0][0]
-    assert spacing == pytest.approx(0.003, rel=1e-9)
+    assert spacing == pytest.approx(3_000_000, rel=1e-9)
+
+
+def test_fifo_phase_lock_keeps_spacing_smooth_with_read_jitter():
+    dt_nominal = 0.003
+    sens = make_fifo_sensor(dt_nominal)
+    dt_ns = 3_000_000
+    base_delay_ns = 500_000
+    true_ts = 100 * 10**9
+    now_ns = true_ts + base_delay_ns
+    stamps = []
+
+    def fake_now():
+        return now_ns
+
+    with mock.patch.object(
+        sensor_handler.TimeKeeper, "get_time_ns", side_effect=fake_now
+    ):
+        for i in range(120):
+            jitter = 5_000_000 if i % 2 else 0
+            now_ns = true_ts + base_delay_ns + jitter
+            sens.spi.set_samples(1)
+            samples = sens.read_fifo()
+            assert samples[-1][0] <= now_ns
+            assert samples[0][7] >= 0
+            stamps.append(samples[0][0])
+            true_ts += dt_ns
+
+    # Lower-envelope phase lock rejects the upward read jitter: the
+    # inter-burst spacing stays near the IMU period.
+    diffs = [stamps[i + 1] - stamps[i] for i in range(30, 119)]
+    assert max(diffs) - min(diffs) <= 0.01 * dt_ns
 
 
 class WriteOnlySpi:
@@ -165,9 +202,11 @@ def make_lwir_collector(cam, stop_event):
     collector._save_sensor_procedure = (
         lambda name, data, count=True: calls.append((name, data))
     )
-    collector._save_frame_procedure = (
-        lambda typ, img, ts: calls.append((typ, img, ts))
-    )
+    def _save_frame(typ, img, ts):
+        calls.append((typ, img, ts))
+        return True
+
+    collector._save_frame_procedure = _save_frame
     return collector, calls
 
 
@@ -197,8 +236,9 @@ def test_v4l2_lwir_loop_keeps_capture_time_and_logs_delivery_latency():
     latency = [c for c in calls if c[0] == "latency"][0][1]
     assert camera[1] == cam_ns
     assert frame[2] == cam_ns
-    assert latency == (cam_ns, "lwir", delivery)
-    assert cam.closed
+    assert latency == (cam_ns, "lwir", delivery / 1e9)
+    # The loop no longer closes the camera; close_hardware owns teardown.
+    assert not cam.closed
 
 
 def test_opencv_monotonic_lwir_loop_marks_arrival_time_as_outlier():
@@ -249,3 +289,18 @@ def test_opencv_pos_msec_lwir_loop_still_adds_the_offset():
     camera = [c for c in calls if c[0] == "camera"][0][1]
     assert camera[1] == sys_ns
     assert camera[3] is False
+
+
+def test_close_hardware_closes_lwir_camera():
+    collector = object.__new__(DataCollector)
+    collector.cam = None
+    collector.sens = None
+    collector.gps = None
+    collector.board = None
+    collector._alive_threads = set()
+    cam = FakeLwirCam([], threading.Event())
+    collector.cam2 = cam
+
+    collector.close_hardware()
+
+    assert cam.closed

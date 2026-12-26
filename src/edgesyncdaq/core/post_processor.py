@@ -1,4 +1,5 @@
 r"""Post-run statistics for camera clock deltas and record summary output."""
+from __future__ import annotations
 
 import logging
 from ..utils.file_lock import write_json_file
@@ -46,7 +47,10 @@ class PostProcessor:
         Returns:
             None: Results are stored on the instance attributes.
         """
-        # file_path = "data.csv"
+        self.delta_avg_lwir = None
+        self.delta_std_lwir = None
+        self.delta_avg_basler = None
+        self.delta_std_basler = None
         file_path = Path(self.data_dir) / "camera.csv"
         if not file_path.exists():
             return
@@ -56,16 +60,20 @@ class PostProcessor:
             reader = csv.DictReader(file)
 
             for row in reader:
-                cam_id = int(row["cam_id"])
-                # Parse delta as an exact integer nanosecond value.
-                delta_text = row["delta"].strip()
                 try:
-                    delta = int(delta_text)
-                except ValueError:
-                    delta = int(round(float(delta_text)))
-                is_outlier = row["is_outlier"].strip().lower() in {
-                    "1", "true"
-                }
+                    cam_id = int(row["cam_id"])
+                    # Parse delta as an exact integer nanosecond value.
+                    delta_text = row["delta"].strip()
+                    try:
+                        delta = int(delta_text)
+                    except ValueError:
+                        delta = int(round(float(delta_text)))
+                    is_outlier = row["is_outlier"].strip().lower() in {
+                        "1", "true"
+                    }
+                except (ValueError, KeyError):
+                    # Skip a malformed row; keep the summary writeable.
+                    continue
 
                 if cam_id in deltas and not is_outlier:
                     deltas[cam_id].append(delta)
@@ -88,7 +96,7 @@ class PostProcessor:
                     self.delta_std_lwir = std
 
             else:
-                print(f"Camera {cam_id}: No valid samples.")
+                logger.info(f"[PostProcessor] Camera {cam_id}: No valid samples.")
 
     def write_record_summary(self, summary):
         r"""Add delta statistics to a summary and write it to disk.
@@ -114,13 +122,18 @@ class PostProcessor:
         # delta values are read overhead only. Do not report them as clock
         # synchronization statistics.
         lwir_info = summary.get("timestamping", {}).get("lwir", {})
-        if lwir_info.get("arrival_time_only"):
+        # Arrival-time and V4L2 kernel-timestamp deltas are delivery latency,
+        # not a camera clock offset. Do not report them with Basler offsets.
+        if (
+            lwir_info.get("arrival_time_only")
+            or lwir_info.get("source") == "v4l2_capture_timestamp"
+        ):
             summary["delta"]["avg"]["lwir"] = None
             summary["delta"]["std"]["lwir"] = None
 
         if write_json_file(summary_path, summary):
-            logger.info(f"[DataWriter] Record summary saved: {summary_path}")
+            logger.info(f"[PostProcessor] Record summary saved: {summary_path}")
             return True
 
-        logger.error(f"[DataWriter] Failed to save record summary: {summary_path}")
+        logger.error(f"[PostProcessor] Failed to save record summary: {summary_path}")
         return False

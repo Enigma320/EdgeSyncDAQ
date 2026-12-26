@@ -52,6 +52,9 @@ docs = [
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+edgesyncdaq = ["py.typed"]
+
 [tool.setuptools.dynamic]
 version = { attr = "edgesyncdaq._version.__version__" }
 

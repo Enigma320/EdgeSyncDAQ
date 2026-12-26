@@ -1,11 +1,12 @@
 import streamlit as st
+import subprocess
 import time
 import pandas as pd
 import plotly.graph_objects as go
 import os
 #from state_manager import StateManager
 from edgesyncdaq import StateManager
-from edgesyncdaq.utils.file_lock import read_json_file
+from edgesyncdaq.utils.file_lock import read_json_file, write_json_file
 from edgesyncdaq.utils.common import read_last_line_from
 from collections import deque
 from pathlib import Path
@@ -46,11 +47,11 @@ CONFIG_DEFAULTS = {
     "cam1_exposure": 5000,
     "cam1_gain": 10,
     "enable_auto_exposure": False,
+    "enable_software_auto_exposure": True,
     "lwir_backend": "opencv",
     "use_imu_FIFO": True,
     "fifo_max_samples": 40,
     "enable_sensor_queue": True,
-    "enable_frame_queue": True,
     "sensor_queue_maxsize": 10000,
     "frame_queue_maxsize": 100,
     "frame_writer_batch_size": 1,
@@ -63,8 +64,17 @@ CONFIG_DEFAULTS = {
     "cam2_calibration_frames": 10,
     "use_cam1_outlier_rejection": True,
     "use_cam2_outlier_rejection": True,
+    "use_cam1_lower_envelope": False,
+    "use_cam2_lower_envelope": False,
     "starting_delay": 0,
     "exposure_interval": 10,
+    "max_flush_interval": None,
+    "lwir_camera_index": 0,
+    "pin_threads": True,
+    "acquisition_cores": [0, 1],
+    "frame_saver_cores": [2, 3],
+    "elevate_imu_priority": True,
+    "monitoring_deque_size": 600,
 }
 
 cfg_loaded = read_json_file(path) or {}
@@ -84,9 +94,6 @@ if 'state_manager' not in st.session_state:
 if 'auto_refresh' not in st.session_state:
     st.session_state.auto_refresh = True
 
-if 'error_messages' not in st.session_state:
-    st.session_state.error_messages = deque(maxlen=10)
-
 if 'queue_history' not in st.session_state:
     st.session_state.queue_history = {'sensor': deque(maxlen=60), 'frame': deque(maxlen=60)}
 
@@ -98,8 +105,6 @@ if 'sensor_data_history' not in st.session_state:
         'mag': deque(maxlen=100)       # Store last 100 magnetometer readings
     }
 
-if 'last_sensor_update' not in st.session_state:
-    st.session_state.last_sensor_update = time.time()
 # Custom CSS
 st.markdown("""
 <style>
@@ -123,15 +128,29 @@ def is_collector_running():
         pid = st.session_state.state_manager.load_pid()
         if not pid:
             return False
-        os.kill(pid, 0)  # Check if process exists
-        return True
-    except OSError:
-        # Process doesn't exist
-        st.session_state.state_manager.clear_pid()
-        return False
+        try:
+            os.kill(pid, 0)  # Check if process exists
+            return True
+        except ProcessLookupError:
+            # Process doesn't exist
+            st.session_state.state_manager.clear_pid()
+            return False
+        except PermissionError:
+            # Process exists but belongs to another user (for example root).
+            return True
+        except OSError:
+            return False
     except Exception as e:
         logger.error(f"Error checking if collector is running: {e}")
         return False
+
+def _to_float(value):
+    """Return value as float, or None when it is not numeric."""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
 
 def get_current_state():
     try:
@@ -155,7 +174,26 @@ def get_run_history():
         logger.error(f"Error loading run history: {e}")
         return []
 
+def _active_session_dir(data_dir="data", state=None):
+    """Return the active session folder, or the newest session folder."""
+    base_path = Path(data_dir)
+    if not base_path.exists():
+        return None
+    if state is None:
+        state = get_current_state()
+    active = state.get('data_dir')
+    if active and Path(active).is_dir():
+        return Path(active)
+    subdirs = [d for d in base_path.iterdir() if d.is_dir()]
+    if not subdirs:
+        return None
+    return max(subdirs, key=lambda d: (d.stat().st_mtime, d.name))
+
+
 def send_start_command(config):
+    if not is_collector_running():
+        st.error("\u274c Collector daemon is not running. Start it first.")
+        return
     try:
         st.session_state.state_manager.save_command('start', config)
         st.success("✅ Start command sent!")
@@ -173,29 +211,13 @@ def send_stop_command():
     except Exception as e:
         st.error(f"❌ Failed to send stop: {e}")
 
-def get_latest_sensor_data():
-    """Get the latest sensor readings from the system"""
-    current_state = get_current_state()
-    
-    sensor_data = {
-        'imu': {
-            'accel': current_state.get('latest_accel', {'x': 0, 'y': 0, 'z': 0}),
-            'gyro': current_state.get('latest_gyro', {'x': 0, 'y': 0, 'z': 0}),
-            'temperature': current_state.get('imu_temperature', 0)
-        }
-    }
-    return sensor_data
-
-
-def get_latest_imu_data(data_dir="data"):
+def get_latest_imu_data(data_dir="data", state=None):
     """Read the latest IMU data from the most recent session's imu.csv"""
-    base_path = Path(data_dir)
-    if not base_path.exists(): return None
-    subdirs = [d for d in base_path.iterdir() if d.is_dir()]
-    if not subdirs: return None
-        
-    latest_dir = max(subdirs, key=lambda d: d.name)
+    latest_dir = _active_session_dir(data_dir, state=state)
+    if latest_dir is None: return None
     imu_file = latest_dir / "imu.csv"    
+    if not imu_file.exists():
+        return None
     try:
         with open(imu_file, 'rb') as f:
             try:
@@ -215,15 +237,10 @@ def get_latest_imu_data(data_dir="data"):
         logger.error(f"Error reading imu.csv: {e}")
     return None
 
-def get_latest_bmp_data(data_dir="data"):
+def get_latest_bmp_data(data_dir="data", state=None):
     """Efficiently grabs the last line of the most recent bmp.csv for Streamlit UI"""
-    base_path = Path(data_dir)
-    if not base_path.exists(): return None
-    
-    subdirs = [d for d in base_path.iterdir() if d.is_dir()]
-    if not subdirs: return None
-        
-    latest_dir = max(subdirs, key=lambda d: d.name)
+    latest_dir = _active_session_dir(data_dir, state=state)
+    if latest_dir is None: return None
     bmp_file = latest_dir / "bmp.csv"
     
     if not bmp_file.exists(): return None
@@ -248,14 +265,10 @@ def get_latest_bmp_data(data_dir="data"):
         
     return None
 
-def get_latest_gps_data(data_dir="data"):
+def get_latest_gps_data(data_dir="data", state=None):
     """Read the latest GPS data from the most recent session's gps.csv"""
-    base_path = Path(data_dir)
-    if not base_path.exists(): return None
-    subdirs = [d for d in base_path.iterdir() if d.is_dir()]
-    if not subdirs: return None
-        
-    latest_dir = max(subdirs, key=lambda d: d.name)
+    latest_dir = _active_session_dir(data_dir, state=state)
+    if latest_dir is None: return None
     gps_file = latest_dir / "gps.csv"
     
     if not gps_file.exists(): return None
@@ -281,14 +294,10 @@ def get_latest_gps_data(data_dir="data"):
         logger.error(f"Error reading gps.csv: {e}")
     return None
 
-def get_latest_mag_data(data_dir="data"):
+def get_latest_mag_data(data_dir="data", state=None):
     """Read the latest Magnetometer data from the most recent session's mag.csv"""
-    base_path = Path(data_dir)
-    if not base_path.exists(): return None
-    subdirs = [d for d in base_path.iterdir() if d.is_dir()]
-    if not subdirs: return None
-        
-    latest_dir = max(subdirs, key=lambda d: d.name)
+    latest_dir = _active_session_dir(data_dir, state=state)
+    if latest_dir is None: return None
     mag_file = latest_dir / "mag.csv"
     
     if not mag_file.exists(): return None
@@ -307,55 +316,23 @@ def get_latest_mag_data(data_dir="data"):
         logger.error(f"Error reading mag.csv: {e}")
     return None
 
-import cv2
-from pathlib import Path
-def get_latest_frame_m(data_dir="data"):
-    """
-    Read the latest camera frame from the 'frame_m' directory 
-    inside the most recent session folder.
-    """
-    base_path = Path(data_dir)
-    if not base_path.exists():
-        return None
-    
-    # find the last saving directory folder (like 2026-06-02_13-32-17)
-    subdirs = [d for d in base_path.iterdir() if d.is_dir()]
-    if not subdirs:
-        return None
-        
-    latest_dir = max(subdirs, key=lambda d: d.name)
-    
-        # Main camera folder (frame_m)
-    frame_m_dir = latest_dir / "frame_m"
-    
-    if not frame_m_dir.exists() or not frame_m_dir.is_dir():
-        return None
-        
-        # Find image files in folder (jpg or png)
-    image_files = [f for f in frame_m_dir.iterdir() if f.is_file() and f.suffix.lower() in ['.jpg', '.jpeg', '.png']]
-    
-    if not image_files:
-        return None
-        
-        # Find newest file by name (filenames are timestamps or frame numbers)
-    latest_image_file = max(image_files, key=lambda f: f.name)
-    
-    try:
-        # خواندن تصویر با OpenCV
-        frame = cv2.imread(str(latest_image_file))
-        
-        if frame is not None:
-            # تبدیل فرمت رنگی از BGR (استاندارد OpenCV) به RGB (استاندارد Streamlit)
-            frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            return frame_rgb
-            
-    except Exception as e:
-        logger.error(f"Error reading image {latest_image_file}: {e}")
-        
-    return None
 
+@st.cache_data(ttl=30)
+def get_storage_usage(data_dir_path):
+    """Return (file_count, total_size_bytes), cached for 30 seconds."""
+    data_dir = Path(data_dir_path)
+    total_size = 0
+    file_count = 0
+    for filepath in data_dir.rglob("*"):
+        try:
+            if filepath.is_file():
+                total_size += filepath.stat().st_size
+                file_count += 1
+        except FileNotFoundError:
+            # A file disappeared during the scan.
+            continue
+    return file_count, total_size
 
-import subprocess
 
 def get_autostart_status():
     try:
@@ -376,6 +353,12 @@ def get_autostart_status():
         return False
     
 def update_autostart():
+    """Toggle the recorder systemd unit via sudo.
+
+    Security note: this runs privileged systemctl commands for any client
+    that can open the Streamlit UI. Run the UI only on a trusted LAN or bind
+    it to localhost behind an SSH tunnel.
+    """
     enabled = st.session_state.autostart_toggle
 
     action = "enable" if enabled else "disable"
@@ -393,18 +376,20 @@ def update_autostart():
             text=True
         )
 
+        st.session_state.autostart_status = enabled
         st.session_state.autostart_message = (
             "Auto-start enabled successfully."
             if enabled
             else "Auto-start disabled successfully."
         )
+        save_startup_delay()
 
     except subprocess.CalledProcessError as e:
         st.session_state.autostart_message = (
             f"Failed to update auto-start: {e.stderr}"
         )
-
-    save_startup_delay()
+        # Revert the toggle so the UI matches systemd.
+        st.session_state.autostart_toggle = st.session_state.autostart_status
 
 
 
@@ -423,8 +408,8 @@ def save_startup_settings(auto_start, delay):
     }
     try:
         STARTUP_SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
-        with open(STARTUP_SETTINGS_FILE, "w") as f:
-            json.dump(settings, f, indent=4)
+        if not write_json_file(STARTUP_SETTINGS_FILE, settings):
+            logger.error("Failed to save startup settings")
     except OSError as e:
         logger.error(f"Failed to save startup settings: {e}")
 
@@ -444,7 +429,9 @@ tab1, tab2, tab3, tab4= st.tabs(["🎛️ Control Panel", "📊 Live Dashboard",
 with tab1:
     st.subheader("System Settings")
 
-    current_status = get_autostart_status()
+    if "autostart_status" not in st.session_state:
+        st.session_state.autostart_status = get_autostart_status()
+    current_status = st.session_state.autostart_status
 
     if "autostart_toggle" not in st.session_state:
         st.session_state.autostart_toggle = current_status
@@ -477,6 +464,7 @@ with tab1:
     running = is_collector_running()
 
     status_display = {
+        'starting': ('🟡 Starting Recording...', 'status-idle'),
         'running': ('🟢 Recording in Progress', 'status-running'),
         'idle': ('🔴 Ready to Record', 'status-idle'),
         'completed': ('✅ Last Recording Completed', 'status-completed'),
@@ -602,8 +590,14 @@ with tab1:
         cam1_gain = cfg_default["cam1_gain"]
 
     enable_auto_exposure = st.checkbox(
-        "Enable Basler auto-exposure (changes exposure during recording)",
+        "Enable Basler auto-exposure (hardware first, software fallback)",
         value=bool(cfg_default.get("enable_auto_exposure", False))
+    )
+    enable_software_auto_exposure = st.checkbox(
+        "Allow software auto-exposure computation (ROI fallback)",
+        value=bool(cfg_default.get("enable_software_auto_exposure", True)),
+        disabled=not enable_auto_exposure,
+        help="Uncheck to disable the software ROI auto-exposure computation."
     )
 
     # Sensor sampling
@@ -621,7 +615,7 @@ with tab1:
             )
         with r3:
             target_bmp_rate = st.number_input(
-                "Barometer Rate (Hz)", min_value=1, max_value=50,
+                "Barometer Rate (Hz)", min_value=1, max_value=20,
                 value=int(cfg_default["target_bmp_rate"]), step=1
             )
 
@@ -644,6 +638,11 @@ with tab1:
                 "Basler moving average",
                 value=bool(cfg_default["use_cam1_moving_average"])
             )
+            use_cam1_lower_envelope = st.checkbox(
+                "Basler lower-envelope linear skew",
+                value=bool(cfg_default.get("use_cam1_lower_envelope", False)),
+                help="Fit the minimum-delay lower envelope and estimate clock skew in ppm."
+            )
             cam1_offset_avg_size = st.number_input(
                 "Basler offset history size", min_value=1, max_value=5000,
                 value=int(cfg_default["cam1_offset_avg_size"]), step=10
@@ -656,6 +655,11 @@ with tab1:
             use_cam2_moving_average = st.checkbox(
                 "LWIR moving average",
                 value=bool(cfg_default["use_cam2_moving_average"])
+            )
+            use_cam2_lower_envelope = st.checkbox(
+                "LWIR lower-envelope linear skew",
+                value=bool(cfg_default.get("use_cam2_lower_envelope", False)),
+                help="Fit the minimum-delay lower envelope and estimate clock skew in ppm."
             )
             cam2_offset_avg_size = st.number_input(
                 "LWIR offset history size", min_value=1, max_value=5000,
@@ -698,9 +702,6 @@ with tab1:
                 value=min(int(cfg_default["fifo_max_samples"]), 42), step=1
             )
         with q2:
-            enable_frame_queue = st.checkbox(
-                "Enable frame queue", value=bool(cfg_default["enable_frame_queue"])
-            )
             frame_queue_maxsize = st.number_input(
                 "Frame queue max size", min_value=1, max_value=10000,
                 value=int(cfg_default["frame_queue_maxsize"]), step=10
@@ -724,8 +725,9 @@ with tab1:
         p1, p2, p3 = st.columns(3)
         with p1:
             duration = st.number_input(
-                "Duration (seconds)", min_value=1.0,
-                value=float(cfg_default["duration"]), step=1.0
+                "Duration (seconds)", min_value=0.0,
+                value=max(0.0, float(cfg_default["duration"])), step=1.0,
+                help="0 means run until you press Stop Recording."
             )
             sensor_buffer_size = st.number_input(
                 "Sensor write buffer size", min_value=1, max_value=1000000,
@@ -745,10 +747,82 @@ with tab1:
                 value=int(cfg_default["num_frame_saver_threads"]), step=1
             )
 
+    with st.expander("🧩 CPU Affinity & Thread Priority", expanded=False):
+        pin_threads = st.checkbox(
+            "Enable core-isolated acquisition (pin threads)",
+            value=bool(cfg_default.get("pin_threads", True)),
+            help="Uncheck to use the default Linux CFS scheduler without pinning."
+        )
+        acq_cfg = cfg_default.get("acquisition_cores", [0, 1])
+        saver_cfg = cfg_default.get("frame_saver_cores", [2, 3])
+        if not isinstance(acq_cfg, (list, tuple)):
+            acq_cfg = [acq_cfg]
+        if not isinstance(saver_cfg, (list, tuple)):
+            saver_cfg = [saver_cfg]
+        acq_cores_str = st.text_input(
+            "Acquisition thread cores (comma-separated)",
+            value=",".join(str(c) for c in acq_cfg),
+            disabled=not pin_threads,
+            help="Low-latency threads: imu_fifo, basler_loop, lwir_loop."
+        )
+        saver_cores_str = st.text_input(
+            "Frame/sensor saver cores (comma-separated)",
+            value=",".join(str(c) for c in saver_cfg),
+            disabled=not pin_threads,
+            help="Heavy JPEG/PNG workers and sensor saver."
+        )
+        elevate_imu_priority = st.checkbox(
+            "Elevate low-latency thread priority when permitted",
+            value=bool(cfg_default.get("elevate_imu_priority", True)),
+            disabled=not pin_threads
+        )
+
+    def _parse_cores(text, default):
+        try:
+            values = tuple(
+                int(part.strip()) for part in str(text).split(",")
+                if part.strip()
+            )
+        except ValueError:
+            return tuple(default)
+        values = tuple(c for c in values if c >= 0)
+        return values if values else tuple(default)
+
+    acquisition_cores = _parse_cores(
+        acq_cores_str, cfg_default.get("acquisition_cores", (0, 1))
+    )
+    frame_saver_cores = _parse_cores(
+        saver_cores_str, cfg_default.get("frame_saver_cores", (2, 3))
+    )
+
+    starting_delay = st.number_input(
+        "Start Delay (seconds)",
+        min_value=0,
+        max_value=3600,
+        step=1,
+        value=0,
+        key="manual_starting_delay",
+        help="Wait this many seconds before this recording starts."
+    )
+
     st.subheader("Actions")
+    if not running:
+        st.warning(
+            "Collector daemon is not running. Start the daemon before "
+            "sending a Start command."
+        )
+    if enable_sensor_queue and sensor_buffer_size > sensor_queue_maxsize:
+        st.error(
+            "Sensor write buffer size must not exceed the sensor queue "
+            "max size."
+        )
+    start_invalid = (
+        not running
+        or (enable_sensor_queue and sensor_buffer_size > sensor_queue_maxsize)
+    )
     btn_col1, btn_col2, btn_col3 = st.columns(3)
     with btn_col1:
-        if st.button("▶️ Start Recording", type="primary", disabled=(current_status == 'running')):
+        if st.button("▶️ Start Recording", type="primary", disabled=(start_invalid or current_status in ('starting', 'running'))):
             config = {
                 # Session
                 'duration': duration,
@@ -776,6 +850,9 @@ with tab1:
                 'cam1_exposure': cam1_exposure,
                 'cam1_gain': cam1_gain,
                 'enable_auto_exposure': enable_auto_exposure,
+                'enable_software_auto_exposure': (
+                    enable_software_auto_exposure
+                ),
                 'lwir_backend': lwir_backend,
 
                 # IMU / FIFO
@@ -784,7 +861,6 @@ with tab1:
 
                 # Queues / pipeline
                 'enable_sensor_queue': enable_sensor_queue,
-                'enable_frame_queue': enable_frame_queue,
                 'sensor_queue_maxsize': sensor_queue_maxsize,
                 'frame_queue_maxsize': frame_queue_maxsize,
                 'frame_writer_batch_size': frame_writer_batch_size,
@@ -805,14 +881,23 @@ with tab1:
                 'cam2_calibration_frames': cam2_calibration_frames,
                 'use_cam1_outlier_rejection': use_cam1_outlier_rejection,
                 'use_cam2_outlier_rejection': use_cam2_outlier_rejection,
-                'starting_delay': delay
+                'use_cam1_lower_envelope': use_cam1_lower_envelope,
+                'use_cam2_lower_envelope': use_cam2_lower_envelope,
+                'starting_delay': starting_delay,
+                'exposure_interval': cfg_default.get('exposure_interval', 10),
+                'max_flush_interval': cfg_default.get('max_flush_interval', None),
+                'lwir_camera_index': cfg_default.get('lwir_camera_index', 0),
+                'pin_threads': pin_threads,
+                'acquisition_cores': acquisition_cores,
+                'frame_saver_cores': frame_saver_cores,
+                'elevate_imu_priority': elevate_imu_priority,
             }
             send_start_command(config)
 
     with btn_col2:
         if st.button(
             "⏹️ Stop Recording",
-            disabled=(current_status != 'running' or not running)
+            disabled=(current_status not in ('starting', 'running') or not running)
         ):
             send_stop_command()
 
@@ -823,550 +908,589 @@ with tab2:
     st.header("Live Dashboard")
     st.session_state.auto_refresh = st.checkbox("Auto-refresh dashboard", value=st.session_state.auto_refresh)
 
-    current_state = get_current_state()
-    current_status = current_state.get('status', 'idle')
+    @st.fragment(run_every="1s")
+    def render_live_dashboard():
+        if not st.session_state.auto_refresh:
+            return
+        current_state = get_current_state()
+        current_status = current_state.get('status', 'idle')
 
-    if current_status == 'running':
-        st.session_state.queue_history['sensor'].append(current_state.get('sensor_queue_size', 0))
-        st.session_state.queue_history['frame'].append(current_state.get('frame_queue_size', 0))
+        # Clear live plot history when a new recording starts.
+        active_start = current_state.get('start_time')
+        if active_start != st.session_state.get('active_start_time'):
+            st.session_state.active_start_time = active_start
+            st.session_state.queue_history = {
+                'sensor': deque(maxlen=60), 'frame': deque(maxlen=60)
+            }
+            st.session_state.sensor_data_history = {
+                'imu': deque(maxlen=100),
+                'bmp': deque(maxlen=100),
+                'gps': deque(maxlen=100),
+                'mag': deque(maxlen=100),
+            }
+
+        if current_status == 'running':
+            st.session_state.queue_history['sensor'].append(current_state.get('sensor_queue_size', 0))
+            st.session_state.queue_history['frame'].append(current_state.get('frame_queue_size', 0))
       
-        st.subheader("Recording Progress")
-        elapsed = current_state.get('elapsed_time', 0)
-        duration_val = current_state.get('duration', 0)
-        progress = min(elapsed / duration_val, 1.0) if duration_val > 0 else 0
+            st.subheader("Recording Progress")
+            elapsed = current_state.get('elapsed_time', 0)
+            duration_val = current_state.get('duration', 0)
+            progress = min(elapsed / duration_val, 1.0) if duration_val > 0 else 0
 
-        pcol1, pcol2 = st.columns([4, 1])
-        with pcol1:
-            st.progress(progress)
-        with pcol2:
-            st.metric("Elapsed", f"{elapsed:.1f}s")
+            pcol1, pcol2 = st.columns([4, 1])
+            with pcol1:
+                st.progress(progress)
+            with pcol2:
+                st.metric("Elapsed", f"{elapsed:.1f}s")
 
-        # --- NEW: LIVE FILE READING SECTION ---
-        st.markdown("---")
-        st.subheader("🔴 Live IMU Telemetry (from CSV)")
+            # --- NEW: LIVE FILE READING SECTION ---
+            st.markdown("---")
+            st.subheader("🔴 Live IMU Telemetry (from CSV)")
         
-                # Read the latest line from the file right now
-        latest_imu = get_latest_imu_data()
-        latest_gps = get_latest_gps_data()
-        latest_bmp = get_latest_bmp_data()
-        latest_mag = get_latest_mag_data()
+                    # Read the latest line from the file right now
+            latest_imu = get_latest_imu_data(state=current_state)
+            latest_gps = get_latest_gps_data(state=current_state)
+            latest_bmp = get_latest_bmp_data(state=current_state)
+            latest_mag = get_latest_mag_data(state=current_state)
 
         
-        # ==========================
-        # Store live sensor history
-        # ==========================
+            # ==========================
+            # Store live sensor history
+            # ==========================
 
-        now = time.time()
-
-
-        if latest_imu:
-            accel = latest_imu["accel"]
-            gyro = latest_imu["gyro"]
-
-            st.session_state.sensor_data_history['imu'].append({
-                "time": now,
-                "ax": accel["x"],
-                "ay": accel["y"],
-                "az": accel["z"],
-                "gx": gyro["x"],
-                "gy": gyro["y"],
-                "gz": gyro["z"],
-            })
+            now = time.time()
 
 
-        if latest_mag:
-            st.session_state.sensor_data_history['mag'].append({
-                "time": now,
-                "mx": float(latest_mag["x"]),
-                "my": float(latest_mag["y"]),
-                "mz": float(latest_mag["z"]),
-            })
+            if latest_imu:
+                accel = latest_imu["accel"]
+                gyro = latest_imu["gyro"]
+
+                st.session_state.sensor_data_history['imu'].append({
+                    "time": now,
+                    "ax": accel["x"],
+                    "ay": accel["y"],
+                    "az": accel["z"],
+                    "gx": gyro["x"],
+                    "gy": gyro["y"],
+                    "gz": gyro["z"],
+                })
 
 
-        if latest_bmp:
-            st.session_state.sensor_data_history['bmp'].append({
-                "time": now,
-                "temp": latest_bmp["temp"],
-                "pressure": latest_bmp["pressure"]
-            })
-        if latest_imu:
-            accel = latest_imu['accel']
-            gyro = latest_imu['gyro']
+            if latest_mag:
+                mx = _to_float(latest_mag.get("x"))
+                my = _to_float(latest_mag.get("y"))
+                mz = _to_float(latest_mag.get("z"))
+                if mx is not None and my is not None and mz is not None:
+                    st.session_state.sensor_data_history['mag'].append({
+                        "time": now,
+                        "mx": mx,
+                        "my": my,
+                        "mz": mz,
+                    })
+
+
+            if latest_bmp:
+                st.session_state.sensor_data_history['bmp'].append({
+                    "time": now,
+                    "temp": latest_bmp["temp"],
+                    "pressure": latest_bmp["pressure"]
+                })
+            if latest_imu:
+                accel = latest_imu['accel']
+                gyro = latest_imu['gyro']
             
-            # Display Accel and Gyro in neat columns
-            imu_c1, imu_c2, imu_c3, imu_c4, imu_c5, imu_c6 = st.columns(6)
-            with imu_c1: st.metric("Accel X", f"{accel['x']:.3f}")
-            with imu_c2: st.metric("Accel Y", f"{accel['y']:.3f}")
-            with imu_c3: st.metric("Accel Z", f"{accel['z']:.3f}")
-            with imu_c4: st.metric("Gyro X", f"{gyro['x']:.3f}")
-            with imu_c5: st.metric("Gyro Y", f"{gyro['y']:.3f}")
-            with imu_c6: st.metric("Gyro Z", f"{gyro['z']:.3f}")
-        else:
-            st.warning("Waiting for IMU data to be written to disk...")
+                # Display Accel and Gyro in neat columns
+                imu_c1, imu_c2, imu_c3, imu_c4, imu_c5, imu_c6 = st.columns(6)
+                with imu_c1: st.metric("Accel X", f"{accel['x']:.3f}")
+                with imu_c2: st.metric("Accel Y", f"{accel['y']:.3f}")
+                with imu_c3: st.metric("Accel Z", f"{accel['z']:.3f}")
+                with imu_c4: st.metric("Gyro X", f"{gyro['x']:.3f}")
+                with imu_c5: st.metric("Gyro Y", f"{gyro['y']:.3f}")
+                with imu_c6: st.metric("Gyro Z", f"{gyro['z']:.3f}")
+            else:
+                st.warning("Waiting for IMU data to be written to disk...")
             
 
-        if latest_bmp:
-            bmp_temp_val = latest_bmp['temp']
-            bmp_press_val = latest_bmp['pressure']
+            if latest_bmp:
+                bmp_temp_val = latest_bmp['temp']
+                bmp_press_val = latest_bmp['pressure']
             
-            # Use different variable names for the columns!
-            col_temp, col_press = st.columns(2)
-            with col_temp: 
-                st.metric("Temperature", f"{bmp_temp_val:.3f}")
-            with col_press:
-                st.metric("Pressure", f"{bmp_press_val:.3f}")
-        else:
-            st.warning("Waiting for BMP data to be written to disk...")
+                # Use different variable names for the columns!
+                col_temp, col_press = st.columns(2)
+                with col_temp: 
+                    st.metric("Temperature", f"{bmp_temp_val:.3f}")
+                with col_press:
+                    st.metric("Pressure", f"{bmp_press_val:.3f}")
+            else:
+                st.warning("Waiting for BMP data to be written to disk...")
 
-        if latest_gps:
-                        # Read values from dictionary
-            lat = latest_gps.get('latitude', '')
-            lon = latest_gps.get('longitude', '')
-            alt = latest_gps.get('altitude', '')
-            sats = latest_gps.get('num_sats', '0')
-            qual = latest_gps.get('gps_qual', 0)
+            if latest_gps:
+                            # Read values from dictionary
+                lat = latest_gps.get('latitude', '')
+                lon = latest_gps.get('longitude', '')
+                alt = latest_gps.get('altitude', '')
+                sats = latest_gps.get('num_sats', '0')
+                qual = latest_gps.get('gps_qual', 0)
+                lat_val = _to_float(lat)
+                lon_val = _to_float(lon)
 
-            # ایجاد ۵ ستون برای نمایش دیتای GPS
-            gps_c1, gps_c2, gps_c3, gps_c4, gps_c5 = st.columns(5)
+                # Create five columns for the GPS display.
+                gps_c1, gps_c2, gps_c3, gps_c4, gps_c5 = st.columns(5)
             
-            with gps_c1: 
-                st.metric("Latitude", f"{lat:.5f}" if isinstance(lat, float) else str(lat))
+                with gps_c1: 
+                    st.metric("Latitude", f"{lat_val:.5f}" if lat_val is not None else str(lat))
             
-            with gps_c2: 
-                st.metric("Longitude", f"{lon:.5f}" if isinstance(lon, float) else str(lon))
+                with gps_c2: 
+                    st.metric("Longitude", f"{lon_val:.5f}" if lon_val is not None else str(lon))
             
-            with gps_c3: 
-                st.metric("Altitude", f"{alt} m" if alt != '' else "N/A")
+                with gps_c3: 
+                    st.metric("Altitude", f"{alt} m" if alt != '' else "N/A")
             
-            with gps_c4: 
-                st.metric("Satellites", str(sats))
+                with gps_c4: 
+                    st.metric("Satellites", str(sats))
             
-            with gps_c5:
-                                # Convert quality code to text
-                fix_status = "Searching..."
-                if str(qual) == '1': fix_status = "3D Fix"
-                elif str(qual) == '2': fix_status = "DGPS Fix"
+                with gps_c5:
+                                    # Convert quality code to text
+                    fix_status = "Searching..."
+                    if str(qual) == '1': fix_status = "3D Fix"
+                    elif str(qual) == '2': fix_status = "DGPS Fix"
                 
-                st.metric("Fix Quality", fix_status)
-        else:
-            st.warning("Waiting for GPS data to be written to disk...")
+                    st.metric("Fix Quality", fix_status)
+            else:
+                st.warning("Waiting for GPS data to be written to disk...")
         
-        if latest_mag:
-                        # Read magnetic field values
-            mag_x = latest_mag.get('x', 0)
-            mag_y = latest_mag.get('y', 0)
-            mag_z = latest_mag.get('z', 0)
+            if latest_mag:
+                            # Read magnetic field values
+                mag_x = latest_mag.get('x', 0)
+                mag_y = latest_mag.get('y', 0)
+                mag_z = latest_mag.get('z', 0)
 
-            # ایجاد ۳ ستون برای نمایش محورها
-            mag_c1, mag_c2, mag_c3 = st.columns(3)
+                # Create three columns for the axis display.
+                mag_c1, mag_c2, mag_c3 = st.columns(3)
             
-            with mag_c1: 
-                st.metric("Mag X", f"{float(mag_x):.3f}")
+                mag_x_val = _to_float(mag_x)
+                mag_y_val = _to_float(mag_y)
+                mag_z_val = _to_float(mag_z)
+
+                with mag_c1: 
+                    st.metric("Mag X", f"{mag_x_val:.3f}" if mag_x_val is not None else str(mag_x))
             
-            with mag_c2: 
-                st.metric("Mag Y", f"{float(mag_y):.3f}")
+                with mag_c2: 
+                    st.metric("Mag Y", f"{mag_y_val:.3f}" if mag_y_val is not None else str(mag_y))
             
-            with mag_c3: 
-                st.metric("Mag Z", f"{float(mag_z):.3f}")
-        else:
-            st.warning("Waiting for Magnetometer (MAG) data to be written to disk...")
-        st.markdown("---")
+                with mag_c3: 
+                    st.metric("Mag Z", f"{mag_z_val:.3f}" if mag_z_val is not None else str(mag_z))
+            else:
+                st.warning("Waiting for Magnetometer (MAG) data to be written to disk...")
+            st.markdown("---")
 
-        # --- SYSTEM METRICS (From State Manager) ---
-        st.subheader("System Performance")
-        p1, p2, p3, p4, p5 = st.columns(5)
+            # --- SYSTEM METRICS (From State Manager) ---
+            st.subheader("System Performance")
+            p1, p2, p3, p4, p5 = st.columns(5)
 
-        with p1:
-            st.metric(
-                "📷 Camera 1",
-                f"{current_state.get('frame_m_count', 0):,}",
-                f"{current_state.get('camera1_enqueue_fps', 0):.1f} FPS"
-            )
+            with p1:
+                st.metric(
+                    "📷 Camera 1",
+                    f"{current_state.get('frame_m_count', 0):,}",
+                    f"{current_state.get('camera1_enqueue_fps', 0):.1f} FPS"
+                )
 
-        with p2:
-            st.metric(
-                "🌡️ Camera 2",
-                f"{current_state.get('frame_t_count', 0):,}",
-                f"{current_state.get('camera2_enqueue_fps', 0):.1f} FPS"
-            )
+            with p2:
+                st.metric(
+                    "🌡️ Camera 2",
+                    f"{current_state.get('frame_t_count', 0):,}",
+                    f"{current_state.get('camera2_enqueue_fps', 0):.1f} FPS"
+                )
 
-        with p3:
-            st.metric(
-                "📥 Overall Enqueue",
-                f"{current_state.get('overall_enqueue_fps', 0):.1f} FPS"
-            )
+            with p3:
+                st.metric(
+                    "📥 Overall Enqueue",
+                    f"{current_state.get('overall_enqueue_fps', 0):.1f} FPS"
+                )
 
-        with p4:
-            st.metric(
-                "💾 Frame Write",
-                f"{current_state.get('frame_write_fps', 0):.1f} FPS"
-            )
+            with p4:
+                st.metric(
+                    "💾 Frame Write",
+                    f"{current_state.get('frame_write_fps', 0):.1f} FPS"
+                )
 
-        with p5:
-            st.metric(
-                "⚠️ Frames Dropped",
-                f"{current_state.get('frames_dropped', 0):,}"
-            )
-        s1, s2, s3, s4, s5 = st.columns(5)
+            with p5:
+                queue_drops = current_state.get('frames_queue_dropped', 0) or 0
+                other_drops = current_state.get('frames_dropped', 0) or 0
+                st.metric(
+                    "⚠️ Frames Dropped",
+                    f"{queue_drops + other_drops:,}",
+                    f"queue {queue_drops:,}, write {other_drops:,}",
+                    delta_color="off"
+                )
+            s1, s2, s3, s4, s5 = st.columns(5)
 
-        with s1:
-            st.metric(
-                "📱 IMU",
-                f"{current_state.get('imu_count', 0):,}",
-                f"{current_state.get('imu_rate', 0):.0f} Hz"
-            )
+            with s1:
+                st.metric(
+                    "📱 IMU",
+                    f"{current_state.get('imu_count', 0):,}",
+                    f"{current_state.get('imu_rate', 0):.0f} Hz"
+                )
 
-        with s2:
-            st.metric(
-                "🧭 Magnetometer",
-                f"{current_state.get('mag_count', 0):,}",
-                f"{current_state.get('mag_rate', 0):.0f} Hz"
-            )
+            with s2:
+                st.metric(
+                    "🧭 Magnetometer",
+                    f"{current_state.get('mag_count', 0):,}",
+                    f"{current_state.get('mag_rate', 0):.0f} Hz"
+                )
 
-        with s3:
-            st.metric(
-                "🌡️ Barometer",
-                f"{current_state.get('bmp_count', 0):,}",
-                f"{current_state.get('bmp_rate', 0):.0f} Hz"
-            )
+            with s3:
+                st.metric(
+                    "🌡️ Barometer",
+                    f"{current_state.get('bmp_count', 0):,}",
+                    f"{current_state.get('bmp_rate', 0):.0f} Hz"
+                )
 
-        with s4:
-            st.metric(
-                "📍 GPS",
-                f"{current_state.get('gps_count', 0):,}"
-            )
+            with s4:
+                st.metric(
+                    "📍 GPS",
+                    f"{current_state.get('gps_count', 0):,}"
+                )
 
-        with s5:
-            st.metric(
-                "⚠️ Sensors Dropped",
-                f"{current_state.get('sensors_dropped', 0):,}"
-            )
+            with s5:
+                st.metric(
+                    "⚠️ Sensors Dropped",
+                    f"{current_state.get('sensors_dropped', 0):,}"
+                )
             
             
-        #############################################################################
-        st.markdown("---")
-        st.subheader("📈 Camera Pipeline Performance")
+            #############################################################################
+            st.markdown("---")
+            st.subheader("📈 Camera Pipeline Performance")
 
-        enqueue_history = current_state.get(
-            'overall_enqueue_fps_history', []
-        )
-
-        write_history = current_state.get(
-            'frame_write_fps_history', []
-        )
-
-        if enqueue_history or write_history:
-
-            fig = go.Figure()
-
-            if enqueue_history:
-                enqueue_df = pd.DataFrame(enqueue_history)
-
-                if not enqueue_df.empty:
-                    fig.add_trace(go.Scatter(
-                        x=enqueue_df["timestamp"],
-                        y=enqueue_df["value"],
-                        mode="lines",
-                        name="Overall Enqueue FPS"
-                    ))
-
-            if write_history:
-                write_df = pd.DataFrame(write_history)
-
-                if not write_df.empty:
-                    fig.add_trace(go.Scatter(
-                        x=write_df["timestamp"],
-                        y=write_df["value"],
-                        mode="lines",
-                        name="Frame Write FPS"
-                    ))
-
-            fig.update_layout(
-                title="Camera Enqueue vs Frame Write Performance",
-                height=350,
-                xaxis_title="Time",
-                yaxis_title="FPS",
-                hovermode="x unified"
+            enqueue_history = current_state.get(
+                'overall_enqueue_fps_history', []
             )
 
-            st.plotly_chart(fig, use_container_width=True)
+            write_history = current_state.get(
+                'frame_write_fps_history', []
+            )
 
-        else:
-            st.info("Collecting camera performance data...")
+            if enqueue_history or write_history:
+
+                fig = go.Figure()
+
+                if enqueue_history:
+                    enqueue_df = pd.DataFrame(enqueue_history)
+
+                    if not enqueue_df.empty:
+                        fig.add_trace(go.Scatter(
+                            x=enqueue_df["timestamp"],
+                            y=enqueue_df["value"],
+                            mode="lines",
+                            name="Overall Enqueue FPS"
+                        ))
+
+                if write_history:
+                    write_df = pd.DataFrame(write_history)
+
+                    if not write_df.empty:
+                        fig.add_trace(go.Scatter(
+                            x=write_df["timestamp"],
+                            y=write_df["value"],
+                            mode="lines",
+                            name="Frame Write FPS"
+                        ))
+
+                fig.update_layout(
+                    title="Camera Enqueue vs Frame Write Performance",
+                    height=350,
+                    xaxis_title="Time",
+                    yaxis_title="FPS",
+                    hovermode="x unified"
+                )
+
+                st.plotly_chart(fig, use_container_width=True)
+
+            else:
+                st.info("Collecting camera performance data...")
     
-        st.markdown("---")
-        st.subheader("📈 Live Sensor Plots")
-        if len(st.session_state.sensor_data_history['imu']) > 2:
+            st.markdown("---")
+            st.subheader("📈 Live Sensor Plots")
+            if len(st.session_state.sensor_data_history['imu']) > 2:
 
-            imu_df = pd.DataFrame(
-                list(st.session_state.sensor_data_history['imu'])
-            )
+                imu_df = pd.DataFrame(
+                    list(st.session_state.sensor_data_history['imu'])
+                )
 
-            fig = go.Figure()
+                fig = go.Figure()
 
-            fig.add_trace(go.Scatter(
-                x=imu_df["time"],
-                y=imu_df["ax"],
-                name="Accel X"
-            ))
-
-            fig.add_trace(go.Scatter(
-                x=imu_df["time"],
-                y=imu_df["ay"],
-                name="Accel Y"
-            ))
-
-            fig.add_trace(go.Scatter(
-                x=imu_df["time"],
-                y=imu_df["az"],
-                name="Accel Z"
-            ))
-
-            fig.update_layout(
-                title="IMU Acceleration",
-                height=350,
-                xaxis_title="Time",
-                yaxis_title="g"
-            )
-
-            st.plotly_chart(
-                fig,
-                use_container_width=True
-            )
-
-
-        if len(st.session_state.sensor_data_history['imu']) > 2:
-
-            fig = go.Figure()
-
-            fig.add_trace(go.Scatter(
-                x=imu_df["time"],
-                y=imu_df["gx"],
-                name="Gyro X"
-            ))
-
-            fig.add_trace(go.Scatter(
-                x=imu_df["time"],
-                y=imu_df["gy"],
-                name="Gyro Y"
-            ))
-
-            fig.add_trace(go.Scatter(
-                x=imu_df["time"],
-                y=imu_df["gz"],
-                name="Gyro Z"
-            ))
-
-            fig.update_layout(
-                title="Gyroscope",
-                height=350,
-                yaxis_title="dps"
-            )
-
-            st.plotly_chart(
-                fig,
-                use_container_width=True
-            )
-
-        if len(st.session_state.sensor_data_history['mag']) > 2:
-
-            mag_df = pd.DataFrame(
-                list(st.session_state.sensor_data_history['mag'])
-            )
-
-            fig = go.Figure()
-
-            for axis in ["mx","my","mz"]:
                 fig.add_trace(go.Scatter(
-                    x=mag_df["time"],
-                    y=mag_df[axis],
-                    name=axis
+                    x=imu_df["time"],
+                    y=imu_df["ax"],
+                    name="Accel X"
                 ))
 
-            fig.update_layout(
-                title="Magnetometer",
-                height=300
-            )
-
-            st.plotly_chart(
-                fig,
-                use_container_width=True
-            )
-
-        st.subheader("🖥️ Raspberry Pi CPU Usage")
-
-        cpu_history = current_state.get('cpu_history', [])
-
-        if len(cpu_history) > 1:
-            cpu_df = pd.DataFrame(cpu_history)
-
-            fig = go.Figure()
-
-            fig.add_trace(go.Scatter(
-                x=cpu_df["timestamp"],
-                y=cpu_df["cpu"],
-                mode="lines",
-                name="CPU Usage"
-            ))
-
-            fig.update_layout(
-                title="CPU Utilization",
-                height=300,
-                xaxis_title="Time",
-                yaxis_title="CPU Usage (%)",
-                yaxis=dict(range=[0, 100])
-            )
-
-            st.plotly_chart(fig, use_container_width=True)
-
-        else:
-            st.info("Collecting CPU usage data...")
-            # MODIFICATION: Plot Board Temperature from StateManager
-            
-        #board temperature plotting
-        board_temp_history = current_state.get('board_temperature_history', [])
-        if len(board_temp_history) > 1:
-            temp_df = pd.DataFrame(board_temp_history)
-            
-            fig = go.Figure()
-            fig.add_trace(go.Scatter(
-                x=temp_df["timestamp"],
-                y=temp_df["temp"],
-                name="Board Temp (°C)",
-                line=dict(color='#FF6347') # Tomato red color
-            ))
-            
-            fig.update_layout(
-                title="Raspberry Pi Board Temperature",
-                height=300,
-                xaxis_title="Time",
-                yaxis_title="Temperature (°C)"
-            )
-            
-            # Streamlit 1.41.1 has no width argument, so use use_container_width.
-            st.plotly_chart(fig, use_container_width=True)
-        else:
-            st.info("Collecting board temperature data...")
-            
-        st.subheader("Queue Size Over Time")
-        if len(st.session_state.queue_history['sensor']) > 1 or len(st.session_state.queue_history['frame']) > 1:
-            fig = go.Figure()
-            if len(st.session_state.queue_history['sensor']) > 1:
                 fig.add_trace(go.Scatter(
-                    x=list(range(len(st.session_state.queue_history['sensor']))),
-                    y=list(st.session_state.queue_history['sensor']),
-                    mode='lines+markers',
-                    line=dict(color='#4CAF50'),
-                    marker=dict(size=4),
-                    name="Sensor Queue"
+                    x=imu_df["time"],
+                    y=imu_df["ay"],
+                    name="Accel Y"
                 ))
-            if len(st.session_state.queue_history['frame']) > 1:
+
                 fig.add_trace(go.Scatter(
-                    x=list(range(len(st.session_state.queue_history['frame']))),
-                    y=list(st.session_state.queue_history['frame']),
-                    mode='lines+markers',
-                    line=dict(color='#FF5733'),
-                    marker=dict(size=4),
-                    name="Frame Queue"
+                    x=imu_df["time"],
+                    y=imu_df["az"],
+                    name="Accel Z"
                 ))
-            fig.update_layout(
-                title="Queue Size (Last 60 updates)",
-                xaxis_title="Updates (~1 s intervals)",
-                yaxis_title="Queue Size",
-                height=300,
-                margin=dict(l=40, r=20, t=40, b=40),
-                plot_bgcolor='rgba(0,0,0,0)',
-                paper_bgcolor='rgba(0,0,0,0)'
+
+                fig.update_layout(
+                    title="IMU Acceleration",
+                    height=350,
+                    xaxis_title="Time",
+                    yaxis_title="g"
+                )
+
+                st.plotly_chart(
+                    fig,
+                    use_container_width=True
+                )
+
+
+            if len(st.session_state.sensor_data_history['imu']) > 2:
+
+                fig = go.Figure()
+
+                fig.add_trace(go.Scatter(
+                    x=imu_df["time"],
+                    y=imu_df["gx"],
+                    name="Gyro X"
+                ))
+
+                fig.add_trace(go.Scatter(
+                    x=imu_df["time"],
+                    y=imu_df["gy"],
+                    name="Gyro Y"
+                ))
+
+                fig.add_trace(go.Scatter(
+                    x=imu_df["time"],
+                    y=imu_df["gz"],
+                    name="Gyro Z"
+                ))
+
+                fig.update_layout(
+                    title="Gyroscope",
+                    height=350,
+                    yaxis_title="dps"
+                )
+
+                st.plotly_chart(
+                    fig,
+                    use_container_width=True
+                )
+
+            if len(st.session_state.sensor_data_history['mag']) > 2:
+
+                mag_df = pd.DataFrame(
+                    list(st.session_state.sensor_data_history['mag'])
+                )
+
+                fig = go.Figure()
+
+                for axis in ["mx","my","mz"]:
+                    fig.add_trace(go.Scatter(
+                        x=mag_df["time"],
+                        y=mag_df[axis],
+                        name=axis
+                    ))
+
+                fig.update_layout(
+                    title="Magnetometer",
+                    height=300
+                )
+
+                st.plotly_chart(
+                    fig,
+                    use_container_width=True
+                )
+
+            st.subheader("🖥️ Raspberry Pi CPU Usage")
+
+            cpu_history = current_state.get('cpu_history', [])
+
+            if len(cpu_history) > 1:
+                cpu_df = pd.DataFrame(cpu_history)
+
+                fig = go.Figure()
+
+                fig.add_trace(go.Scatter(
+                    x=cpu_df["timestamp"],
+                    y=cpu_df["cpu"],
+                    mode="lines",
+                    name="CPU Usage"
+                ))
+
+                fig.update_layout(
+                    title="CPU Utilization",
+                    height=300,
+                    xaxis_title="Time",
+                    yaxis_title="CPU Usage (%)",
+                    yaxis=dict(range=[0, 100])
+                )
+
+                st.plotly_chart(fig, use_container_width=True)
+
+            else:
+                st.info("Collecting CPU usage data...")
+                # MODIFICATION: Plot Board Temperature from StateManager
+            
+            #board temperature plotting
+            board_temp_history = current_state.get('board_temperature_history', [])
+            if len(board_temp_history) > 1:
+                temp_df = pd.DataFrame(board_temp_history)
+            
+                fig = go.Figure()
+                fig.add_trace(go.Scatter(
+                    x=temp_df["timestamp"],
+                    y=temp_df["temp"],
+                    name="Board Temp (°C)",
+                    line=dict(color='#FF6347') # Tomato red color
+                ))
+            
+                fig.update_layout(
+                    title="Raspberry Pi Board Temperature",
+                    height=300,
+                    xaxis_title="Time",
+                    yaxis_title="Temperature (°C)"
+                )
+            
+                # Streamlit 1.41.1 has no width argument, so use use_container_width.
+                st.plotly_chart(fig, use_container_width=True)
+            else:
+                st.info("Collecting board temperature data...")
+            
+            st.subheader("Queue Size Over Time")
+            if len(st.session_state.queue_history['sensor']) > 1 or len(st.session_state.queue_history['frame']) > 1:
+                fig = go.Figure()
+                if len(st.session_state.queue_history['sensor']) > 1:
+                    fig.add_trace(go.Scatter(
+                        x=list(range(len(st.session_state.queue_history['sensor']))),
+                        y=list(st.session_state.queue_history['sensor']),
+                        mode='lines+markers',
+                        line=dict(color='#4CAF50'),
+                        marker=dict(size=4),
+                        name="Sensor Queue"
+                    ))
+                if len(st.session_state.queue_history['frame']) > 1:
+                    fig.add_trace(go.Scatter(
+                        x=list(range(len(st.session_state.queue_history['frame']))),
+                        y=list(st.session_state.queue_history['frame']),
+                        mode='lines+markers',
+                        line=dict(color='#FF5733'),
+                        marker=dict(size=4),
+                        name="Frame Queue"
+                    ))
+                fig.update_layout(
+                    title="Queue Size (Last 60 updates)",
+                    xaxis_title="Updates (~1 s intervals)",
+                    yaxis_title="Queue Size",
+                    height=300,
+                    margin=dict(l=40, r=20, t=40, b=40),
+                    plot_bgcolor='rgba(0,0,0,0)',
+                    paper_bgcolor='rgba(0,0,0,0)'
+                )
+                st.plotly_chart(fig, use_container_width=True)
+            else:
+                st.info("Collecting queue data...")
+
+            thread_status = current_state.get('thread_status', {})
+            if thread_status:
+                st.subheader("Thread Status")
+                cols = st.columns(min(3, len(thread_status)))
+                for i, (name, status) in enumerate(thread_status.items()):
+                    emoji = "🟢" if status.get('is_alive', False) else "🔴"
+                    col_idx = i % len(cols) if len(cols) > 0 else 0
+                    with cols[col_idx] if len(cols) > 0 else st:
+                        st.markdown(f"**{name}**: {emoji}")
+
+            errors = current_state.get('errors', [])
+            if errors:
+                st.subheader("⚠️ Recent Errors")
+                seen = set()
+                for err in reversed(errors):
+                    if err not in seen:
+                        seen.add(err)
+                        st.error(err)
+                    if len(seen) >= 5:
+                        break
+
+        elif current_status == 'starting':
+            st.info(
+                "🟡 Starting recording. Waiting for GPS lock, start delay, "
+                "or camera calibration..."
             )
-            st.plotly_chart(fig, use_container_width=True)
-        else:
-            st.info("Collecting queue data...")
 
-        thread_status = current_state.get('thread_status', {})
-        if thread_status:
-            st.subheader("Thread Status")
-            cols = st.columns(min(3, len(thread_status)))
-            for i, (name, status) in enumerate(thread_status.items()):
-                emoji = "🟢" if status.get('is_alive', False) else "🔴"
-                col_idx = i % len(cols) if len(cols) > 0 else 0
-                with cols[col_idx] if len(cols) > 0 else st:
-                    st.markdown(f"**{name}**: {emoji}")
+        elif current_status == 'completed':
+            st.success("✅ Recording completed successfully!")
+            st.subheader("Final Results")
+            total_frames = (
+                current_state.get('frame_m_count', 0)
+                + current_state.get('frame_t_count', 0)
+            )
 
-        errors = current_state.get('errors', [])
-        if errors:
-            st.subheader("⚠️ Recent Errors")
-            seen = set()
-            for err in reversed(errors):
-                if err not in seen:
-                    seen.add(err)
+            fc1, fc2, fc3, fc4, fc = st.columns(5)
+
+            with fc1:
+                st.metric(
+                    "📷 Camera 1 Frames",
+                    f"{current_state.get('frame_m_count', 0):,}"
+                )
+
+            with fc2:
+                st.metric(
+                    "🌡️ Camera 2 Frames",
+                    f"{current_state.get('frame_t_count', 0):,}"
+                )
+
+            with fc3:
+                st.metric(
+                    "📸 Total Frames",
+                    f"{total_frames:,}"
+                )
+        
+            with fc:
+                queue_drops = current_state.get('frames_queue_dropped', 0) or 0
+                other_drops = current_state.get('frames_dropped', 0) or 0
+                st.metric(
+                    "📸 dropped Frames",
+                    f"{queue_drops + other_drops:,}",
+                    f"queue {queue_drops:,}, write {other_drops:,}",
+                    delta_color="off"
+                )
+
+            with fc4:
+                st.metric(
+                    "⏱️ Duration",
+                    f"{current_state.get('elapsed_time', 0):.1f}s"
+                )
+        
+
+        elif current_status == 'error':
+            st.error("⚠️ Error occurred during recording.")
+            errors = current_state.get('errors', [])
+            if errors:
+                st.subheader("Error Details")
+                for err in list(dict.fromkeys(reversed(errors)))[:5]:
                     st.error(err)
-                if len(seen) >= 5:
-                    break
+        else:
+            st.info("🔴 No active recording. Start a new session from the Control Panel.")
+            history = get_run_history()
 
-    elif current_status == 'completed':
-        st.success("✅ Recording completed successfully!")
-        st.subheader("Final Results")
-        total_frames = (
-            current_state.get('frame_m_count', 0)
-            + current_state.get('frame_t_count', 0)
-        )
+            if history:
+                st.subheader("Last Completed Run")
+                last = history[-1]
+                lc1, lc2, lc3 = st.columns(3)
+                with lc1: st.metric("Duration", last.get('Duration', 'N/A'))
+                with lc2: st.metric("Frames", f"{last.get('Frames', 0):,}")
+                with lc3: st.metric("IMU Samples", f"{last.get('IMU Samples', 0):,}")
 
-        fc1, fc2, fc3, fc4, fc = st.columns(5)
-
-        with fc1:
-            st.metric(
-                "📷 Camera 1 Frames",
-                f"{current_state.get('frame_m_count', 0):,}"
-            )
-
-        with fc2:
-            st.metric(
-                "🌡️ Camera 2 Frames",
-                f"{current_state.get('frame_t_count', 0):,}"
-            )
-
-        with fc3:
-            st.metric(
-                "📸 Total Frames",
-                f"{total_frames:,}"
-            )
-        
-        with fc:
-            st.metric(
-                "📸 dropped Frames",
-                f"{current_state.get('frames_dropped', 0):,}"
-            )
-
-        with fc4:
-            st.metric(
-                "⏱️ Duration",
-                f"{current_state.get('elapsed_time', 0):.1f}s"
-            )
-        
-
-    elif current_status == 'error':
-        st.error("⚠️ Error occurred during recording.")
-        errors = current_state.get('errors', [])
-        if errors:
-            st.subheader("Error Details")
-            for err in list(dict.fromkeys(reversed(errors)))[:5]:
-                st.error(err)
-    else:
-        st.info("🔴 No active recording. Start a new session from the Control Panel.")
-        history = get_run_history()
-
-        if history:
-            st.subheader("Last Completed Run")
-            last = history[-1]
-            lc1, lc2, lc3 = st.columns(3)
-            with lc1: st.metric("Duration", last.get('Duration', 'N/A'))
-            with lc2: st.metric("Frames", f"{last.get('Frames', 0):,}")
-            with lc3: st.metric("IMU Samples", f"{last.get('IMU Samples', 0):,}")
-
-    # THE ENGINE: This makes the dashboard "Live"
-    if st.session_state.auto_refresh and current_status == 'running':
-        time.sleep(1.0) # Reduced from 2.0s to 1.0s for a snappier live data feel
-        st.rerun()
+    render_live_dashboard()
 
 # ============ TAB 3: RUN HISTORY ============
 with tab3:
@@ -1424,12 +1548,7 @@ with tab4:
     data_dir = Path("data")
     if data_dir.exists():
         try:
-            total_size = 0
-            file_count = 0
-            for filepath in data_dir.rglob("*"):
-                if filepath.is_file():
-                    total_size += filepath.stat().st_size
-                    file_count += 1
+            file_count, total_size = get_storage_usage(str(data_dir))
 
             storage_col1, storage_col2 = st.columns(2)
             with storage_col1:
@@ -1469,12 +1588,6 @@ with tab4:
         - 📶 **Fix**: Checking...
         """)
         # In future: add real GPS fix status from state
-
-    # Display recent app-level errors
-    if len(st.session_state.error_messages) > 0:
-        st.subheader("Application Logs")
-        for msg in reversed(st.session_state.error_messages):
-            st.caption(msg)
 
 # ============ FOOTER ============
 st.markdown("---")

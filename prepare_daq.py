@@ -12,6 +12,7 @@ Usage::
 """
 
 import argparse
+import json
 import os
 import sys
 import tempfile
@@ -60,6 +61,29 @@ def read_tail(log_path, max_lines):
     return start, lines
 
 
+def _daemon_running(
+    pid_path=DEFAULT_LOG_PATH.parent / "state" / "collector_pid.txt"
+):
+    r"""Return the live collector daemon PID, or ``None``."""
+    try:
+        with open(pid_path, "r", encoding="utf-8") as file_obj:
+            data = json.load(file_obj)
+        pid = int(data.get("pid"))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+    if pid <= 0:
+        return None
+    try:
+        os.kill(pid, 0)
+        return pid
+    except ProcessLookupError:
+        return None
+    except PermissionError:
+        return pid
+    except OSError:
+        return None
+
+
 def prepare_log(log_path=DEFAULT_LOG_PATH, max_lines=DEFAULT_MAX_LINES):
     """Limit the log file to its newest ``max_lines`` lines.
 
@@ -68,6 +92,14 @@ def prepare_log(log_path=DEFAULT_LOG_PATH, max_lines=DEFAULT_MAX_LINES):
     """
     log_path = Path(log_path)
     max_lines = int(max_lines)
+    running_pid = _daemon_running(
+        log_path.parent / "state" / "collector_pid.txt"
+    )
+    if running_pid is not None:
+        raise RuntimeError(
+            f"Collector daemon is running (PID {running_pid}). "
+            "Stop it before trimming the log."
+        )
 
     result = {
         "path": str(log_path),
@@ -89,13 +121,15 @@ def prepare_log(log_path=DEFAULT_LOG_PATH, max_lines=DEFAULT_MAX_LINES):
     result["lines_before"] = len(lines) if start == 0 else None
     result["lines_after"] = len(lines)
 
-    if len(lines) <= max_lines:
-        # The whole file fits, or the tail already ends with max_lines lines.
+    if start == 0 and len(lines) <= max_lines:
+        # The whole file fits; no need to rewrite it.
         result["lines_before"] = len(lines)
         result["lines_after"] = len(lines)
         return result
 
-    keep = lines[-max_lines:]
+    # When start > 0, older bytes still exist even if the tail holds fewer
+    # than max_lines lines (for example, very long lines hit MAX_TAIL_BYTES).
+    keep = lines[-max_lines:] if lines else []
 
     # Write the new file next to the old one, then swap it in. A crash in the
     # middle leaves the old log in place.
@@ -135,7 +169,7 @@ def main(argv=None):
 
     try:
         result = prepare_log(args.log, args.max_lines)
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, RuntimeError) as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1
 

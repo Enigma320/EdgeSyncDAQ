@@ -1,4 +1,5 @@
 r"""Native linuxpy V4L2 LWIR camera handler with kernel timestamps."""
+from __future__ import annotations
 
 import time
 import logging
@@ -50,6 +51,7 @@ class LwirCameraHandler:
     """
 
     V4L2_TIMESTAMP_MONOTONIC = 0x2000
+    V4L2_TIMESTAMP_MASK = 0xE000
     V4L2_TSTAMP_SRC_MASK = 0x70000
     V4L2_TSTAMP_SRC_SOE = 0x10000
 
@@ -65,8 +67,10 @@ class LwirCameraHandler:
         calibration_frames=10,
         use_outlier_rejection=True,
         camera_index=0,
+        use_lower_envelope=False,
     ):
         self.camera_index = camera_index
+        self.use_lower_envelope = bool(use_lower_envelope)
         self.fps_limit = max_fps_limit
 
         # Delivery-latency filter (userspace read time minus kernel capture
@@ -74,6 +78,7 @@ class LwirCameraHandler:
         self.offset_avg = MovingAverageWithOutlierRejection(
             size=offset_avg_size,
             use_outlier_rejection=use_outlier_rejection,
+            use_lower_envelope=self.use_lower_envelope,
         )
 
         # V4L2 timestamp -> Unix epoch conversion
@@ -81,34 +86,51 @@ class LwirCameraHandler:
 
         # Last frame timestamp in Unix epoch nanoseconds
         self.last_timestamp_ns = None
+        # Host time right after the frame leaves the kernel queue, before
+        # any software decoding or color conversion.
+        self.last_read_sys_ns = None
 
         self.camera = Device.from_id(camera_index)
         self.camera.open()
+        self.capture = None
+        self._started = False
+        try:
+            logger.info(
+                "LWIR V4L2 camera opened: /dev/video%s",
+                camera_index,
+            )
 
-        logger.info(
-            "LWIR V4L2 camera opened: /dev/video%s",
-            camera_index,
-        )
+            self.capture = VideoCapture(self.camera)
 
-        self.capture = VideoCapture(self.camera)
+            # Keep the camera's currently selected format.
+            # Do not force a format here unless you already know
+            # exactly which format the LWIR device requires. Streaming is
+            # started by start() at recording start, so the kernel buffers
+            # do not fill with stale frames during a start delay.
 
-        # Keep the camera's currently selected format.
-        # Do not force a format here unless you already know
-        # exactly which format the LWIR device requires.
-        self.capture.__enter__()
+            # Query the format once; do not call ioctl on every frame.
+            self._format = self.camera.get_format(BufferType.VIDEO_CAPTURE)
+            self._width = int(self._format.width)
+            self._height = int(self._format.height)
+            self._pixelformat = str(self._format.pixelformat)
 
-        # Query the format once; do not call ioctl on every frame.
-        self._format = self.camera.get_format(BufferType.VIDEO_CAPTURE)
-        self._width = int(self._format.width)
-        self._height = int(self._format.height)
-        self._pixelformat = str(self._format.pixelformat)
+            logger.info(
+                "LWIR V4L2 format: %s",
+                self._format,
+            )
 
-        logger.info(
-            "LWIR V4L2 format: %s",
-            self._format,
-        )
+        except Exception:
+            self.close()
+            raise
 
-        self.calibrate_offset(calibration_frames)
+        # Calibration runs at recording start, after the GPS wait and delay.
+        self.calibration_frames = calibration_frames
+
+    def start(self):
+        r"""Start V4L2 streaming (VIDIOC_STREAMON) when it is not active."""
+        if self.capture is not None and not self._started:
+            self.capture.__enter__()
+            self._started = True
 
     # ------------------------------------------------------------------
     # Timestamp handling
@@ -168,7 +190,7 @@ class LwirCameraHandler:
         raw_ts = self._timeval_to_ns(buff.timestamp)
         flags = int(buff.flags)
 
-        if flags & self.V4L2_TIMESTAMP_MONOTONIC:
+        if (flags & self.V4L2_TIMESTAMP_MASK) == self.V4L2_TIMESTAMP_MONOTONIC:
             if self._clock_offset_ns is None:
                 self._clock_offset_ns = (
                     TimeKeeper.get_time_ns() - time.monotonic_ns()
@@ -192,8 +214,11 @@ class LwirCameraHandler:
             fails. The timestamp for the returned image is stored in
             :attr:`last_timestamp_ns`.
         """
+        if self.capture is None or not self._started:
+            return False, None
         try:
             frame = next(self.capture)
+            self.last_read_sys_ns = TimeKeeper.get_time_ns()
 
             self.last_timestamp_ns = self._v4l2_timestamp_to_epoch_ns(frame)
 
@@ -258,11 +283,18 @@ class LwirCameraHandler:
         # --------------------------------------------------------------
         # YUYV
         # --------------------------------------------------------------
+        bytes_per_line = int(getattr(self._format, "bytesperline", 0) or 0)
+
         if "YUYV" in pixelformat:
+            row_bytes = bytes_per_line or width * 2
             raw = np.frombuffer(
                 data,
                 dtype=np.uint8,
-            ).reshape(height, width, 2)
+                count=height * row_bytes,
+            ).reshape(height, row_bytes)
+            if row_bytes != width * 2:
+                raw = raw[:, :width * 2]
+            raw = np.ascontiguousarray(raw).reshape(height, width, 2)
 
             return cv2.cvtColor(
                 raw,
@@ -273,19 +305,29 @@ class LwirCameraHandler:
         # 8-bit grayscale
         # --------------------------------------------------------------
         if any(x in pixelformat for x in ("GREY", "GRAY", "Y8")):
-            return np.frombuffer(
+            # Copy: the V4L2 mmap buffer is reused by the driver.
+            row_bytes = bytes_per_line or width
+            raw = np.frombuffer(
                 data,
                 dtype=np.uint8,
-            ).reshape(height, width)
+                count=height * row_bytes,
+            ).reshape(height, row_bytes)
+            return raw[:, :width].copy()
 
         # --------------------------------------------------------------
         # 16-bit grayscale
         # --------------------------------------------------------------
         if any(x in pixelformat for x in ("Y16", "GREY16", "Y16_BE")):
+            # Copy: the V4L2 mmap buffer is reused by the driver.
+            row_bytes = bytes_per_line or width * 2
+            # One copy is enough: the V4L2 mmap buffer is reused. The
+            # copied uint8 rows are contiguous, so the uint16 view is safe.
             image = np.frombuffer(
                 data,
-                dtype=np.uint16,
-            ).reshape(height, width)
+                dtype=np.uint8,
+                count=height * row_bytes,
+            ).reshape(height, row_bytes)[:, :width * 2].copy()
+            image = image.view(np.uint16).reshape(height, width)
 
             if "BE" in pixelformat:
                 image = image.byteswap()
@@ -300,14 +342,17 @@ class LwirCameraHandler:
     # Calibration
     # ------------------------------------------------------------------
 
-    def calibrate_offset(self, n=10):
+    def calibrate_offset(self, n=10, stop_event=None):
         r"""Measure the delivery latency of frames at open.
 
         The measured delta is userspace read time minus kernel capture time.
-        It is used for ``jitter.csv`` only.
+        It is used for ``jitter.csv`` only. Frames are drained until each
+        pacing deadline, so old driver frames never bias the latency.
 
         Args:
             n (int, optional): Number of frames to measure. Default: ``10``.
+            stop_event (threading.Event | None, optional): When set, the
+                calibration stops early. Default: ``None``.
         """
         logger.info(
             "[thermalCamera] Calibrating V4L2 timestamp offset "
@@ -315,17 +360,17 @@ class LwirCameraHandler:
             n,
         )
 
-        sleep_time = (
-            1 / self.fps_limit
-            if self.fps_limit
-            else 0
-        )
+        self.start()
+        period = 1.0 / self.fps_limit if self.fps_limit else 0.0
+        next_t = time.monotonic()
 
         counter = 0
         attempts = 0
         max_attempts = max(n * 10, 50)
 
         while counter < n and attempts < max_attempts:
+            if stop_event is not None and stop_event.is_set():
+                break
             attempts += 1
             ret, _ = self.read()
 
@@ -334,16 +379,27 @@ class LwirCameraHandler:
                 continue
 
             cam_ns = self.last_timestamp_ns
-            sys_ns = TimeKeeper.get_time_ns()
+            sys_ns = (
+                self.last_read_sys_ns
+                if self.last_read_sys_ns is not None
+                else TimeKeeper.get_time_ns()
+            )
 
             delta = sys_ns - cam_ns
 
-            self.offset_avg.update(delta)
+            self.offset_avg.update(delta, t_cam=cam_ns)
             counter += 1
 
-            if sleep_time:
-                time.sleep(sleep_time)
-
+            if period:
+                next_t += period
+                while time.monotonic() < next_t:
+                    if stop_event is not None and stop_event.is_set():
+                        break
+                    ok, _ = self.read()
+                    if not ok:
+                        time.sleep(0.005)
+                if time.monotonic() >= next_t:
+                    next_t = time.monotonic()
         if counter < n:
             logger.warning(
                 "[thermalCamera] V4L2 calibration ended after %d/%d frames",
@@ -380,10 +436,12 @@ class LwirCameraHandler:
 
     def close(self):
         r"""Stop the V4L2 capture and close the device."""
-        try:
-            self.capture.__exit__(None, None, None)
-        except Exception:
-            pass
+        if self.capture is not None and self._started:
+            try:
+                self.capture.__exit__(None, None, None)
+            except Exception:
+                pass
+        self._started = False
 
         try:
             self.camera.close()

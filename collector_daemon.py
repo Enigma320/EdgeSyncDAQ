@@ -5,68 +5,147 @@ import signal
 import sys
 import json
 import logging
+import logging.handlers
+import threading
 from edgesyncdaq import DataCollector
 from edgesyncdaq import StateManager
+from edgesyncdaq.utils.file_lock import file_lock
 
 
 
-# Set up logging
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    handlers=[
-        logging.FileHandler("collector_daemon.log"),
-        logging.StreamHandler(sys.stdout)
-    ]
-)
 logger = logging.getLogger(__name__)
 
+
+def configure_logging():
+    """Set up rotating file logging next to this script and console logging."""
+    log_path = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "collector_daemon.log"
+    )
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(message)s",
+        handlers=[
+            logging.handlers.RotatingFileHandler(
+                log_path, maxBytes=5 * 1024 * 1024, backupCount=2
+            ),
+            logging.StreamHandler(sys.stdout),
+        ],
+    )
+
+# Set by the top-level signal handler; the main loop does the cleanup.
+_shutdown_event = threading.Event()
+
+
+def _request_shutdown(signum, frame):
+    """Signal handler: only set the shutdown event, no locks or logging."""
+    _shutdown_event.set()
+
+
 class PersistentCollector:
-    def __init__(self):
+    def __init__(self, shutdown_event=None):
         self.state_manager = StateManager()
         self.collector = None
         self.running = False
         self.pid = os.getpid()
         self.config = None
-        
-        # Signal handlers
-        signal.signal(signal.SIGTERM, self._signal_handler)
-        signal.signal(signal.SIGINT, self._signal_handler)
+        self.shutdown_event = (
+            shutdown_event if shutdown_event is not None else _shutdown_event
+        )
         
         logger.info(f"PersistentCollector initialized with PID {self.pid}")
     
     def _signal_handler(self, signum, frame):
-        """Handle shutdown signals"""
-        logger.info(f"Received signal {signum}, shutting down...")
-        self.stop()
-        # The process exits now, so the PID file must go too.
-        self.state_manager.clear_pid()
-        sys.exit(0)
+        """Request shutdown without taking locks or logging."""
+        self.shutdown_event.set()
     
     def start_with_config(self, config):
         """Start data collection with given config"""
         logger.info("Starting collector with config")
         
-        # Save PID and config
+        # Save the PID, but save the config only after validation succeeds.
         self.state_manager.save_pid(self.pid)
-        self.state_manager.save_config(config)
         self.config = config
         
         try:
             # Create collector from the current configuration.
             self.collector = DataCollector(**config)
+            self.state_manager.save_config(config)
 
-            # Start collection
-            success = self.collector.start_async()
+            # Publish the starting state so the UI can show it and enable Stop.
+            self._update_state({"status": "starting"})
+
+            # Run start_async() in a worker thread, so the daemon keeps
+            # polling stop commands and the shutdown event while start_async
+            # waits for a GPS lock or the starting delay.
+            start_result = {}
+
+            def _start_worker():
+                try:
+                    start_result["ok"] = self.collector.start_async()
+                except Exception as exc:
+                    start_result["error"] = exc
+
+            start_thread = threading.Thread(
+                target=_start_worker,
+                name="daemon_start",
+                daemon=True,
+            )
+            start_thread.start()
+
+            cancel_requested = False
+            while start_thread.is_alive():
+                if self.shutdown_event.is_set():
+                    cancel_requested = True
+                if cancel_requested:
+                    self.collector.stop_event.set()
+                # Poll commands without calling stop() here, so startup and
+                # teardown never run at the same time in two threads.
+                for cmd in self.state_manager.get_pending_commands():
+                    cmd_type = cmd.get("type")
+                    if cmd_type == "stop":
+                        logger.info("Stop command received during startup")
+                        cancel_requested = True
+                        self.collector.stop_event.set()
+                    elif cmd_type == "start":
+                        logger.warning(
+                            "Start command received while already starting"
+                        )
+                start_thread.join(timeout=0.1)
+
+            if cancel_requested or self.shutdown_event.is_set():
+                if "error" not in start_result and bool(start_result.get("ok")):
+                    self.stop()
+                else:
+                    if "error" in start_result:
+                        logger.warning(
+                            "Startup raised during cancellation: %s",
+                            start_result["error"],
+                        )
+                    if self.collector is not None:
+                        self.collector.stop_event.set()
+                    self._update_state({"status": "idle"})
+                logger.info("Collector start cancelled")
+                return False
+
+            if "error" in start_result:
+                raise start_result["error"]
+
+            success = bool(start_result.get("ok"))
             if success:
                 self.running = True
                 logger.info("Collector started successfully")
                 self._update_state_loop()
                 return True
             else:
-                error_msg = "Failed to start collector "
-                logger.error(error_msg)
-                self._update_state({"status": "error", "errors": [error_msg]})
+                if self.collector.stop_event.is_set():
+                    logger.info("Collector start cancelled")
+                    self._update_state({"status": "idle"})
+                else:
+                    error_msg = "Failed to start collector "
+                    logger.error(error_msg)
+                    self._update_state(
+                        {"status": "error", "errors": [error_msg]}
+                    )
                 return False
 
         except Exception as e:
@@ -79,24 +158,96 @@ class PersistentCollector:
         """Stop data collection"""
         logger.info("Stopping collector")
         
-        if self.collector:
-            try:
-                self.collector.stop_async()
-                self.running = False
-                logger.info("Collector stopped successfully")
-            except Exception as e:
-                logger.exception(f"Error stopping collector: {e}")
+        try:
+            if self.collector:
+                try:
+                    self.collector.stop_async()
+                    logger.info("Collector stopped successfully")
+                except Exception as e:
+                    logger.exception(f"Error stopping collector: {e}")
+        finally:
+            self.running = False
+            self.collector = None
         
         # Update state only. The daemon process may stay alive for the next
         # recording, so the PID file is not removed here. It is removed when
         # the process exits.
         self._update_state({"status": "idle"})
     
+    def _diagnostic_state_fields(self, diagnostics):
+        r"""Build the shared diagnostics fields for state snapshots.
+
+        Histories are copied to plain lists so JSON serialization is safe
+        while background threads append to the original deques.
+        """
+        return {
+            # Frame statistics
+            "frame_m_count": diagnostics.get('frame_m_count', 0),
+            "frame_t_count": diagnostics.get('frame_t_count', 0),
+            "frames_dropped": diagnostics.get('frames_dropped', 0),
+            "frames_queue_dropped": diagnostics.get('frames_queue_dropped', 0),
+            "data_dir": str(self.collector.data_dir),
+
+            # Sensor statistics
+            "sensors_dropped": diagnostics.get('sensors_dropped', 0),
+            "imu_count": diagnostics.get('imu_count', 0),
+            "mag_count": diagnostics.get('mag_count', 0),
+            "bmp_count": diagnostics.get('bmp_count', 0),
+            "gps_count": diagnostics.get('gps_count', 0),
+            "board_count": diagnostics.get('board_count', 0),
+
+            # Write statistics
+            "write_count": diagnostics.get('write_count', 0),
+
+            # Rates
+            "camera1_enqueue_fps": diagnostics.get('camera1_enqueue_fps', 0.0),
+            "camera2_enqueue_fps": diagnostics.get('camera2_enqueue_fps', 0.0),
+            "overall_enqueue_fps": diagnostics.get('overall_enqueue_fps', 0.0),
+            "frame_write_fps": diagnostics.get('frame_write_fps', 0.0),
+            "imu_rate": diagnostics.get('imu_rate', 0.0),
+            "mag_rate": diagnostics.get('mag_rate', 0.0),
+            "bmp_rate": diagnostics.get('bmp_rate', 0.0),
+
+            # Histories
+            "board_temperature_history": list(
+                diagnostics.get('board_temperature_history', [])
+            ),
+            "cpu_history": list(
+                diagnostics.get('cpu_history', [])
+            ),
+            "frame_write_fps_history": list(
+                diagnostics.get('frame_write_fps_history', [])
+            ),
+            "overall_enqueue_fps_history": list(
+                diagnostics.get('overall_enqueue_fps_history', [])
+            ),
+
+            # Other diagnostics
+            "start_board_temperature_c": diagnostics.get(
+                'start_board_temperature_c', 0.0
+            ),
+            "errors": (
+                list(diagnostics.get('errors', []))[-10:]
+                if diagnostics.get('errors') else []
+            ),
+            "thread_status": diagnostics.get('thread_status', {}),
+            "delta_m_outliers_count": diagnostics.get(
+                'delta_m_outliers_count', 0
+            ),
+            "delta_t_outliers_count": diagnostics.get(
+                'delta_t_outliers_count', 0
+            ),
+        }
+
     def _update_state_loop(self):
         """Continuously update state while running"""
         logger.info("Starting state update loop")
         
-        while self.running and self.collector:
+        while (
+            self.running
+            and self.collector
+            and not self.shutdown_event.is_set()
+        ):
             try:
                 # Process commands
                 self._process_commands()
@@ -123,88 +274,31 @@ class PersistentCollector:
                     "elapsed_time": elapsed_time,
                     "duration": duration,
                     "progress": min(elapsed_time / duration, 1.0) if duration > 0 else 0,
-
-                    # Frame statistics
-                    "frame_m_count": diagnostics.get('frame_m_count', 0),
-                    "frame_t_count": diagnostics.get('frame_t_count', 0),
-                    "frames_dropped": diagnostics.get('frames_dropped', 0),
-
-                    # Sensor statistics
-                    "sensors_dropped": diagnostics.get('sensors_dropped', 0),
-                    "imu_count": diagnostics.get('imu_count', 0),
-                    "mag_count": diagnostics.get('mag_count', 0),
-                    "bmp_count": diagnostics.get('bmp_count', 0),
-                    "gps_count": diagnostics.get('gps_count', 0),
-                    "board_count": diagnostics.get('board_count', 0),
-
-                    # Write statistics
-                    "write_count": diagnostics.get('write_count', 0),
-
-                    # Rates
-                    "camera1_enqueue_fps": diagnostics.get('camera1_enqueue_fps', 0.0),
-                    "camera2_enqueue_fps": diagnostics.get('camera2_enqueue_fps', 0.0),
-                    "overall_enqueue_fps": diagnostics.get('overall_enqueue_fps', 0.0),
-                    "frame_write_fps": diagnostics.get('frame_write_fps', 0.0),
-                    "imu_rate": diagnostics.get('imu_rate', 0.0),
-                    "mag_rate": diagnostics.get('mag_rate', 0.0),
-                    "bmp_rate": diagnostics.get('bmp_rate', 0.0),
-
-                    # Queue monitoring
                     "sensor_queue_size": self.collector.sensor_q_size,
                     "frame_queue_size": self.collector.frame_q_size,
-                    """
-                    NOTES of reason of copying list:
-                    
-                    1. JSON Serialization (The Hard Requirement)
-                     the history fields are not standard Python lists.
-                     They are deque objects from the collections module:
-                     Python's json.dumps() (which is called inside StateManager.save_state()) does not know how to serialize a deque. If you try to pass a deque directly to json.dumps(), your daemon will crash with:
-                        TypeError: Object of type deque is not JSON serializable.
-                        Wrapping them with list(...) converts the deque into a standard Python list,
-                        which JSON can safely serialize.
-                    2. Thread Safety (Preventing Crashes)
-                        Notice that DiagnosticsManager.get_snapshot() returns self.data.copy().
-                        This is a shallow copy. It creates a new dictionary, but the values inside it (the deques)
-                        are still pointing to the exact same deques in memory that your background sensor/camera threads 
-                        are actively appending to.
-                    If you were to pass the raw deque to json.dumps(),
-                    Python would start iterating over it to convert it to a JSON string.
-                    If a background thread appended a new temperature reading to the deque at the exact same millisecond,
-                    Python would crash with:
-                        RuntimeError: deque mutated during iteration.
-                    By calling list(diagnostics.get(...)), you create a static, frozen snapshot of the deque at that exact moment. Background threads can keep appending to the original deque safely while json.dumps processes the copied list.
-                    
-                    """
-                    # Histories
-                    "board_temperature_history": list(
-                        diagnostics.get('board_temperature_history', [])
-                    ),
-                    "cpu_history": list(
-                        diagnostics.get('cpu_history', [])
-                    ),
-                    "frame_write_fps_history": list(
-                        diagnostics.get('frame_write_fps_history', [])
-                    ),
-                    "overall_enqueue_fps_history": list(
-                        diagnostics.get('overall_enqueue_fps_history', [])
-                    ),
-
-                    # Other diagnostics
-                    "start_board_temperature_c": diagnostics.get('start_board_temperature_c', 0.0),
-                    "errors": list(diagnostics.get('errors', []))[-10:] if diagnostics.get('errors') else [],
-                    "thread_status": diagnostics.get('thread_status', {}),
-                    "delta_m_outliers_count": diagnostics.get('delta_m_outliers_count', 0),
-                    "delta_t_outliers_count": diagnostics.get('delta_t_outliers_count', 0)
+                    **self._diagnostic_state_fields(diagnostics),
                 }
                 self.state_manager.save_state(state_data)
-                time.sleep(1)  # Update every second
+                if self.shutdown_event.wait(1):
+                    break
                 
             except Exception as e:
                 error_msg = f"Error in state update loop: {str(e)}"
                 logger.exception(error_msg)
-                self._update_state({"status": "error", "errors": [error_msg]})
-                #asyncio.sleep(1)
-                time.sleep(1)
+                # Keep status "running" so the Stop button stays enabled;
+                # append the error to the displayed list.
+                try:
+                    errors = list(
+                        self.state_manager.load_state().get('errors', [])
+                    )[-9:]
+                    errors.append(error_msg)
+                    self._update_state(
+                        {"status": "running", "errors": errors}
+                    )
+                except Exception:
+                    logger.exception("Could not save loop error")
+                if self.shutdown_event.wait(1):
+                    break
     
     def _handle_completion(self):
         """Handle completion of data collection"""
@@ -213,72 +307,15 @@ class PersistentCollector:
         if self.collector:
             diagnostics = self.collector.get_diagnostics()
             
-            """
-            "errors": list(diagnostics.get('errors', []))[-10:] if diagnostics.get('errors') else [],
-            
-            When you call list(some_list), Python iterates over the list to create a copy. 
-            In CPython, this iteration is protected by the Global Interpreter Lock (GIL), 
-            meaning background threads cannot append() to the list while the copy is being made.
-            Once the copy is made, you safely slice [-10:] from your static copy. This completely
-            eliminates the RuntimeError: list mutated during iteration risk without needing extra 
-            locks in data_collector.py.
-            """
             final_state = {
                 "status": "completed",
                 "start_time": diagnostics.get('start_timestamp'),
                 "elapsed_time": diagnostics.get('elapsed_time', 0),
                 "duration": self.collector.duration if hasattr(self.collector, 'duration') else self.config.get('duration', 0),
                 "progress": 1.0,
-
-                # Frame statistics
-                "frame_m_count": diagnostics.get('frame_m_count', 0),
-                "frame_t_count": diagnostics.get('frame_t_count', 0),
-                "frames_dropped": diagnostics.get('frames_dropped', 0),
-
-                # Sensor statistics
-                "sensors_dropped": diagnostics.get('sensors_dropped', 0),
-                "imu_count": diagnostics.get('imu_count', 0),
-                "mag_count": diagnostics.get('mag_count', 0),
-                "bmp_count": diagnostics.get('bmp_count', 0),
-                "gps_count": diagnostics.get('gps_count', 0),
-                "board_count": diagnostics.get('board_count', 0),
-
-                # Write statistics
-                "write_count": diagnostics.get('write_count', 0),
-
-                # Rates
-                "camera1_enqueue_fps": diagnostics.get('camera1_enqueue_fps', 0.0),
-                "camera2_enqueue_fps": diagnostics.get('camera2_enqueue_fps', 0.0),
-                "overall_enqueue_fps": diagnostics.get('overall_enqueue_fps', 0.0),
-                "frame_write_fps": diagnostics.get('frame_write_fps', 0.0),
-                "imu_rate": diagnostics.get('imu_rate', 0.0),
-                "mag_rate": diagnostics.get('mag_rate', 0.0),
-                "bmp_rate": diagnostics.get('bmp_rate', 0.0),
-
-                # Queue monitoring
                 "sensor_queue_size": 0,
                 "frame_queue_size": 0,
-
-                # Histories
-                "board_temperature_history": list(
-                    diagnostics.get('board_temperature_history', [])
-                ),
-                
-                "cpu_history": list(
-                    diagnostics.get('cpu_history', [])
-                ),
-                "frame_write_fps_history": list(
-                    diagnostics.get('frame_write_fps_history', [])
-                ),
-                "overall_enqueue_fps_history": list(
-                    diagnostics.get('overall_enqueue_fps_history', [])
-                ),
-
-                # Other diagnostics
-                "errors": list(diagnostics.get('errors', []))[-10:] if diagnostics.get('errors') else [],
-                "thread_status": diagnostics.get('thread_status', {}),
-                "delta_m_outliers_count": diagnostics.get('delta_m_outliers_count', 0),
-                "delta_t_outliers_count": diagnostics.get('delta_t_outliers_count', 0),
+                **self._diagnostic_state_fields(diagnostics),
                 "last_update": time.time()
             }
 
@@ -299,6 +336,7 @@ class PersistentCollector:
             self.state_manager.add_to_history(run_record)
         
         self.running = False
+        self.collector = None
         # Keep the PID file: the daemon process is still alive and waits for
         # the next start command. Recording state is in collector_state.json.
         logger.info("Completion handling finished")
@@ -317,9 +355,16 @@ class PersistentCollector:
     
     def _update_state(self, updates):
         """Update state with given data"""
-        current_state = self.state_manager.load_state()
-        current_state.update(updates)
-        self.state_manager.save_state(current_state)
+        state_file = getattr(self.state_manager, "state_file", None)
+        if state_file is not None:
+            with file_lock(state_file):
+                current_state = self.state_manager.load_state()
+                current_state.update(updates)
+                self.state_manager.save_state(current_state)
+        else:
+            current_state = self.state_manager.load_state()
+            current_state.update(updates)
+            self.state_manager.save_state(current_state)
 
 def check_existing_instance(state_manager):
     """Check if collector is already running"""
@@ -329,19 +374,49 @@ def check_existing_instance(state_manager):
             os.kill(existing_pid, 0)  # Check if process exists
             logger.info(f"Collector already running with PID {existing_pid}")
             return True
-        except OSError:
-            # Process doesn't exist, clean up
+        except ProcessLookupError:
+            # Process doesn't exist, clean up PID and stale state.
             state_manager.clear_pid()
+            try:
+                state = state_manager.load_state()
+                state["status"] = "idle"
+                state_manager.save_state(state)
+            except Exception:
+                logger.exception("Could not reset stale collector state")
             logger.info("Cleaning up stale PID file")
+        except PermissionError:
+            # Process exists but belongs to another user (for example root).
+            logger.info(f"Collector already running with PID {existing_pid}")
+            return True
+        except OSError:
+            logger.warning(f"Could not check PID {existing_pid}")
+            return True
     return False
+
+def _read_startup_settings(state_manager):
+    """Read state/startup_settings.json, or return an empty dict."""
+    path = state_manager.state_dir / "startup_settings.json"
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
 
 def main():
     import argparse
+    configure_logging()
     
     parser = argparse.ArgumentParser(description='RPL Recorder Background Daemon')
     parser.add_argument('--config', help='Path to config file for starting collection')
     parser.add_argument('--stop', action='store_true', help='Stop running collector')
     args = parser.parse_args()
+
+    # Top-level signal handling: the handler only sets the event.
+    _shutdown_event.clear()
+    signal.signal(signal.SIGTERM, _request_shutdown)
+    signal.signal(signal.SIGINT, _request_shutdown)
     
     state_manager = StateManager()
     
@@ -349,52 +424,81 @@ def main():
         # Send stop command
         state_manager.save_command('stop')
         print("Stop command sent")
-        return
+        return 0
     
     if args.config:
-        # Start with config file
-        if check_existing_instance(state_manager):
-            print("Collector already running")
-            return
+        # Start with config file. Check and claim the PID under one lock.
+        with file_lock(state_manager.pid_file):
+            if check_existing_instance(state_manager):
+                print("Collector already running")
+                return 1
+            state_manager.save_pid(os.getpid())
 
         collector = None
+        exit_code = 0
         try:
-            with open(args.config, 'r') as f:
+            with open(args.config, 'r', encoding='utf-8') as f:
                 config = json.load(f)
             
-            collector = PersistentCollector()
+            collector = PersistentCollector(shutdown_event=_shutdown_event)
             success = collector.start_with_config(config)
             if success:
                 print(f"Collector started with PID {collector.pid}")
             else:
                 print("Failed to start collector")
+                exit_code = 1
         except Exception as e:
             print(f"Error starting collector: {e}")
+            exit_code = 1
         finally:
-            # One-shot mode: this process exits after the session.
-            if collector is not None:
-                state_manager.clear_pid()
-        return
+            if collector is not None and collector.running:
+                collector.stop()
+            # One-shot mode: this process exits after the session. Clear
+            # the PID only when it still belongs to this process.
+            with file_lock(state_manager.pid_file):
+                if state_manager.load_pid() == os.getpid():
+                    state_manager.clear_pid()
+        return exit_code
     
-    # Check if already running
-    if check_existing_instance(state_manager):
-        print("Collector daemon is already running")
-        return
-    
-    # Start daemon mode (wait for commands)
-    state_manager.save_pid(os.getpid())
+    # Check if already running and claim the PID under one lock, so two
+    # simultaneous daemon launches cannot both start.
+    with file_lock(state_manager.pid_file):
+        if check_existing_instance(state_manager):
+            print("Collector daemon is already running")
+            return 0
+        state_manager.save_pid(os.getpid())
     print(f"Collector daemon started with PID {os.getpid()}")
     print("Waiting for commands...")
 
+    # Optional boot auto-start from the UI startup settings.
+    startup = _read_startup_settings(state_manager)
+    if startup.get("auto_start_recording"):
+        delay = max(0, int(startup.get("delay_seconds", 0) or 0))
+        if _shutdown_event.wait(delay):
+            with file_lock(state_manager.pid_file):
+                if state_manager.load_pid() == os.getpid():
+                    state_manager.clear_pid()
+            return 0
+        config = state_manager.load_config()
+        if isinstance(config, dict) and config:
+            state_manager.save_command('start', config)
+        else:
+            logger.warning(
+                "Auto-start is on, but no collector settings are saved"
+            )
+
     # Main daemon loop
+    collector = None
     try:
-        while True:
+        while not _shutdown_event.is_set():
             try:
                 commands = state_manager.get_pending_commands()
                 for cmd in commands:
                     if cmd['type'] == 'start':
                         print("Starting collector from daemon")
-                        collector = PersistentCollector()
+                        collector = PersistentCollector(
+                            shutdown_event=_shutdown_event
+                        )
                         collector.start_with_config(cmd['params'])
                         break
                     elif cmd['type'] == 'stop':
@@ -410,8 +514,13 @@ def main():
     except KeyboardInterrupt:
         print("Daemon shutting down...")
     finally:
-        # Remove the PID file only when the daemon process itself exits.
-        state_manager.clear_pid()
+        if collector is not None and collector.running:
+            collector.stop()
+        # Remove the PID file only when it still belongs to this process.
+        with file_lock(state_manager.pid_file):
+            if state_manager.load_pid() == os.getpid():
+                state_manager.clear_pid()
+    return 0
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

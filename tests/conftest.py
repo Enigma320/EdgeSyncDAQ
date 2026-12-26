@@ -33,6 +33,29 @@ def _install_stub(name):
 for _name in ("cv2", "spidev", "serial", "pynmea2"):
     _install_stub(_name)
 
+
+# The cv2 stub needs the JPEG encode call used by DataWriter._save_frame.
+_cv2 = sys.modules["cv2"]
+if not hasattr(_cv2, "imencode"):
+    import io as _io
+    import numpy as _np
+    from PIL import Image as _Image
+
+    _cv2.IMWRITE_JPEG_QUALITY = 1
+
+    def _imencode(ext, img, params=None):
+        arr = _np.asarray(img)
+        if arr.ndim == 3 and arr.shape[2] == 3:
+            arr = arr[..., ::-1]
+        quality = 95
+        if params and len(params) >= 2:
+            quality = int(params[1])
+        buf = _io.BytesIO()
+        _Image.fromarray(arr).save(buf, format="JPEG", quality=quality)
+        return True, _np.frombuffer(buf.getvalue(), dtype=_np.uint8)
+
+    _cv2.imencode = _imencode
+
 # "from pypylon import pylon" needs a module attribute, not only a module name.
 if "pypylon" not in sys.modules:
     try:

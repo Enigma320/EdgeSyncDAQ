@@ -4,6 +4,8 @@ The :class:`DiagnosticsManager` keeps a shared ``data`` dictionary that the
 collector, saver threads, and UI read. Mutations of shared counters and
 error messages use one lock on the manager.
 """
+from __future__ import annotations
+
 import time
 import threading
 from collections import deque
@@ -38,8 +40,7 @@ class DiagnosticsManager:
         lock (threading.Lock): Lock for counters and the error deque.
 
     Note:
-        Monitoring history updates do not take the lock. They are an
-        approximation to keep the overhead low.
+        Counter, history, and error updates take the manager lock.
 
     Example:
         >>> diag = DiagnosticsManager(monitoring_deque_size=60)
@@ -66,7 +67,8 @@ class DiagnosticsManager:
             'overall_enqueue_fps_history': deque(maxlen=monitoring_deque_size),
             'frame_m_count': 0,
             'frame_t_count': 0,
-            'frames_dropped': 0,# if any frames had dropped
+            'frames_dropped': 0,# frames lost at write or drain after enqueue
+            'frames_queue_dropped': 0,# frames rejected when the queue was full
             'sensors_dropped': 0,# if any sensor_data had dropped
             'imu_count': 0,
             'mag_count': 0,
@@ -92,14 +94,13 @@ class DiagnosticsManager:
             'delta_m_outliers_count': 0,
             'delta_t_outliers_count': 0,
             'cam1_grab_failures': 0,
+            'imu_fifo_overflows': 0,
             'lwir_timestamp': {}
         }
          
         # Counters for rate calculation
         
         # Local loop tracking variables
-        #self._frame_times = deque(maxlen=30)#TODO FPS calculation
-        #self._frame_times2 = deque(maxlen=30)
 
 
         
@@ -151,31 +152,32 @@ class DiagnosticsManager:
         A call inside the same one-second window does not change the data.
         """
         # Update rates periodically
-        current_time = time.monotonic()
-        if current_time - self._last_rate_calc_time >= 1.0:  # Update rates every second
-            elapsed = current_time - self._last_rate_calc_time
-            if elapsed > 0:
-                # Calculate rates based on counts over the exact elapsed time
-                self.data['camera1_enqueue_fps'] = (self.data['frame_m_count'] - self._last_frame_m_count) / elapsed #basler
-                self.data['camera2_enqueue_fps'] = (self.data['frame_t_count'] - self._last_frame_t_count) / elapsed #ivaster
-                self.data['frame_write_fps'] = (self.data['write_count'] - self._last_write_count) / elapsed
-                self.data['imu_rate'] = (self.data['imu_count'] - self._last_imu_count) / elapsed
-                self.data['mag_rate'] = (self.data['mag_count'] - self._last_mag_count) / elapsed
-                self.data['bmp_rate'] = (self.data['bmp_count'] - self._last_bmp_count) / elapsed
+        with self.lock:
+            current_time = time.monotonic()
+            if current_time - self._last_rate_calc_time >= 1.0:  # Update rates every second
+                elapsed = current_time - self._last_rate_calc_time
+                if elapsed > 0:
+                    # Calculate rates based on counts over the exact elapsed time
+                    self.data['camera1_enqueue_fps'] = (self.data['frame_m_count'] - self._last_frame_m_count) / elapsed #basler
+                    self.data['camera2_enqueue_fps'] = (self.data['frame_t_count'] - self._last_frame_t_count) / elapsed #ivaster
+                    self.data['frame_write_fps'] = (self.data['write_count'] - self._last_write_count) / elapsed
+                    self.data['imu_rate'] = (self.data['imu_count'] - self._last_imu_count) / elapsed
+                    self.data['mag_rate'] = (self.data['mag_count'] - self._last_mag_count) / elapsed
+                    self.data['bmp_rate'] = (self.data['bmp_count'] - self._last_bmp_count) / elapsed
 
-            # Update last counts to current counts for the next 1-second window
-            self._last_frame_m_count = self.data['frame_m_count']
-            self._last_frame_t_count = self.data['frame_t_count']
-            self._last_write_count = self.data['write_count']
-            self._last_imu_count = self.data['imu_count']
-            self._last_mag_count = self.data['mag_count']
-            self._last_bmp_count = self.data['bmp_count']
-            
-            self.data['overall_enqueue_fps'] = (
-                self.data['camera1_enqueue_fps'] +
-                self.data['camera2_enqueue_fps']
-            )
-            self._last_rate_calc_time = current_time
+                # Update last counts to current counts for the next 1-second window
+                self._last_frame_m_count = self.data['frame_m_count']
+                self._last_frame_t_count = self.data['frame_t_count']
+                self._last_write_count = self.data['write_count']
+                self._last_imu_count = self.data['imu_count']
+                self._last_mag_count = self.data['mag_count']
+                self._last_bmp_count = self.data['bmp_count']
+                
+                self.data['overall_enqueue_fps'] = (
+                    self.data['camera1_enqueue_fps'] +
+                    self.data['camera2_enqueue_fps']
+                )
+                self._last_rate_calc_time = current_time
     
     def get_snapshot(self, sensor_q_size, frame_q_size, thread_status, start_time, record=True):
         r"""Return a copy of the diagnostics data.
@@ -201,27 +203,28 @@ class DiagnosticsManager:
         if record:
             self.update_rates()
             ts_now = TimeKeeper.get_time()
-            if start_time:
-                self.data['elapsed_time'] = ts_now - start_time
-            self.data['sensor_queue_size_history'].append(
-                {'timestamp': ts_now, 'size': sensor_q_size}
-            )
-            self.data['frame_queue_size_history'].append(
-                {'timestamp': ts_now, 'size': frame_q_size}
-            )
+            with self.lock:
+                if start_time:
+                    self.data['elapsed_time'] = ts_now - start_time
+                self.data['sensor_queue_size_history'].append(
+                    {'timestamp': ts_now, 'size': sensor_q_size}
+                )
+                self.data['frame_queue_size_history'].append(
+                    {'timestamp': ts_now, 'size': frame_q_size}
+                )
 
-            self.data['frame_write_fps_history'].append({
-                'timestamp': ts_now,
-                'value': self.data['frame_write_fps']
-            })
+                self.data['frame_write_fps_history'].append({
+                    'timestamp': ts_now,
+                    'value': self.data['frame_write_fps']
+                })
 
-            self.data['overall_enqueue_fps_history'].append({
-                'timestamp': ts_now,
-                'value': self.data['overall_enqueue_fps']
-            })
+                self.data['overall_enqueue_fps_history'].append({
+                    'timestamp': ts_now,
+                    'value': self.data['overall_enqueue_fps']
+                })
 
-            self.data['thread_status'] = thread_status
-            self.data['last_update'] = TimeKeeper.get_time()
+                self.data['thread_status'] = thread_status
+                self.data['last_update'] = TimeKeeper.get_time()
         return self._snapshot_copy()
 
     def _snapshot_copy(self):
@@ -230,17 +233,18 @@ class DiagnosticsManager:
         Returns:
             dict: Copy of the diagnostics data.
         """
-        out = {}
-        for key, value in self.data.items():
-            if isinstance(value, deque):
-                out[key] = list(value)
-            elif isinstance(value, list):
-                out[key] = list(value)
-            elif isinstance(value, dict):
-                out[key] = dict(value)
-            else:
-                out[key] = value
-        return out
+        with self.lock:
+            out = {}
+            for key, value in self.data.items():
+                if isinstance(value, deque):
+                    out[key] = list(value)
+                elif isinstance(value, list):
+                    out[key] = list(value)
+                elif isinstance(value, dict):
+                    out[key] = dict(value)
+                else:
+                    out[key] = value
+            return out
     
     def record_board_temperature(self, timestamp, temp_c):
         r"""Append a board temperature sample and update full-run stats.
@@ -252,33 +256,63 @@ class DiagnosticsManager:
         """
         if temp_c is None:
             return
-        self.data['board_temperature_history'].append({'timestamp': timestamp, 'temp': temp_c})
-        if self._temp_first is None:
-            self._temp_first = temp_c
-        self._temp_sum += temp_c
-        self._temp_count += 1
+        with self.lock:
+            self.data['board_temperature_history'].append({'timestamp': timestamp, 'temp': temp_c})
+            if self._temp_first is None:
+                self._temp_first = temp_c
+            self._temp_sum += temp_c
+            self._temp_count += 1
+
+    def record_cpu(self, timestamp, cpu_p):
+        r"""Append a CPU usage sample to the bounded history.
+
+        Args:
+            timestamp (float): Sample time in seconds on the session clock.
+            cpu_p (float | None): CPU usage in percent. ``None`` is ignored.
+        """
+        if cpu_p is None:
+            return
+        with self.lock:
+            self.data['cpu_history'].append({'timestamp': timestamp, 'cpu': cpu_p})
+
+    def reset_rate_window(self):
+        r"""Restart the per-second rate window at the current counts.
+
+        Call this when acquisition really starts, after any GPS wait or
+        camera calibration, so the first rate sample is not diluted by the
+        startup time.
+        """
+        with self.lock:
+            self._last_frame_m_count = self.data.get('frame_m_count', 0)
+            self._last_frame_t_count = self.data.get('frame_t_count', 0)
+            self._last_write_count = self.data.get('write_count', 0)
+            self._last_imu_count = self.data.get('imu_count', 0)
+            self._last_mag_count = self.data.get('mag_count', 0)
+            self._last_bmp_count = self.data.get('bmp_count', 0)
+            self._last_rate_calc_time = time.monotonic()
 
     def reset(self):
         r"""Clear all counters, histories, errors, and run statistics."""
-        for k in self.data.keys():
-            if isinstance(self.data[k], deque): self.data[k].clear()
-            elif isinstance(self.data[k], int): self.data[k] = 0
-            elif isinstance(self.data[k], float): self.data[k] = 0.0
-            elif isinstance(self.data[k], list): self.data[k] = []
-            elif isinstance(self.data[k], dict): self.data[k] = {}
-        self.data['start_timestamp'] = None
-        self.data['start_board_temperature_c'] = None
-        self._temp_first = None
-        self._temp_sum = 0.0
-        self._temp_count = 0
-        
-        self._last_frame_m_count = 0
-        self._last_frame_t_count = 0
-        self._last_write_count = 0
-        self._last_imu_count = 0
-        self._last_mag_count = 0
-        self._last_bmp_count = 0
-        self._last_rate_calc_time =  time.monotonic()
+        with self.lock:
+            for k in self.data.keys():
+                if isinstance(self.data[k], deque): self.data[k].clear()
+                elif isinstance(self.data[k], int): self.data[k] = 0
+                elif isinstance(self.data[k], float): self.data[k] = 0.0
+                elif isinstance(self.data[k], list): self.data[k] = []
+                elif isinstance(self.data[k], dict): self.data[k] = {}
+            self.data['start_timestamp'] = None
+            self.data['start_board_temperature_c'] = None
+            self._temp_first = None
+            self._temp_sum = 0.0
+            self._temp_count = 0
+            
+            self._last_frame_m_count = 0
+            self._last_frame_t_count = 0
+            self._last_write_count = 0
+            self._last_imu_count = 0
+            self._last_mag_count = 0
+            self._last_bmp_count = 0
+            self._last_rate_calc_time =  time.monotonic()
     
     def set_start_board_temperature(self, board_reading):
         r"""Store the board temperature measured before acquisition starts.
@@ -294,9 +328,29 @@ class DiagnosticsManager:
                 temperature = board_reading[1]
             except (IndexError, TypeError):
                 temperature = None
-            self.data['start_board_temperature_c'] = temperature
+            with self.lock:
+                self.data['start_board_temperature_c'] = temperature
    
     def build_record_summary(self, end_timestamp=None, elapsed_time=None):
+        r"""Build a JSON-serializable summary of the recording under the lock.
+
+        Args:
+            end_timestamp (float | None, optional): End time in seconds on
+                the session clock. ``None`` uses the current time.
+                Default: ``None``.
+            elapsed_time (float | None, optional): Recording duration in
+                seconds. ``None`` uses the stored elapsed time.
+                Default: ``None``.
+
+        Returns:
+            dict: Summary dictionary.
+        """
+        with self.lock:
+            return self._build_record_summary_unlocked(
+                end_timestamp, elapsed_time
+            )
+
+    def _build_record_summary_unlocked(self, end_timestamp=None, elapsed_time=None):
         r"""Build a JSON-serializable summary of the recording.
 
         Args:
@@ -335,6 +389,30 @@ class DiagnosticsManager:
             + self.data['frame_t_count']
         )
 
+        # Session-average rates. The stored *_fps fields are the last
+        # one-second window and are zero in runs that never poll diagnostics.
+        def _avg_rate(count, last_value):
+            if elapsed_time and elapsed_time > 0:
+                return count / elapsed_time
+            return last_value
+
+        camera1_avg = _avg_rate(
+            self.data.get('frame_m_count', 0),
+            self.data.get('camera1_enqueue_fps', 0.0),
+        )
+        camera2_avg = _avg_rate(
+            self.data.get('frame_t_count', 0),
+            self.data.get('camera2_enqueue_fps', 0.0),
+        )
+        overall_avg = _avg_rate(
+            total_frames_enqueued,
+            self.data.get('overall_enqueue_fps', 0.0),
+        )
+        write_avg = _avg_rate(
+            self.data.get('write_count', 0),
+            self.data.get('frame_write_fps', 0.0),
+        )
+
         return {
             "record": {
                 "start_timestamp": self.data.get('start_timestamp'),
@@ -351,16 +429,21 @@ class DiagnosticsManager:
                 "basler_enqueued": self.data.get('frame_m_count', 0),
                 "thermal_enqueued": self.data.get('frame_t_count', 0),
                 "total_enqueued": total_frames_enqueued,
+                "queue_dropped": self.data.get('frames_queue_dropped', 0),
                 "dropped": self.data.get('frames_dropped', 0),
                 "basler_grab_failures": self.data.get('cam1_grab_failures', 0),
 
-                "camera1_enqueue_fps":
+                "camera1_enqueue_fps": camera1_avg,
+                "camera2_enqueue_fps": camera2_avg,
+                "overall_enqueue_fps": overall_avg,
+                "frame_write_fps": write_avg,
+                "camera1_enqueue_fps_last":
                     self.data.get('camera1_enqueue_fps', 0.0),
-                "camera2_enqueue_fps":
+                "camera2_enqueue_fps_last":
                     self.data.get('camera2_enqueue_fps', 0.0),
-                "overall_enqueue_fps":
+                "overall_enqueue_fps_last":
                     self.data.get('overall_enqueue_fps', 0.0),
-                "frame_write_fps":
+                "frame_write_fps_last":
                     self.data.get('frame_write_fps', 0.0),
                 "write_count":
                     self.data.get('write_count', 0)
@@ -384,6 +467,8 @@ class DiagnosticsManager:
             },
 
             "sensors": {
+                "imu_fifo_overflows":
+                    self.data.get('imu_fifo_overflows', 0),
                 "imu_count": self.data.get('imu_count', 0),
                 "mag_count": self.data.get('mag_count', 0),
                 "bmp_count": self.data.get('bmp_count', 0),
@@ -394,17 +479,24 @@ class DiagnosticsManager:
             "data_quality": {
                 "sensors_dropped":
                     self.data.get('sensors_dropped', 0),
+                "frames_queue_dropped":
+                    self.data.get('frames_queue_dropped', 0),
                 "frames_dropped":
                     self.data.get('frames_dropped', 0),
                 "delta_m_outliers":
                     self.data.get('delta_m_outliers_count', 0),
                 "delta_t_outliers":
-                    self.data.get('delta_t_outliers_count', 0)
+                    self.data.get('delta_t_outliers_count', 0),
+                "imu_fifo_overflows":
+                    self.data.get('imu_fifo_overflows', 0)
             },
 
             "timestamping": {
-                "lwir": dict(self.data.get('lwir_timestamp', {}))
+                "lwir": dict(self.data.get('lwir_timestamp', {})),
+                "camera_sync": dict(self.data.get('camera_sync', {})),
             },
+
+            "cpu_scheduling": dict(self.data.get('cpu_scheduling', {})),
 
             "monitoring": {
                 "cpu_history":

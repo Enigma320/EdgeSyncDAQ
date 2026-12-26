@@ -7,6 +7,7 @@ import tempfile
 import os
 import subprocess
 import signal
+import time
 from pathlib import Path
 
 
@@ -23,8 +24,8 @@ def run_standalone(duration=5.0, **kwargs):
     collector = DataCollector(duration=duration, **kwargs)
 
     def _handle_signal(signum, frame):
-        collector.signal_handler(signum, frame)
-        sys.exit(0)
+        # Only set the event. The main thread does the cleanup in start().
+        collector.stop_event.set()
 
     signal.signal(signal.SIGINT, _handle_signal)
     signal.signal(signal.SIGTERM, _handle_signal)
@@ -50,6 +51,30 @@ def run_daemon(duration=5.0, **kwargs):
     config.update(kwargs)
     config["duration"] = duration
 
+    state_manager = StateManager()
+    daemon_running = False
+    started = False
+    proc = None
+    existing_pid = state_manager.load_pid()
+    if existing_pid:
+        try:
+            os.kill(existing_pid, 0)
+            daemon_running = True
+        except ProcessLookupError:
+            daemon_running = False
+            # Remove the stale PID so the startup poll does not match it.
+            state_manager.clear_pid()
+        except PermissionError:
+            daemon_running = True
+        except OSError:
+            daemon_running = False
+
+    if daemon_running:
+        # A daemon is already alive: queue a start command for it.
+        state_manager.save_command('start', config)
+        print("Collector started successfully")
+        return
+
     with tempfile.NamedTemporaryFile(
         mode="w", suffix=".json", delete=False, encoding="utf-8"
     ) as f:
@@ -58,18 +83,47 @@ def run_daemon(duration=5.0, **kwargs):
 
     try:
         daemon_script = Path(__file__).resolve().with_name("collector_daemon.py")
-        result = subprocess.run(
+        proc = subprocess.Popen(
             [sys.executable, str(daemon_script), "--config", config_file],
-            capture_output=True,
-            text=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
         )
 
-        if result.returncode == 0:
-            print("Collector started successfully")
+        # Wait until the daemon writes its PID or exits. The config file
+        # must stay until the daemon has read it.
+        started = False
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if state_manager.load_pid() == proc.pid:
+                started = True
+                break
+            if proc.poll() is not None:
+                break
+            time.sleep(0.1)
+
+        if proc.poll() is not None and proc.returncode != 0:
+            print(
+                f"Error starting collector: daemon exited with code "
+                f"{proc.returncode}"
+            )
+        elif proc.poll() is not None and not started:
+            print("Error starting collector: daemon exited before startup")
+        elif not started:
+            print(
+                "Error starting collector: daemon startup timed out "
+                "after 10 s"
+            )
         else:
-            print(f"Error starting collector: {result.stderr}")
+            print("Collector started successfully")
     finally:
-        os.unlink(config_file)
+        # Keep the config file if the daemon may still be reading it.
+        if started or (proc is not None and proc.poll() is not None):
+            try:
+                os.unlink(config_file)
+            except OSError:
+                pass
 
 def stop_daemon():
     """Stop running daemon"""

@@ -1,8 +1,12 @@
 r"""Basler monochrome camera driver, clock sync, and auto exposure."""
+from __future__ import annotations
 
 from pypylon import pylon
+import math
 import time
 import logging
+import queue
+import threading
 from ...utils.common import MovingAverageWithOutlierRejection, TimeKeeper
 from ...utils.sensory import set_exposure, set_gain
 import numpy as np
@@ -39,6 +43,14 @@ class CameraHandler:
         max_exposure_change (float, optional): Maximum exposure change
             factor for one update. Must be at least ``1.0``.
             Default: ``2.0``.
+        enable_auto_exposure (bool, optional): Request auto exposure.
+            At open, the handler first tries to set Basler hardware
+            ``ExposureAuto`` to ``Continuous``. If that fails, software ROI
+            auto exposure is used when
+            ``enable_software_auto_exposure`` is ``True``. Default: ``False``.
+        enable_software_auto_exposure (bool, optional): Allow the software
+            ROI auto-exposure computation. Set this to ``False`` to disable
+            the computation completely. Default: ``True``.
 
     Attributes:
         camera: Open ``pypylon`` ``InstantCamera`` object.
@@ -67,13 +79,20 @@ class CameraHandler:
         gain=None,
         target_brightness=80,
         exposure_tolerance=10,
-        max_exposure_change=2.0
+        max_exposure_change=2.0,
+        use_lower_envelope=False,
+        enable_auto_exposure=False,
+        enable_software_auto_exposure=True,
     ):
 
-        if not isinstance(exposure_interval, int) or exposure_interval <= 0:
+        if (
+            isinstance(exposure_interval, bool)
+            or not isinstance(exposure_interval, int)
+            or exposure_interval <= 0
+        ):
             raise ValueError("exposure_interval must be a positive integer")
 
-        if max_exposure_change < 1.0:
+        if not math.isfinite(max_exposure_change) or max_exposure_change < 1.0:
             raise ValueError("max_exposure_change must be >= 1.0")
 
         self.exposure_interval = exposure_interval
@@ -84,14 +103,61 @@ class CameraHandler:
         # Exposure control state
         self.exposure_frame_count = 0
         self.brightness_values = []
+        self.enable_auto_exposure = bool(enable_auto_exposure)
+        self.enable_software_auto_exposure = bool(
+            enable_software_auto_exposure
+        )
+        self.hardware_auto_exposure = False
+        self.software_auto_exposure_active = False
+        self._exposure_queue = queue.Queue(maxsize=1)
+        self._exposure_stop = threading.Event()
+        self._exposure_worker = None
 
         tl_factory = pylon.TlFactory.GetInstance()
         self.camera = pylon.InstantCamera(
             tl_factory.CreateFirstDevice()
         )
         self.camera.Open()
+        try:
+            self._configure_after_open(
+                max_fps_limit=max_fps_limit,
+                exposure_us=exposure_us,
+                gain=gain,
+                offset_avg_size=offset_avg_size,
+                use_outlier_rejection=use_outlier_rejection,
+                calibration_frames=calibration_frames,
+                use_lower_envelope=use_lower_envelope,
+                enable_auto_exposure=enable_auto_exposure,
+                enable_software_auto_exposure=(
+                    enable_software_auto_exposure
+                ),
+            )
+            if self.software_auto_exposure_active:
+                self._start_exposure_worker()
+        except Exception:
+            self.close()
+            raise
 
+    def _configure_after_open(
+        self,
+        max_fps_limit,
+        exposure_us,
+        gain,
+        offset_avg_size,
+        use_outlier_rejection,
+        calibration_frames,
+        use_lower_envelope=False,
+        enable_auto_exposure=False,
+        enable_software_auto_exposure=True,
+    ):
         self.fps_limit = max_fps_limit
+        self.use_lower_envelope = bool(use_lower_envelope)
+        self.enable_auto_exposure = bool(enable_auto_exposure)
+        self.enable_software_auto_exposure = bool(
+            enable_software_auto_exposure
+        )
+        self.hardware_auto_exposure = False
+        self.software_auto_exposure_active = False
 
         logger.info("[Camera] Camera opened")
 
@@ -124,29 +190,42 @@ class CameraHandler:
         try:
             if max_fps_limit is not None:
                 self.camera.AcquisitionFrameRateEnable.Value = True
-                self.camera.AcquisitionFrameRateAbs.Value = max_fps_limit
+                if hasattr(self.camera, "AcquisitionFrameRate"):
+                    self.camera.AcquisitionFrameRate.Value = max_fps_limit
+                else:
+                    self.camera.AcquisitionFrameRateAbs.Value = max_fps_limit
 
                 logger.info(
                     f"[Camera] FPS limit set to {max_fps_limit}"
                 )
+            else:
+                # Registers persist on the camera across sessions. Explicitly
+                # disable the limit so free-run mode is restored.
+                self.camera.AcquisitionFrameRateEnable.Value = False
+                logger.info("[Camera] FPS limit disabled (free-run)")
         except Exception:
             logger.exception("[Camera] Cannot set FPS")
+
+        # Try Basler hardware auto exposure first. If that fails, use
+        # software ROI auto exposure when it is enabled.
+        self._configure_auto_exposure()
 
         # Timestamp offset averaging
         self.offset_avg = MovingAverageWithOutlierRejection(
             size=offset_avg_size,
-            use_outlier_rejection=use_outlier_rejection
+            use_outlier_rejection=use_outlier_rejection,
+            use_lower_envelope=self.use_lower_envelope,
         )
 
-        # Initial timestamp calibration only
-        self.calibrate_offset(calibration_frames)
+        # Calibration runs at recording start, after the GPS wait and delay.
+        self.calibration_frames = calibration_frames
 
 
     # ---------------------------------------------------------
     # Timestamp offset calibration
     # ---------------------------------------------------------
 
-    def calibrate_offset(self, n=10):
+    def calibrate_offset(self, n=10, stop_event=None):
         r"""Estimate the camera-to-session clock offset.
 
         Grab ``n`` frames and add the delta between the session clock and
@@ -155,6 +234,8 @@ class CameraHandler:
         Args:
             n (int, optional): Number of accepted frames to collect.
                 Default: ``10``.
+            stop_event (threading.Event | None, optional): When set, the
+                calibration stops early. Default: ``None``.
         """
         logger.info(
             f"[Camera] Starting offset calibration using {n} frames..."
@@ -162,25 +243,30 @@ class CameraHandler:
 
         self.camera.StartGrabbingMax(n)
 
-        while self.camera.IsGrabbing():
+        try:
+            while self.camera.IsGrabbing():
+                if stop_event is not None and stop_event.is_set():
+                    break
 
-            grab = self.camera.RetrieveResult(
-                2000,
-                pylon.TimeoutHandling_ThrowException
-            )
+                grab = self.camera.RetrieveResult(
+                    2000,
+                    pylon.TimeoutHandling_ThrowException
+                )
 
-            try:
-                if grab.GrabSucceeded():
+                try:
+                    if grab.GrabSucceeded():
 
-                    sys_ns = TimeKeeper.get_time_ns()
-                    cam_ns = grab.TimeStamp
+                        sys_ns = TimeKeeper.get_time_ns()
+                        cam_ns = grab.TimeStamp
 
-                    delta = sys_ns - cam_ns
+                        delta = sys_ns - cam_ns
 
-                    self.offset_avg.update(delta)
+                        self.offset_avg.update(delta, t_cam=cam_ns)
 
-            finally:
-                grab.Release()
+                finally:
+                    grab.Release()
+        finally:
+            self.camera.StopGrabbing()
 
         logger.info(
             f"[Camera] Initial offset calibration finished; "
@@ -189,22 +275,163 @@ class CameraHandler:
 
 
     # ---------------------------------------------------------
-    # Frame-by-frame exposure control
+    # Auto-exposure setup and asynchronous control
     # ---------------------------------------------------------
 
-    def control_exposure(self, frame):
-        r"""Adjust camera exposure from the brightness of a frame.
+    def _configure_auto_exposure(self):
+        r"""Set Basler hardware auto exposure, else enable software control.
 
-        The method measures the mean brightness of the central 50% of the
-        frame. Every ``exposure_interval`` frames it compares the mean with
-        ``target_brightness`` and applies a limited proportional exposure
-        change when the error is above ``exposure_tolerance``.
+        Hardware ``ExposureAuto`` is tried first. If it cannot be set, the
+        software ROI controller becomes active when requested and allowed.
+        """
+        if not self.enable_auto_exposure:
+            self.software_auto_exposure_active = False
+            return
+
+        try:
+            self.camera.ExposureAuto.SetValue("Continuous")
+            value = self.camera.ExposureAuto.GetValue()
+            if str(value).lower() != "continuous":
+                raise RuntimeError(
+                    f"ExposureAuto stayed at {value!r}"
+                )
+            self.hardware_auto_exposure = True
+            self.software_auto_exposure_active = False
+            logger.info("[Camera] Basler hardware auto exposure enabled")
+        except Exception as e:
+            self.hardware_auto_exposure = False
+            logger.warning(
+                f"[Camera] Hardware auto exposure failed ({e}); "
+                "software fallback selected"
+            )
+            self.software_auto_exposure_active = bool(
+                self.enable_software_auto_exposure
+            )
+            if not self.software_auto_exposure_active:
+                logger.info(
+                    "[Camera] Software auto exposure is disabled"
+                )
+
+    def _start_exposure_worker(self):
+        r"""Start the background thread that writes exposure to the camera."""
+        if not hasattr(self, "_exposure_queue"):
+            self._exposure_queue = queue.Queue(maxsize=1)
+            self._exposure_stop = threading.Event()
+        worker = getattr(self, "_exposure_worker", None)
+        if worker is not None and worker.is_alive():
+            return
+        self._exposure_stop.clear()
+        worker = threading.Thread(
+            target=self._exposure_worker_loop,
+            name="basler-exposure",
+            daemon=True,
+        )
+        self._exposure_worker = worker
+        worker.start()
+
+    def _exposure_worker_loop(self):
+        """Apply queued exposure adjustments away from the grab loop."""
+        while not self._exposure_stop.is_set():
+            try:
+                adjustment = self._exposure_queue.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if adjustment is None:
+                break
+            self._apply_exposure_adjustment(adjustment)
+
+    def _enqueue_exposure_adjustment(self, adjustment):
+        """Queue the latest adjustment without blocking the grab loop."""
+        self._start_exposure_worker()
+        try:
+            self._exposure_queue.put_nowait(adjustment)
+        except queue.Full:
+            # Keep only the newest adjustment. The next interval recomputes
+            # brightness again, so stale requests are not needed.
+            try:
+                self._exposure_queue.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self._exposure_queue.put_nowait(adjustment)
+            except queue.Full:
+                pass
+
+    def _apply_exposure_adjustment(self, adjustment):
+        """Read exposure limits, compute the new value, and write it.
+
+        This method runs in the exposure worker thread, so slow USB control
+        transfers do not block frame retrieval.
+        """
+        try:
+            # Automatic exposure must be off before ExposureTime can be set.
+            try:
+                auto_node = self.camera.ExposureAuto
+                if auto_node.GetValue() != "Off":
+                    auto_node.SetValue("Off")
+            except Exception:
+                pass
+
+            exposure_node = self.camera.ExposureTime
+
+            if not exposure_node.IsWritable():
+                logger.warning(
+                    "[Camera] ExposureTime is not writable"
+                )
+                return
+
+            current_exposure = float(exposure_node.GetValue())
+            min_exposure = float(exposure_node.GetMin())
+            max_exposure = float(exposure_node.GetMax())
+
+            new_exposure = np.clip(
+                current_exposure * adjustment,
+                min_exposure,
+                max_exposure
+            )
+
+            if np.isclose(new_exposure, current_exposure, rtol=1e-4):
+                return
+
+            exposure_node.SetValue(float(new_exposure))
+
+            logger.info(
+                f"[Camera] Exposure updated: "
+                f"{current_exposure:.2f} -> "
+                f"{new_exposure:.2f} us"
+            )
+
+        except Exception:
+            logger.exception(
+                "[Camera] Failed to update exposure"
+            )
+
+    def control_exposure(self, frame):
+        r"""Queue an exposure adjustment from the brightness of a frame.
+
+        The method measures the mean brightness of the central 50% ROI with
+        4x row and column subsampling (16x fewer pixels). Every
+        ``exposure_interval`` frames it compares the mean with
+        ``target_brightness`` and queues a limited proportional exposure
+        change when the error is above ``exposure_tolerance``. The GenICam
+        read/write runs in a background worker, so this method never blocks
+        on USB control transfers.
+
+        The computation returns at once when software auto exposure is
+        disabled or when hardware auto exposure is active.
 
         Args:
             frame (numpy.ndarray): One 2-D monochrome frame. ``None`` or an
                 invalid frame is ignored.
         """
         if frame is None:
+            return
+
+        if not getattr(self, "enable_auto_exposure", True):
+            return
+        if not getattr(self, "enable_software_auto_exposure", True):
+            return
+        if getattr(self, "hardware_auto_exposure", False):
             return
 
         frame = np.asarray(frame)
@@ -215,13 +442,12 @@ class CameraHandler:
             )
             return
 
-        # 1. Extract central 50% ROI
+        # 1. Extract central 50% ROI and subsample 4x in each axis.
         h, w = frame.shape
-
         roi = frame[
             h // 4: 3 * h // 4,
             w // 4: 3 * w // 4
-        ]
+        ][::4, ::4]
 
         if roi.size == 0:
             return
@@ -237,21 +463,11 @@ class CameraHandler:
         self.exposure_frame_count += 1
 
         # 4. Wait until the complete interval is collected
-
         if self.exposure_frame_count < self.exposure_interval:
             return
 
         # 5. Calculate average brightness across the interval
-        avg_brightness = float(
-            np.mean(self.brightness_values)
-        )
-
-        logger.info(
-            f"[Camera] Exposure evaluation: "
-            f"Average brightness={avg_brightness:.2f}, "
-            f"Target={self.target_brightness}, "
-            f"Frames={self.exposure_frame_count}"
-        )
+        avg_brightness = float(np.mean(self.brightness_values))
 
         # 6. Reset interval buffer
         self.brightness_values.clear()
@@ -261,88 +477,35 @@ class CameraHandler:
         target = self.target_brightness
         tolerance = self.exposure_tolerance
 
-
         if abs(avg_brightness - target) <= tolerance:
-
             logger.debug(
                 "[Camera] Brightness is within target range. "
                 "Exposure unchanged."
             )
             return
 
-        # Avoid division by zero
-
         if avg_brightness <= 0:
-
             logger.warning(
                 "[Camera] Average brightness is zero. "
                 "Exposure cannot be calculated."
             )
             return
 
-        # 8. Calculate new exposure
-        try:
+        logger.info(
+            f"[Camera] Exposure evaluation: "
+            f"Average brightness={avg_brightness:.2f}, "
+            f"Target={target}"
+        )
 
-            exposure_node = self.camera.ExposureTime
-
-            # if not exposure_node.IsWritable():
-            #     logger.warning(
-            #         "[Camera] ExposureTime is not writable"
-            #     )
-            #     return
-
-            current_exposure = float(
-                exposure_node.GetValue()
-            )
-
-            min_exposure = float(
-                exposure_node.GetMin()
-            )
-
-            max_exposure = float(
-                exposure_node.GetMax()
-            )
-
-            # Proportional exposure adjustment
-            adjustment = target / avg_brightness
-
-            # Limit maximum change per update
-            adjustment = np.clip(
-                adjustment,
-                1.0 / self.max_exposure_change,
-                self.max_exposure_change
-            )
-
-            # Calculate and clamp new exposure
-            new_exposure = np.clip(
-                current_exposure * adjustment,
-                min_exposure,
-                max_exposure
-            )
-
-            # Avoid unnecessary camera updates
-            if np.isclose(
-                new_exposure,
-                current_exposure,
-                rtol=1e-4
-            ):
-                return
-
-
-            # 9. Apply new exposure
-            exposure_node.SetValue(float(new_exposure))
-
-            logger.info(
-                f"[Camera] Exposure updated: "
-                f"{current_exposure:.2f} -> "
-                f"{new_exposure:.2f} us"
-            )
-
-        except Exception:
-
-            logger.exception(
-                "[Camera] Failed to update exposure"
-            )
+        # 8. Compute the limited proportional adjustment. The camera read
+        # and write happen in the exposure worker thread.
+        adjustment = target / avg_brightness
+        adjustment = float(np.clip(
+            adjustment,
+            1.0 / self.max_exposure_change,
+            self.max_exposure_change
+        ))
+        self._enqueue_exposure_adjustment(adjustment)
 
 
     # ---------------------------------------------------------
@@ -358,7 +521,7 @@ class CameraHandler:
         Returns:
             float: Session time in seconds.
         """
-        return (cam_ns + self.offset_avg.mean_ns()) / 1e9
+        return (cam_ns + self.offset_avg.mean_ns(t_cam=cam_ns)) / 1e9
 
 
     #---------------------------------------------------------
@@ -366,7 +529,14 @@ class CameraHandler:
     # ---------------------------------------------------------
 
     def close(self):
-        r"""Close the Basler camera."""
+        r"""Stop the exposure worker and close the Basler camera."""
+        stop_event = getattr(self, "_exposure_stop", None)
+        if stop_event is not None:
+            stop_event.set()
+        worker = getattr(self, "_exposure_worker", None)
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=1.0)
+        self._exposure_worker = None
         try:
             self.camera.Close()
 

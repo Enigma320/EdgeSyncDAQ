@@ -5,12 +5,14 @@ magnetometer (reached through the MPU-9250 I2C master), and a BMP280
 barometer. The IMU uses the 512-byte hardware FIFO in burst mode by
 default. Direct register polling is available for ablation studies.
 """
+from __future__ import annotations
 
 import spidev
 from ...utils.common import to_int16, TimeKeeper
 import time
 import logging
 import threading
+from collections import deque
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +100,9 @@ class SensorHandler:
     """
     # Slow period tracking for the FIFO burst timestamps (per burst).
     SKEW_ALPHA = 0.02
+    # Minimum-delay phase-locked loop for burst anchoring.
+    PHASE_WINDOW = 32       # bursts kept for the lower-envelope observation
+    PHASE_LOCK_GAIN = 0.1   # phase correction per burst
 
     # Target IMU rate is needed here because of FIFO burst-polling method
     # Mag and BMP are polled sequentially - Rate is controlled by the collector
@@ -115,6 +120,8 @@ class SensorHandler:
 
         # Shared SPI0 lock: imu and mag loops use the same bus
         self._lock = threading.Lock()
+        # Keeps the AK8963 SLV0 transfer exclusive with FIFO resets.
+        self._mag_lock = threading.Lock()
 
         self.spi = spidev.SpiDev()
         self.spi.open(SPI_BUS, MPU_CS)
@@ -129,9 +136,13 @@ class SensorHandler:
         self.spi_bmp.mode = 0
 
         # initialize devices
-        self._init_mpu()
-        self._init_mag()   # configure AK8963 via MPU bypass
-        self._init_bmp()
+        try:
+            self._init_mpu()
+            self._init_mag()   # configure AK8963 via MPU bypass
+            self._init_bmp()
+        except Exception:
+            self.close()
+            raise
 
         # precompute scales
         self.accel_scale = 2048.0  # ±16g => 2048 LSB/g
@@ -145,6 +156,11 @@ class SensorHandler:
 
         self._last_sample_ts = None
         self._last_burst_ts = None
+        self._prev_burst_emptied = False
+        self.fifo_overflow_count = 0
+        self._fifo_grid_last_ns = None
+        self._fifo_phase_ns = 0
+        self._fifo_phase_obs = deque(maxlen=self.PHASE_WINDOW)
 
     def write_reg(self, spi_handle, reg, value):
         r"""Write one byte to a sensor register.
@@ -187,7 +203,9 @@ class SensorHandler:
         # DLPF config for stability (set to 1 -> 184Hz)
         self.write_reg(self.spi, REG_CONFIG, 0x01)
         # sample rate divider: sampleRate = gyroOutputRate / (1 + SMPLRT_DIV)
-        smplrt_div = max(0, int(1000.0 / self.imu_rate) - 1)
+        if self.imu_rate is None or self.imu_rate <= 0:
+            raise ValueError("imu_rate must be greater than 0")
+        smplrt_div = min(255, max(0, round(1000.0 / self.imu_rate) - 1))
         self.write_reg(self.spi, REG_SMPLRT_DIV, smplrt_div)
         # Real divider rate. It differs from the requested rate when
         # 1000 % imu_rate != 0.
@@ -263,6 +281,9 @@ class SensorHandler:
         """
         self.mag_scale = (1.0, 1.0, 1.0)
         try:
+            # Datasheet: enter power-down mode before changing the mode.
+            self._write_ak8963_reg(AK8963_CNTL1, 0x00, wait=0.01)
+            time.sleep(0.01)
             # FUSE ROM access mode: read the sensitivity adjustment (ASA) bytes.
             self._write_ak8963_reg(AK8963_CNTL1, 0x0F, wait=0.02)
             asa = self._read_ak8963_regs(AK8963_ASAX, 3, wait=0.01)
@@ -280,6 +301,9 @@ class SensorHandler:
         except Exception as e:
             logger.exception(f"[Sensors] AK8963 FUSE ROM read failed: {e}")
 
+        # Datasheet: return to power-down before continuous mode.
+        self._write_ak8963_reg(AK8963_CNTL1, 0x00, wait=0.01)
+        time.sleep(0.01)
         # Set AK8963 to continuous 16-bit 100Hz via SLV0 write
         self._write_ak8963_reg(AK8963_CNTL1, 0x16, wait=0.01)
 
@@ -325,7 +349,8 @@ class SensorHandler:
             # Check chip ID (should be 0x58)
             data = self.read_regs(self.spi_bmp, 0xD0, 1)
             chip_id = data[0] if data else None
-            logger.info(f"[Sensors] BMP280 chip ID: 0x{chip_id:02X} (expected 0x58)")
+            chip_id_text = f"0x{chip_id:02X}" if chip_id is not None else "None"
+            logger.info(f"[Sensors] BMP280 chip ID: {chip_id_text} (expected 0x58)")
 
             if chip_id != 0x58:
                 logger.warning("[Sensors] Unexpected BMP280 chip ID – check wiring/CS/SPI speed")
@@ -359,13 +384,18 @@ class SensorHandler:
         r"""Read available IMU samples from the hardware FIFO.
 
         The method checks the FIFO count and overflow flag, then burst-reads
-        up to ``max_samples`` samples. Each burst is anchored to its own
-        read time. The newest sample is one tracked period before the read
-        time; older samples are spaced by the tracked period backwards.
-        The tracked period follows the real IMU clock slowly and is clamped
-        to ±5% of the nominal divider period. The burst never accumulates
-        time from the previous burst, so rate skew cannot push timestamps
-        forward without limit.
+        up to ``max_samples`` samples. All timestamp math uses integer
+        nanoseconds from :meth:`TimeKeeper.get_time_ns`. Bursts follow a
+        continuous predicted sample grid (spacing = tracked period) plus a
+        minimum-delay phase-locked offset. Each burst records its arrival
+        offset against the predicted grid; the sliding minimum of those
+        offsets is the phase target, and a small phase gain moves the offset
+        toward it. OS scheduling delay only adds positive offset, so the
+        lower envelope stays near the true minimum delay. Inter-burst
+        spacing remains smooth, and timestamps are clamped so the newest
+        sample never passes the read time. The tracked period follows the
+        real IMU clock slowly and is clamped to ±5% of the nominal divider
+        period.
 
         When :attr:`use_fifo` is ``False``, the method delegates to
         :meth:`read_direct`.
@@ -377,96 +407,166 @@ class SensorHandler:
 
         Returns:
             list[tuple]: Samples as ``(ts, ax, ay, az, gx, gy, gz, latency)``.
-            ``ts`` and ``latency`` are in seconds on the session clock.
-            Accelerometer values are in g; gyro values are in deg/s.
-            Returns an empty list when no sample is available, on overflow,
-            or on an SPI error. An overflow resets the FIFO.
+            ``ts`` is an ``int`` in nanoseconds on the session clock;
+            ``latency`` is in seconds. Accelerometer values are in g; gyro
+            values are in deg/s. Returns an empty list when no sample is
+            available, on overflow, or on an SPI error. An overflow resets
+            the FIFO.
         """
         if not self.use_fifo:
             return self.read_direct()
 
+        overflow = False
+        count = 0
+        n_samples = 0
+        data = None
         try:
-            # Read FIFO count as one 2-byte burst and check overflow flag.
+            # Hold the lock across the count/status check and the burst
+            # read, so other SPI users cannot interleave and the FIFO
+            # cannot overflow between the check and the read.
             with self._lock:
                 cnt = self.read_regs(self.spi, REG_FIFO_COUNT_H, 2)
                 status = self.read_regs(self.spi, REG_INT_STATUS, 1)
-            count = (cnt[0] << 8) | cnt[1]
-            overflow = count >= 512 or (bool(status) and bool(status[0] & 0x10))
+                # FIFO_COUNT is 13 bits: the high byte uses bits 4..0 only.
+                count = ((cnt[0] & 0x1F) << 8) | cnt[1]
+                overflow = count >= 512 or (
+                    bool(status) and bool(status[0] & 0x10)
+                )
+                if not overflow and count >= self.bytes_per_sample:
+                    limit = self.fifo_max_samples if max_samples is None else min(
+                        int(max_samples), self.fifo_max_samples
+                    )
+                    limit = max(1, limit)
+                    n_samples = count // self.bytes_per_sample
+                    if n_samples > limit:
+                        n_samples = limit
+                    read_len = n_samples * self.bytes_per_sample
+                    out = [REG_FIFO_R_W | 0x80] + [0x00] * read_len
+                    ts_start_ns = int(TimeKeeper.get_time_ns())
+                    resp = self.spi.xfer2(out)
+                    ts_end_ns = int(TimeKeeper.get_time_ns())
+                    data = resp[1:]
         except Exception as e:
             # SPI hiccup
-            logger.exception(f"FIFO count read error: {e}")
+            logger.exception(f"FIFO read error: {e}")
             return []
 
         if overflow:
+            self.fifo_overflow_count += 1
             logger.warning(
                 f"[IMU] FIFO overflow detected (count={count}); resetting FIFO"
             )
             self._reset_fifo()
             return []
 
-        if count < self.bytes_per_sample:
-            return []
-
-        limit = self.fifo_max_samples if max_samples is None else min(int(max_samples), self.fifo_max_samples)
-        limit = max(1, limit)
-        n_samples = count // self.bytes_per_sample
-        if n_samples > limit:
-            n_samples = limit
-
-        read_len = n_samples * self.bytes_per_sample
-        try:
-            out = [REG_FIFO_R_W | 0x80] + [0x00] * read_len
-            with self._lock:
-                ts_start = TimeKeeper.get_time()
-                resp = self.spi.xfer2(out)
-                ts_end = TimeKeeper.get_time()
-            data = resp[1:]
-        except Exception as e:
-            logger.exception(f"FIFO burst read error: {e}")
+        if data is None or n_samples == 0:
             return []
 
         samples = []
-        ts_now = ts_start
-        dt = self._dt_est
+        ts_now_ns = ts_start_ns
 
-        # Anchor each burst to its own arrival time. The newest sample is
-        # one period before the burst read. The burst never accumulates
-        # time from the previous burst, so a small clock-rate difference
-        # between the IMU and the Pi cannot push timestamps forward
-        # without limit.
-        elapsed = None
+        # Lazily initialize state for objects built without __init__.
+        if not hasattr(self, '_fifo_phase_obs'):
+            self._fifo_phase_obs = deque(maxlen=self.PHASE_WINDOW)
+            self._fifo_grid_last_ns = None
+            self._fifo_phase_ns = 0
+
+        # Elapsed time between bursts, from integer nanoseconds.
+        elapsed_ns = None
         if self._last_burst_ts is not None:
-            elapsed = ts_now - self._last_burst_ts
-        self._last_burst_ts = ts_now
+            elapsed_ns = ts_now_ns - self._last_burst_ts
+        self._last_burst_ts = ts_now_ns
 
         total_samples = count // self.bytes_per_sample
+        emptied = total_samples <= limit
+        prev_emptied = getattr(self, '_prev_burst_emptied', False)
         if (
-            elapsed is not None
-            and elapsed > 0
-            and total_samples <= limit  # the burst emptied the FIFO
+            elapsed_ns is not None
+            and elapsed_ns > 0
+            and emptied
+            and prev_emptied
         ):
             # Observed time per sample between the two newest samples.
             # Track the real IMU clock slowly instead of using the
-            # requested rate.
-            observed_dt = elapsed / n_samples
+            # requested rate. Only two consecutive full drains are
+            # compared, because a partial drain biases elapsed / n.
+            observed_dt = elapsed_ns / 1e9 / n_samples
             lo = self.dt_nominal * 0.95
             hi = self.dt_nominal * 1.05
             if lo <= observed_dt <= hi:
                 self._dt_est += self.SKEW_ALPHA * (
                     observed_dt - self._dt_est
                 )
-                dt = self._dt_est
+        self._prev_burst_emptied = emptied
 
-        newest_ts = ts_now - dt
-        oldest_ts = newest_ts - (n_samples - 1) * dt
-        if self._last_sample_ts is not None and oldest_ts <= self._last_sample_ts:
-            # Overlap is transient (late burst or rate change). Move this
-            # burst just past the last sample. The next burst is anchored
-            # to its own arrival time again, so no forward ratchet builds.
-            shift = (self._last_sample_ts + dt) - oldest_ts
-            oldest_ts += shift
-            newest_ts += shift
-        self._last_sample_ts = newest_ts
+        # Integer period for this burst (nanoseconds).
+        dt_ns = max(1, int(round(self._dt_est * 1e9)))
+
+        # Newer samples still in the FIFO after a partial drain. The newest
+        # sample of this burst is that many periods older than the FIFO head.
+        remaining_samples = max(0, total_samples - n_samples)
+        # Latest allowed time for the newest sample of this burst.
+        obs_newest_ns = ts_now_ns - (remaining_samples + 1) * dt_ns
+
+        # Phase-locked grid anchoring. The grid advances only by integer
+        # period steps. The offset between the observed (minimum-delay)
+        # anchor and the grid is tracked with a sliding lower envelope, and
+        # a small gain moves the phase toward it without snapping.
+        if self._fifo_grid_last_ns is None:
+            grid_newest_ns = obs_newest_ns
+            self._fifo_phase_ns = 0
+            self._fifo_phase_obs.clear()
+            self._fifo_phase_obs.append(0)
+        else:
+            grid_newest_ns = (
+                self._fifo_grid_last_ns + n_samples * dt_ns
+            )
+            obs_offset = obs_newest_ns - grid_newest_ns
+            self._fifo_phase_obs.append(obs_offset)
+            target_phase = min(self._fifo_phase_obs)
+            delta_phase = target_phase - self._fifo_phase_ns
+            step = int(round(delta_phase * self.PHASE_LOCK_GAIN))
+            if step == 0 and delta_phase != 0:
+                step = 1 if delta_phase > 0 else -1
+            self._fifo_phase_ns += step
+        self._fifo_grid_last_ns = grid_newest_ns
+
+        newest_ts_ns = grid_newest_ns + self._fifo_phase_ns
+        if newest_ts_ns > ts_now_ns:
+            # Never stamp a sample after the read time. Bounded to clock.
+            newest_ts_ns = ts_now_ns
+            self._fifo_phase_ns = newest_ts_ns - grid_newest_ns
+        oldest_ts_ns = newest_ts_ns - (n_samples - 1) * dt_ns
+        spacing_ns = dt_ns
+        if (
+            self._last_sample_ts is not None
+            and oldest_ts_ns <= self._last_sample_ts
+        ):
+            # Overlap is transient (late burst or rate change). Place the
+            # samples evenly in integer nanoseconds so timestamps move
+            # forward, never overlap, and never pass the read time. Leave
+            # room for samples that are still in the FIFO.
+            target_end = ts_now_ns - remaining_samples * dt_ns
+            if target_end <= self._last_sample_ts:
+                target_end = ts_now_ns
+            span = target_end - self._last_sample_ts
+            if span > 0:
+                spacing_ns = max(1, span // (n_samples + 1))
+                oldest_ts_ns = self._last_sample_ts + spacing_ns
+                newest_ts_ns = (
+                    oldest_ts_ns + (n_samples - 1) * spacing_ns
+                )
+                if newest_ts_ns > ts_now_ns:
+                    newest_ts_ns = ts_now_ns
+                    oldest_ts_ns = (
+                        newest_ts_ns - (n_samples - 1) * spacing_ns
+                    )
+            else:
+                spacing_ns = 1
+                oldest_ts_ns = ts_now_ns
+                newest_ts_ns = ts_now_ns
+        newest_ts_ns = min(newest_ts_ns, ts_now_ns)
+        self._last_sample_ts = newest_ts_ns
 
         for i in range(n_samples):
             base = i * self.bytes_per_sample
@@ -476,12 +576,31 @@ class SensorHandler:
             gx = to_int16(data[base+6], data[base+7]) / self.gyro_scale
             gy = to_int16(data[base+8], data[base+9]) / self.gyro_scale
             gz = to_int16(data[base+10], data[base+11]) / self.gyro_scale
-            sample_ts = oldest_ts + i * dt
+            sample_ts_ns = oldest_ts_ns + i * spacing_ns
             # Time from this sample's acquisition to the end of the read
-            # (FIFO dwell plus SPI transfer).
-            latency = ts_end - sample_ts
-            samples.append((sample_ts, ax, ay, az, gx, gy, gz, latency))
+            # (FIFO dwell plus SPI transfer), in seconds.
+            latency = (ts_end_ns - sample_ts_ns) / 1e9
+            samples.append(
+                (sample_ts_ns, ax, ay, az, gx, gy, gz, latency)
+            )
         return samples
+
+    def flush_fifo(self):
+        r"""Reset the FIFO and drop pre-session samples before recording.
+
+        The reset clears the burst timestamp state, so samples from before
+        the session clock anchor cannot enter a new recording. In direct
+        mode (``use_fifo`` is ``False``) only the timestamp state is cleared.
+        """
+        if not self.use_fifo:
+            self._last_sample_ts = None
+            self._last_burst_ts = None
+            self._prev_burst_emptied = False
+            self._fifo_grid_last_ns = None
+            self._fifo_phase_ns = 0
+            self._fifo_phase_obs.clear()
+            return
+        self._reset_fifo()
 
     def _reset_fifo(self):
         r"""Reset the MPU-9250 FIFO after an overflow.
@@ -490,14 +609,24 @@ class SensorHandler:
         state.
         """
         try:
-            with self._lock:
-                self.write_reg(self.spi, REG_USER_CTRL, 0x04)  # FIFO reset
-            time.sleep(0.005)
-            with self._lock:
-                self.write_reg(self.spi, REG_USER_CTRL, 0x60)  # FIFO_EN + I2C_MST_EN
-                self.write_reg(self.spi, 0x27, 0x00)  # disable SLV0
+            mag_lock = getattr(self, '_mag_lock', None)
+            if mag_lock is None:
+                mag_lock = threading.Lock()
+                self._mag_lock = mag_lock
+            # Do not clear SLV0_CTRL while a magnetometer read is in flight.
+            with mag_lock:
+                with self._lock:
+                    self.write_reg(self.spi, REG_USER_CTRL, 0x04)  # FIFO reset
+                time.sleep(0.005)
+                with self._lock:
+                    self.write_reg(self.spi, REG_USER_CTRL, 0x60)  # FIFO_EN + I2C_MST_EN
+                    self.write_reg(self.spi, 0x27, 0x00)  # disable SLV0
             self._last_sample_ts = None
             self._last_burst_ts = None
+            self._prev_burst_emptied = False
+            self._fifo_grid_last_ns = None
+            self._fifo_phase_ns = 0
+            self._fifo_phase_obs.clear()
         except Exception as e:
             logger.exception(f"[IMU] FIFO reset error: {e}")
 
@@ -556,31 +685,43 @@ class SensorHandler:
             or ``None`` on a read error. ``ts`` and ``latency`` are in
             seconds on the session clock.
         """
+        mag_lock = getattr(self, '_mag_lock', None)
+        if mag_lock is None:
+            mag_lock = threading.Lock()
+            self._mag_lock = mag_lock
         try:
-            # Setup SLV0 for read 7 bytes (data + ST2)
-            with self._lock:
-                self.write_reg(self.spi, 0x25, 0x0C | 0x80)  # SLV0_ADDR read
-                self.write_reg(self.spi, 0x26, 0x03)  # SLV0_REG HXL
-                self.write_reg(self.spi, 0x27, 0x87)  # SLV0_CTRL en + 7 bytes
+            # Keep the SLV0 transfer exclusive, so a FIFO reset cannot clear
+            # SLV0_CTRL while this read is in flight.
+            with mag_lock:
+                ts_start = TimeKeeper.get_time()
+                # Setup SLV0 for read 7 bytes (data + ST2)
+                with self._lock:
+                    self.write_reg(self.spi, 0x25, 0x0C | 0x80)  # SLV0_ADDR read
+                    self.write_reg(self.spi, 0x26, 0x03)  # SLV0_REG HXL
+                    self.write_reg(self.spi, 0x27, 0x87)  # SLV0_CTRL en + 7 bytes
 
-            # Release the bus during conversion; the MPU I2C master runs on its own.
-            time.sleep(0.01)
+                # The MPU I2C master runs on the IMU sample-rate tick. Wait
+                # at least one period of the actual rate (and at least 2 ms).
+                wait_s = max(0.002, 1.5 * self.dt_nominal)
+                time.sleep(wait_s)
 
-            with self._lock:
-                ts = TimeKeeper.get_time()
-                raw = self.read_regs(self.spi, 0x49, 7)  # EXT_SENS_DATA
-                ts_end = TimeKeeper.get_time()
-                # disable again to avoid background interference
-                self.write_reg(self.spi, 0x27, 0x00)
+                with self._lock:
+                    raw = self.read_regs(self.spi, 0x49, 7)  # EXT_SENS_DATA
+                    ts_end = TimeKeeper.get_time()
+                    # disable again to avoid background interference
+                    self.write_reg(self.spi, 0x27, 0x00)
             if len(raw) < 7:
+                return None
+            # Magnetic sensor overflow (HOFL): the sample is saturated.
+            if raw[6] & 0x08:
+                logger.warning("[Sensors] Magnetometer overflow; sample discarded")
                 return None
             # Apply the FUSE ROM sensitivity adjustment and convert to uT.
             mx = to_int16(raw[1], raw[0]) * self.mag_scale[0] * AK8963_UT_PER_LSB
             my = to_int16(raw[3], raw[2]) * self.mag_scale[1] * AK8963_UT_PER_LSB
             mz = to_int16(raw[5], raw[4]) * self.mag_scale[2] * AK8963_UT_PER_LSB
-            # print(f"[BMP] ADC values - mz: {mz}, my: {my}, mx: {mx}")
-            latency = ts_end - ts
-            return (ts, mx, my, mz, latency)
+            latency = ts_end - ts_start
+            return (ts_start, mx, my, mz, latency)
         except Exception as e:
             logger.exception(f"Mag read error: {e}")
             return None
@@ -601,15 +742,31 @@ class SensorHandler:
             return None
         try:
             # Trigger forced measurement: temp x2, pressure x16, forced mode
+            ts_start = TimeKeeper.get_time()
             self.write_reg(self.spi_bmp, 0xF4, 0x55)  # 010 << 5 | 101 << 2 | 01
-            time.sleep(0.05)  # Max conversion time ~37ms for these oversampling settings
 
-            ts = TimeKeeper.get_time()
+            # Let the chip enter measuring mode before polling STATUS.
+            # Bit 3 (0x08) is 1 while a conversion is in progress and 0 when
+            # the new result is ready.
+            time.sleep(0.002)
+            poll_deadline = time.monotonic() + 0.1
+            ready = False
+            while time.monotonic() < poll_deadline:
+                status = self.read_regs(self.spi_bmp, 0xF3, 1)
+                if status and (status[0] & 0x08) == 0:
+                    ready = True
+                    break
+                time.sleep(0.001)
+            if not ready:
+                logger.warning("[Sensors] BMP280 conversion timeout")
+                return None
+            ts_ready = TimeKeeper.get_time()
+            # Stamp near the midpoint of the actual conversion window.
+            time_stamp = ts_start + 0.5 * (ts_ready - ts_start)
             data = self.read_regs(self.spi_bmp, 0xF7, 6)
             ts_end = TimeKeeper.get_time()
-            latency = ts_end - ts
-
-            time_stamp = ts
+            # Latency spans trigger to read end, including the conversion wait.
+            latency = ts_end - ts_start
 
             if len(data) < 6:
                 return None
@@ -617,7 +774,6 @@ class SensorHandler:
             # MSB-first parsing (per datasheet)
             adc_P = (data[0] << 12) | (data[1] << 4) | (data[2] >> 4)
             adc_T = (data[3] << 12) | (data[4] << 4) | (data[5] >> 4)
-            # print(f"[BMP280] ADC values - Temperature: {adc_T}, Pressure: {adc_P}")
             # Compensation (your existing code, unchanged)
             var1 = ((adc_T / 16384.0) - (self.dig_T1 / 1024.0)) * self.dig_T2
             var2 = (((adc_T / 131072.0) - (self.dig_T1 / 8192.0)) ** 2) * self.dig_T3

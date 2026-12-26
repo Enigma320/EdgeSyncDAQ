@@ -1,4 +1,5 @@
 r"""Serial UART NMEA reader for the U-blox NEO-M8N GPS receiver."""
+from __future__ import annotations
 
 # ---------------------------
 import serial
@@ -21,7 +22,8 @@ GPS_NMEA_LATENCY_OFFSET_S = 0.0
 # NMEA date is treated as stale and the receive time is used instead.
 GPS_MAX_CLOCK_SKEW_S = 5.0
 # Max time to wait for the RMC sentence that carries the UTC date of a GGA epoch.
-GPS_RMC_WAIT_S = 0.15
+# At 9600 baud a full NMEA sentence burst takes 400-600 ms.
+GPS_RMC_WAIT_S = 0.55
 
 
 # ---------------------------
@@ -133,24 +135,40 @@ class GPSHandler:
         except (TypeError, ValueError):
             return None
         utc_ts += self.nmea_latency_offset_s
-        if abs(utc_ts - rx_timestamp) > GPS_MAX_CLOCK_SKEW_S:
+        diff = utc_ts - rx_timestamp
+        if abs(diff) > GPS_MAX_CLOCK_SKEW_S:
+            # Midnight rollover: the cached RMC date can be one day off.
+            # Shift the date by one day before the skew check.
+            day_s = 86400.0
+            if abs(diff + day_s) <= GPS_MAX_CLOCK_SKEW_S:
+                utc_ts += day_s
+                diff = utc_ts - rx_timestamp
+            elif abs(diff - day_s) <= GPS_MAX_CLOCK_SKEW_S:
+                utc_ts -= day_s
+                diff = utc_ts - rx_timestamp
+        if abs(diff) > GPS_MAX_CLOCK_SKEW_S:
             if not self._skew_warned:
                 logger.warning(
                     "[GPSHandler] NMEA UTC time differs from the Pi clock by %.3f s; "
                     "using receive time until clocks agree",
-                    utc_ts - rx_timestamp,
+                    diff,
                 )
                 self._skew_warned = True
             return None
         self._skew_warned = False
         return utc_ts
 
-    def read_gps_data(self):
+    def read_gps_data(self, stop_event=None):
         r"""Read and parse NMEA sentences until one GGA fix is found.
 
         Non-GGA sentences do not leave stale data in the UART buffer. The
         method waits briefly for the RMC sentence that carries the UTC date
-        after it sees a GGA sentence.
+        after it sees a GGA sentence. Each serial wait is capped at 0.1 s
+        and ``stop_event`` is checked in the loop, so shutdown stays fast.
+
+        Args:
+            stop_event (threading.Event | None, optional): When set, the
+                read ends early and returns ``None``. Default: ``None``.
 
         Returns:
             dict | None: Fix data with keys ``latitude``, ``longitude``,
@@ -178,6 +196,8 @@ class GPSHandler:
             rmc_seen = False
             rmc_deadline = None
             while True:
+                if stop_event is not None and stop_event.is_set():
+                    return None
                 now = time.monotonic()
                 wait_until = rmc_deadline if rmc_deadline is not None else deadline
                 if now >= wait_until:
@@ -185,9 +205,20 @@ class GPSHandler:
                 if gga is not None and not self.serial_conn.in_waiting:
                     time.sleep(0.005)
                     continue
-                line_bytes = self.serial_conn.readline()
+                # Bound readline() to the remaining deadline and to 0.1 s,
+                # so shutdown and RMC waits cannot block for the full timeout.
+                prev_timeout = self.serial_conn.timeout
+                try:
+                    self.serial_conn.timeout = max(
+                        0.01, min(wait_until - now, 0.1)
+                    )
+                    line_bytes = self.serial_conn.readline()
+                finally:
+                    self.serial_conn.timeout = prev_timeout
                 if not line_bytes:
-                    break
+                    # Serial idle for this short slice. Re-check the deadline
+                    # and stop_event instead of leaving the NMEA wait loop.
+                    continue
 
                 msg = self._parse_line(line_bytes)
                 if msg is None:
@@ -249,18 +280,39 @@ class GPSHandler:
         Returns:
             bool: ``True`` when a fix with ``gps_qual > 0`` is found.
         """
+        if not self.serial_conn or not self.serial_conn.is_open:
+            logger.error(
+                "[GPSHandler] GPS serial connection not available; no lock"
+            )
+            return False
         deadline = time.monotonic() + max_wait
         while time.monotonic() < deadline:
             if stop_event is not None and stop_event.is_set():
                 return False
-            data = self.read_gps_data()
+            data = self.read_gps_data(stop_event=stop_event)
             if data is not None:
-                self._pending_data = data
-                return data['gps_qual'] > 0
+                if int(data.get('gps_qual') or 0) > 0:
+                    self._pending_data = data
+                    return True
+                # Invalid fix: discard it and keep reading.
             if stop_event is not None and stop_event.is_set():
                 return False
             time.sleep(GPS_POLL_INTERVAL)  # Small sleep if no data
         return False
+
+    def flush_buffer(self):
+        r"""Drop the cached fix and all NMEA data waiting in the UART.
+
+        Call this right before a recording starts, so pre-session fixes and
+        sentences buffered during a start delay cannot enter the session.
+        """
+        self._pending_data = None
+        if not self.serial_conn or not self.serial_conn.is_open:
+            return
+        try:
+            self.serial_conn.reset_input_buffer()
+        except Exception as e:
+            logger.warning(f"[GPSHandler] Could not flush serial input: {e}")
 
     def close(self):
         r"""Close the serial connection when it is open."""

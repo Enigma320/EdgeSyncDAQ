@@ -65,17 +65,21 @@ ABLATION_CONFIG = {
     'compression_quality': 70,
     'num_frame_saver_threads': 2,
     'sensor_write_buffer_size': 1000,
+    'max_flush_interval': None,
+    'monitoring_deque_size': int(math.ceil(RUN_DURATION / SAMPLE_INTERVAL)) + 60,
 }
 
 FIELDS = [
     'timestamp_utc', 'trial', 'threads', 'buffer_size', 'status', 'error',
     'recording_seconds', 'shutdown_seconds', 'frame_m_enqueued',
-    'frame_t_enqueued', 'frames_dropped', 'drop_rate_percent',
+    'frame_t_enqueued', 'frames_dropped', 'frames_queue_dropped',
+    'drop_rate_percent',
+    'sensors_dropped', 'cam1_grab_failures',
     'frames_written_reported', 'frames_found_on_disk',
     'saved_frame_deficit', 'mean_frame_queue', 'max_frame_queue',
     'mean_sensor_queue', 'max_sensor_queue', 'mean_enqueue_fps',
     'mean_write_fps', 'mean_cpu_percent', 'total_bytes_saved',
-    'total_mib_saved', 'effective_output_mib_s',
+    'total_mib_saved', 'effective_output_mib_s', 'sustained_write_mib_s',
     'data_dir', 'remaining_threads', 'diagnostic_keys'
 ]
 
@@ -114,8 +118,7 @@ def counts_on_disk(root):
 
 
 def sample_queue_sizes(collector, snapshots):
-    snapshot = collector.get_diagnostics()
-    snapshots['diagnostic'].append(snapshot)
+    collector.get_diagnostics()
     for key, property_name in (('frame', 'frame_q_size'), ('sensor', 'sensor_q_size')):
         val = numeric(getattr(collector, property_name))
         if val is not None and val >= 0:
@@ -133,7 +136,7 @@ def run_one(trial, threads, buffer_size):
                   num_frame_saver_threads=threads,
                   sensor_write_buffer_size=buffer_size)
     collector = None
-    snapshots = {'frame': [], 'sensor': [], 'diagnostic': []}
+    snapshots = {'frame': [], 'sensor': []}
     t0 = None
     try:
         collector = DataCollector(**config)
@@ -141,7 +144,8 @@ def run_one(trial, threads, buffer_size):
         if not collector.start_async():
             raise RuntimeError('DataCollector.start_async() returned False')
         t0 = time.monotonic()
-        next_sample = t0
+        # Skip the initial sample: queue/FPS histories start at zero.
+        next_sample = t0 + SAMPLE_INTERVAL
         while True:
             now = time.monotonic()
             if now - t0 >= RUN_DURATION:
@@ -164,12 +168,20 @@ def run_one(trial, threads, buffer_size):
         result['diagnostic_keys'] = ';'.join(sorted(diag.keys()))
         m, t = diag.get('frame_m_count'), diag.get('frame_t_count')
         drops = diag.get('frames_dropped')
+        queue_drops = diag.get('frames_queue_dropped', 0)
         result['frame_m_enqueued'] = m
         result['frame_t_enqueued'] = t
         result['frames_dropped'] = drops
-        if all(isinstance(v, (int, float)) for v in (m, t, drops)):
-            attempted = m + t + drops
-            result['drop_rate_percent'] = (100 * drops / attempted) if attempted else None
+        result['frames_queue_dropped'] = queue_drops
+        result['sensors_dropped'] = diag.get('sensors_dropped', 0)
+        result['cam1_grab_failures'] = diag.get('cam1_grab_failures', 0)
+        # Attempted frames = enqueued + rejected at the queue. Write and
+        # drain failures are reported separately, not added here.
+        if all(isinstance(v, (int, float)) for v in (m, t, queue_drops)):
+            attempted = m + t + queue_drops
+            result['drop_rate_percent'] = (
+                (100 * queue_drops / attempted) if attempted else None
+            )
         result['frames_written_reported'] = diag.get('write_count')
         root = Path(collector.data_dir)
         result['frames_found_on_disk'] = counts_on_disk(root)
@@ -190,10 +202,25 @@ def run_one(trial, threads, buffer_size):
         byte_count = sum(p.stat().st_size for p in root.rglob('*') if p.is_file())
         result['total_bytes_saved'] = byte_count
         result['total_mib_saved'] = byte_count / (1024 ** 2)
+        # Production rate over the recording window (may include post-stop
+        # drain of a backlogged queue).
         result['effective_output_mib_s'] = (
             result['total_mib_saved'] / result['recording_seconds']
         )
-        result['status'] = 'ok' if result['saved_frame_deficit'] == 0 else 'verify_frame_count'
+        # Sustained write rate including the shutdown drain time.
+        total_seconds = (
+            result['recording_seconds'] + result['shutdown_seconds']
+        )
+        result['sustained_write_mib_s'] = (
+            result['total_mib_saved'] / total_seconds
+            if total_seconds > 0 else None
+        )
+        if result['saved_frame_deficit'] != 0:
+            result['status'] = 'verify_frame_count'
+        elif result['sensors_dropped'] or result['cam1_grab_failures']:
+            result['status'] = 'verify_drops'
+        else:
+            result['status'] = 'ok'
     except Exception as exc:
         result['error'] = f'{type(exc).__name__}: {exc}'
         traceback.print_exc()

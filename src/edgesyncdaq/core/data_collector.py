@@ -7,19 +7,25 @@ save queues, diagnostics, and persistence layer. All timestamps use the
 from __future__ import annotations
 
 import sys
+import warnings
 import queue
 import os
 import threading
 from pypylon import pylon
 import time
 import logging
-#from collections import deque
 import datetime
 import cv2
 from .hardware import SensorHandler, CameraHandler, LwirCameraHandler, GPSHandler, BoardHandler
-from .hardware.sensor_handler import DEFAULT_FIFO_MAX_SAMPLES
-from ..utils.sensory import *
-from ..utils.common import TimeKeeper
+from .hardware.sensor_handler import (
+    DEFAULT_FIFO_MAX_SAMPLES,
+    FIFO_MAX_SAMPLES,
+)
+from ..utils.common import (
+    TimeKeeper,
+    set_current_thread_affinity,
+    elevate_current_thread_priority,
+)
 from .diagnostics import DiagnosticsManager
 from .data_writer import DataWriter
 from .post_processor import PostProcessor
@@ -27,13 +33,7 @@ logger = logging.getLogger(__name__)
 
 DATA_DIR = "data"
 
-###
-"""
-NOTE:
-"""
 __all__ = ["DataCollector"]
-# QUEUE_TIMEOUT: float = 0.1
-# FRAME_PUT_TIMEOUT: float = 1.0
 
 class DataCollector:
     r"""Coordinate camera, sensor, GPS, and board acquisition threads.
@@ -66,8 +66,9 @@ class DataCollector:
             Default: ``100``.
         target_bmp_rate (int, optional): Barometer poll rate in Hz.
             Default: ``10``.
-        target_gps_rate (int, optional): Reserved GPS rate setting.
-            Default: ``1``.
+        target_gps_rate (int, optional): Reserved GPS rate setting. It is
+            stored for configuration but not sent to the NEO-M8N, which
+            stays at its configured 1 Hz output. Default: ``1``.
         ensure_gps_lock (bool, optional): Wait for a GPS fix before start.
             Default: ``True``.
         sensor_write_buffer_size (int, optional): Samples per CSV write
@@ -85,8 +86,12 @@ class DataCollector:
             Default: ``5000``.
         cam1_gain (float, optional): Initial Basler gain in dB.
             Default: ``10``.
-        enable_auto_exposure (bool, optional): Enable ROI auto exposure.
-            Default: ``False``.
+        enable_auto_exposure (bool, optional): Enable auto exposure. The
+            handler tries Basler hardware auto exposure first and uses
+            software ROI control if that fails. Default: ``False``.
+        enable_software_auto_exposure (bool, optional): Allow the software
+            ROI auto-exposure computation. Set to ``False`` to disable that
+            computation. Default: ``True``.
         lwir_backend (str, optional): ``"opencv"`` or ``"v4l2"``.
             Default: ``"opencv"``.
         use_imu_FIFO (bool, optional): Use the IMU hardware FIFO.
@@ -96,7 +101,9 @@ class DataCollector:
         enable_sensor_queue (bool, optional): Use the sensor save queue.
             When ``False``, write synchronously.
             Default: ``True``.
-        enable_frame_queue (bool, optional): Use the frame save queue.
+        enable_frame_queue (bool, optional): Deprecated compatibility flag.
+            ``False`` maps to ``background_save_mode="disabled"``. The
+            ``background_save_mode`` argument is the source of truth.
             Default: ``True``.
         sensor_queue_maxsize (int, optional): Sensor queue capacity.
             Default: ``10000``.
@@ -122,10 +129,34 @@ class DataCollector:
             outliers. Default: ``True``.
         use_cam2_outlier_rejection (bool, optional): Reject LWIR delta
             outliers. Default: ``True``.
+        use_cam1_lower_envelope (bool, optional): Use the lower-envelope
+            linear clock-skew estimator for the Basler camera instead of the
+            moving average. Default: ``False``.
+        use_cam2_lower_envelope (bool, optional): Use the lower-envelope
+            linear clock-skew estimator for the LWIR camera instead of the
+            moving average. Default: ``False``.
         starting_delay (float, optional): Delay before capture starts in
             seconds. Default: ``0``.
         exposure_interval (int, optional): Basler frames per exposure
             update. Default: ``10``.
+        pin_threads (bool, optional): Enable core-isolated acquisition.
+            When ``True``, low-latency acquisition threads (``imu_fifo``,
+            ``basler_loop``, ``lwir_loop``) are pinned to
+            ``acquisition_cores`` and frame/sensor saver threads
+            (``dsaver_frame_*``, ``dsaver_sensor``) are pinned to
+            ``frame_saver_cores``. When ``False``, all threads use the
+            default Linux CFS scheduler without pinning. Default: ``True``.
+        acquisition_cores (tuple[int, ...], optional): CPU cores for
+            low-latency acquisition threads. Default: ``(0, 1)``.
+        frame_saver_cores (tuple[int, ...], optional): CPU cores for
+            frame and sensor saver threads. Default: ``(2, 3)``.
+        elevate_imu_priority (bool, optional): Try real-time or negative
+            nice priority for the low-latency acquisition threads when
+            ``pin_threads`` is ``True``. Failure is ignored when the user
+            does not have permission. Default: ``True``.
+        monitoring_deque_size (int | None, optional): Maximum length of
+            diagnostics history deques. ``None`` keeps all samples.
+            Default: ``600``.
 
     Attributes:
         data_dir (str): Output folder of this recording session.
@@ -164,6 +195,7 @@ class DataCollector:
             cam1_exposure = 5000,
             cam1_gain = 10,
             enable_auto_exposure = False,
+            enable_software_auto_exposure = True,
             lwir_backend = "opencv", # "opencv" or "v4l2" (linuxpy native timestamps)
             use_imu_FIFO = True,
             fifo_max_samples=DEFAULT_FIFO_MAX_SAMPLES,
@@ -184,30 +216,30 @@ class DataCollector:
             #  Add outlier rejection flags
             use_cam1_outlier_rejection=True,
             use_cam2_outlier_rejection=True,
+            use_cam1_lower_envelope=False,
+            use_cam2_lower_envelope=False,
             starting_delay = 0, #delay before start in seconds
             #use_cam_delta_outlier_rejection=True,
-            exposure_interval = 10
+            exposure_interval = 10,
+            max_flush_interval = None,
+            lwir_camera_index = 0,
+            acquisition_cores = (0, 1),
+            frame_saver_cores = (2, 3),
+            elevate_imu_priority = True,
+            pin_threads = True,
+            monitoring_deque_size = 600,
             ):
-        # Anchor one session clock before any handler measures a clock offset.
-        # All data timestamps then use this anchored clock, so NTP steps
-        # cannot move timestamps during the recording.
-        TimeKeeper.reset_anchor()
         self.exposure_interval = exposure_interval
         # 2. Add a lock for thread-safe UI access
         self.duration = duration
         self.cam1_exposure = cam1_exposure
         self.cam1_gain = cam1_gain
         self.enable_auto_exposure = bool(enable_auto_exposure)
+        self.enable_software_auto_exposure = bool(
+            enable_software_auto_exposure
+        )
         
-        ### for live demo #TODO
-        # self.latest_readings = {
-        #     'imu': {'accel': {'x': 0, 'y': 0, 'z': 0}, 'gyro': {'x': 0, 'y': 0, 'z': 0}},
-        #     'gps': None,
-        #     'mag': None,
-        #     'bmp': None
-        # }
-                
-        self.data_dir = os.path.join(DATA_DIR,datetime.datetime.now().strftime('%Y-%m-%d_%H-%M-%S'))
+        self.data_dir = os.path.join(DATA_DIR,datetime.datetime.now().strftime('%Y-%m-%d_%H-%M-%S_%f'))
 
         self.cam1_fps_limit = cam1_fps_limit
         self.cam2_fps_limit = cam2_fps_limit
@@ -215,6 +247,10 @@ class DataCollector:
         #  Save ablation flags for moving average
         self.use_cam1_moving_average = use_cam1_moving_average
         self.use_cam2_moving_average = use_cam2_moving_average
+        self.use_cam1_outlier_rejection = bool(use_cam1_outlier_rejection)
+        self.use_cam2_outlier_rejection = bool(use_cam2_outlier_rejection)
+        self.use_cam1_lower_envelope = bool(use_cam1_lower_envelope)
+        self.use_cam2_lower_envelope = bool(use_cam2_lower_envelope)
         
         
         
@@ -234,76 +270,175 @@ class DataCollector:
         self.target_board_rate = 1
         self.target_gps_rate = target_gps_rate
         self.ensure_gps_lock = ensure_gps_lock
+        # Validate sensor_write_buffer_size.
+        if isinstance(sensor_write_buffer_size, bool) or not isinstance(
+            sensor_write_buffer_size, int
+        ):
+            raise ValueError(
+                "sensor_write_buffer_size must be an integer"
+            )
+        if sensor_write_buffer_size < 1:
+            raise ValueError(
+                "sensor_write_buffer_size must be greater than or equal to 1"
+            )
+        if enable_sensor_queue:
+            if sensor_write_buffer_size > sensor_queue_maxsize:
+                raise ValueError(
+                    "sensor_write_buffer_size must not exceed "
+                    "sensor_queue_maxsize"
+                )
+            if sensor_write_buffer_size > sensor_queue_maxsize / 2:
+                msg = (
+                    "sensor_write_buffer_size exceeds half of "
+                    "sensor_queue_maxsize"
+                )
+                warnings.warn(msg, UserWarning)
+                logger.warning(msg)
+        if (
+            isinstance(sensor_queue_maxsize, bool)
+            or not isinstance(sensor_queue_maxsize, int)
+            or sensor_queue_maxsize < 1
+        ):
+            raise ValueError("sensor_queue_maxsize must be at least 1")
+        if (
+            isinstance(frame_queue_maxsize, bool)
+            or not isinstance(frame_queue_maxsize, int)
+            or frame_queue_maxsize < 1
+        ):
+            raise ValueError("frame_queue_maxsize must be at least 1")
+        if (
+            isinstance(num_frame_saver_threads, bool)
+            or not isinstance(num_frame_saver_threads, int)
+            or num_frame_saver_threads < 1
+        ):
+            raise ValueError("num_frame_saver_threads must be at least 1")
+        if (
+            isinstance(cam1_calibration_frames, bool)
+            or not isinstance(cam1_calibration_frames, int)
+            or cam1_calibration_frames < 1
+            or isinstance(cam2_calibration_frames, bool)
+            or not isinstance(cam2_calibration_frames, int)
+            or cam2_calibration_frames < 1
+        ):
+            raise ValueError("calibration frames must be at least 1")
+        if (
+            isinstance(frame_writer_batch_size, bool)
+            or not isinstance(frame_writer_batch_size, int)
+            or frame_writer_batch_size < 1
+        ):
+            raise ValueError(
+                "frame_writer_batch_size must be an integer of at least 1"
+            )
+        for rate_name, rate_value in (
+            ("target_mag_rate", target_mag_rate),
+            ("target_bmp_rate", target_bmp_rate),
+        ):
+            if (
+                isinstance(rate_value, bool)
+                or not isinstance(rate_value, (int, float))
+                or rate_value <= 0
+            ):
+                raise ValueError(f"{rate_name} must be greater than 0")
+        if (
+            isinstance(exposure_interval, bool)
+            or not isinstance(exposure_interval, int)
+            or exposure_interval <= 0
+        ):
+            raise ValueError("exposure_interval must be a positive integer")
         self.sensor_write_buffer_size = sensor_write_buffer_size
+        self.max_flush_interval = max_flush_interval
+        self.pin_threads = bool(pin_threads)
+        self.acquisition_cores = tuple(acquisition_cores or ())
+        self.frame_saver_cores = tuple(frame_saver_cores or ())
+        self.elevate_imu_priority = bool(elevate_imu_priority)
         self.compression_quality = compression_quality
         self.num_frame_saver_threads=num_frame_saver_threads
         self.compress_frames = compress_frames
+        self.cam = None
         self.cam2 = None
-        
-        self.cam = CameraHandler(
-            exposure_interval=exposure_interval,
-            max_fps_limit=cam1_fps_limit,
-            offset_avg_size=cam1_offset_avg_size,
-            calibration_frames=cam1_calibration_frames,
-            use_outlier_rejection=use_cam1_outlier_rejection,
-            exposure_us=cam1_exposure,
-            gain=cam1_gain,
-            target_brightness=80,
-            exposure_tolerance=10,
-            max_exposure_change=2.0
-        ) if enable_basler_cam else None
-        
-        self.lwir_backend = str(lwir_backend).lower()
-        if enable_thermal_cam and self.lwir_backend == "v4l2":
-            # Import lazily: linuxpy is optional.
-            from .hardware.lwir_handler_v4l2 import LwirCameraHandler as LwirV4L2Handler
-            self.cam2 = LwirV4L2Handler(
-                max_fps_limit=cam2_fps_limit,
-                offset_avg_size=cam2_offset_avg_size,
-                calibration_frames=cam2_calibration_frames,
-                use_outlier_rejection=use_cam2_outlier_rejection
-            )
-        elif enable_thermal_cam:
-            self.cam2 = LwirCameraHandler(
-                max_fps_limit=cam2_fps_limit,
-                offset_avg_size=cam2_offset_avg_size,
-                calibration_frames=cam2_calibration_frames,
-                use_outlier_rejection=use_cam2_outlier_rejection
-            )
-        else:
-            self.cam2 = None
-        
-        self.sens = SensorHandler(
-            imu_rate=target_imu_rate,
-            use_fifo=use_imu_FIFO,
-            fifo_max_samples=fifo_max_samples
-        ) if (enable_imu or enable_mag or enable_bmp) else None
-        
-        self.gps = GPSHandler() if enable_gps else None
-        self.board = BoardHandler() if (enable_board_temperature or enable_cpu_monitor) else None
+        self.sens = None
+        self.gps = None
+        self.board = None
+        try:
+            self.cam = CameraHandler(
+                exposure_interval=exposure_interval,
+                max_fps_limit=cam1_fps_limit,
+                offset_avg_size=cam1_offset_avg_size,
+                calibration_frames=cam1_calibration_frames,
+                use_outlier_rejection=use_cam1_outlier_rejection,
+                exposure_us=cam1_exposure,
+                gain=cam1_gain,
+                target_brightness=80,
+                exposure_tolerance=10,
+                max_exposure_change=2.0,
+                use_lower_envelope=use_cam1_lower_envelope,
+                enable_auto_exposure=enable_auto_exposure,
+                enable_software_auto_exposure=(
+                    enable_software_auto_exposure
+                ),
+            ) if enable_basler_cam else None
+            
+            self.lwir_backend = str(lwir_backend).lower()
+            if enable_thermal_cam and self.lwir_backend == "v4l2":
+                # Import lazily: linuxpy is optional.
+                from .hardware.lwir_handler_v4l2 import LwirCameraHandler as LwirV4L2Handler
+                self.cam2 = LwirV4L2Handler(
+                    max_fps_limit=cam2_fps_limit,
+                    offset_avg_size=cam2_offset_avg_size,
+                    calibration_frames=cam2_calibration_frames,
+                    use_outlier_rejection=use_cam2_outlier_rejection,
+                    camera_index=lwir_camera_index,
+                    use_lower_envelope=use_cam2_lower_envelope,
+                )
+            elif enable_thermal_cam:
+                self.cam2 = LwirCameraHandler(
+                    max_fps_limit=cam2_fps_limit,
+                    offset_avg_size=cam2_offset_avg_size,
+                    calibration_frames=cam2_calibration_frames,
+                    use_outlier_rejection=use_cam2_outlier_rejection,
+                    camera_index=lwir_camera_index,
+                    use_lower_envelope=use_cam2_lower_envelope,
+                )
+            else:
+                self.cam2 = None
+            
+            self.sens = SensorHandler(
+                imu_rate=target_imu_rate,
+                use_fifo=use_imu_FIFO,
+                fifo_max_samples=fifo_max_samples
+            ) if (enable_imu or enable_mag or enable_bmp) else None
+            
+            self.gps = GPSHandler() if enable_gps else None
+            self.board = BoardHandler() if (enable_board_temperature or enable_cpu_monitor) else None
+        except Exception:
+            logger.exception("DataCollector hardware initialization failed")
+            self.close_hardware()
+            raise
                 
         self.use_sensor_queue = bool(enable_sensor_queue)
-        self.use_frame_queue = bool(enable_frame_queue)
         self.background_save_mode = str(background_save_mode).lower()
         if self.background_save_mode not in {"enabled", "disabled", "none"}:
             self.background_save_mode = "enabled"
-        #image_shape = (1200, 1920)
+        # Backward compatibility: the old flag is not a separate setting.
+        if not bool(enable_frame_queue):
+            self.background_save_mode = "disabled"
+        self.use_frame_queue = self.background_save_mode == "enabled"
         # Threading
         self.sensor_q = queue.Queue(maxsize=sensor_queue_maxsize) if self.use_sensor_queue else None
         self.frame_q = queue.Queue(maxsize=frame_queue_maxsize) if self.use_frame_queue else None
         self.stop_event = threading.Event()
         self.threads = []
+        self._alive_threads = set()
         self.is_running = False
         self.start_time = None
         self.completion_time = None
         
-        os.makedirs(self.data_dir, exist_ok=True)
-        
-        if self.cam: os.makedirs(os.path.join(self.data_dir, "frame_m"), exist_ok=True)
-        if self.cam2: os.makedirs(os.path.join(self.data_dir, "frame_t"), exist_ok=True)
+        # The session directory is created only when startup succeeds.
 
         #  Initialize Diagnostics and DataWriter
-        self.diag = DiagnosticsManager()
+        self.diag = DiagnosticsManager(
+            monitoring_deque_size=monitoring_deque_size
+        )
         self.post_processor = PostProcessor(data_dir=self.data_dir)
         self.writer = DataWriter(
             data_dir=self.data_dir, 
@@ -314,7 +449,10 @@ class DataCollector:
             frame_writer_batch_size=frame_writer_batch_size,
             compress_frames=compress_frames,
             compression_quality=compression_quality,
-            diag_lock=self.diag.lock
+            diag_lock=self.diag.lock,
+            max_flush_interval=max_flush_interval,
+            frame_saver_cores=self.frame_saver_cores,
+            pin_threads=self.pin_threads,
         )
         
         
@@ -333,7 +471,63 @@ class DataCollector:
     def reset_diagnostics(self):
         r"""Clear all counters, histories, and errors."""
         self.diag.reset()
+
+    def _ensure_data_dir(self):
+        r"""Create the session folder and frame folders on startup."""
+        os.makedirs(self.data_dir, exist_ok=True)
+        if self.cam:
+            os.makedirs(os.path.join(self.data_dir, "frame_m"), exist_ok=True)
+        if self.cam2:
+            os.makedirs(os.path.join(self.data_dir, "frame_t"), exist_ok=True)
         
+    def _prepare_start(self):
+        r"""Run startup steps shared by :meth:`start` and :meth:`start_async`.
+
+        Waits for GPS lock, applies the starting delay, calibrates camera
+        clocks, flushes pre-session data, and creates the session folder.
+
+        Returns:
+            bool: ``True`` when threads may start, else ``False``.
+        """
+        if not self._wait_for_gps_lock():
+            logger.info("Start cancelled while waiting for GPS lock")
+            return False
+        self.reset_diagnostics()
+        if self.board and self.enable_board_temperature:
+            self.diag.set_start_board_temperature(
+                self.board.read_board_temperature()
+            )
+
+        # Interruptible starting delay (seconds).
+        deadline = time.monotonic() + max(0.0, float(self.starting_delay or 0))
+        while time.monotonic() < deadline:
+            if self.stop_event.is_set():
+                logger.info("Start cancelled during starting delay")
+                return False
+            time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+        if self.stop_event.is_set():
+            logger.info("Start cancelled during starting delay")
+            return False
+
+        # Anchor the clock and calibrate cameras only now, after the GPS
+        # wait and starting delay, so crystal drift cannot bias the offset.
+        try:
+            self._calibrate_cameras()
+        except Exception as e:
+            error_msg = f"Failed to calibrate cameras: {e}"
+            logger.warning(error_msg)
+            self.diag.add_error(error_msg)
+            return False
+        if self.stop_event.is_set():
+            logger.info("Start cancelled during camera calibration")
+            return False
+        if self.gps is not None:
+            self.gps.flush_buffer()
+        if self.sens is not None:
+            self.sens.flush_fifo()
+        self._ensure_data_dir()
+        return True
+
     def start_async(self):
         r"""Start data collection without blocking the caller.
 
@@ -349,37 +543,19 @@ class DataCollector:
             return False
             
         try:
-                
-            self.stop_event.clear()  # clear stop events from before
-            if not self._wait_for_gps_lock():
-                logger.info("Start cancelled while waiting for GPS lock")
+            self.stop_event.clear()
+            if not self._prepare_start():
+                self.close_hardware()
                 return False
-            self.reset_diagnostics()
-            
-            ###TODO
-            if self.board and self.enable_board_temperature:
-                self.diag.set_start_board_temperature(
-                    self.board.read_board_temperature()
-                )
-                
             self.start_time = None
-
-            # Interruptible starting delay (seconds).
-            deadline = time.monotonic() + max(0.0, float(self.starting_delay or 0))
-            while time.monotonic() < deadline:
-                if self.stop_event.is_set():
-                    logger.info("Start cancelled during starting delay")
-                    return False
-                time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
-            if self.stop_event.is_set():
-                logger.info("Start cancelled during starting delay")
-                return False
 
             # Mark as running only after the delay, so an early stop is a no-op.
             self.is_running = True
             self.start_time = TimeKeeper.get_time()
             self.completion_time = None
-            self.diag.data['start_timestamp'] = self.start_time
+            with self.diag.lock:
+                self.diag.data['start_timestamp'] = self.start_time
+            self.diag.reset_rate_window()
             
             logger.info("Starting data collection asynchronously")
             #  Open files directly if bypassing queue for ablation
@@ -392,7 +568,13 @@ class DataCollector:
             error_msg = f"Failed to start data collector: {e}"
             logger.warning(error_msg)
             self.diag.add_error(error_msg)
+            self.stop_event.set()
+            try:
+                self._join_threads()
+            except Exception:
+                logger.exception("Error joining threads after start failure")
             self.is_running = False
+            self.close_hardware()
             return False
 
     def stop_async(self):
@@ -408,36 +590,40 @@ class DataCollector:
             return
 
         logger.info("Stopping data collection")
-        self._join_threads()
-        self.completion_time = TimeKeeper.get_time()
-        self.close_hardware()
+        try:
+            self._join_threads()
+            self.close_hardware()
 
-        elapsed_time = (
-            self.completion_time - self.start_time
-            if self.start_time is not None else 0.0
-        )
-        self.diag.data['lwir_timestamp'] = self._lwir_timestamp_metadata()
-        summary = self.diag.build_record_summary(
-            end_timestamp=self.completion_time,
-            elapsed_time=elapsed_time
-        )
-        self.post_processor.write_record_summary(summary)
-        self.is_running = False
+            elapsed_time = (
+                self.completion_time - self.start_time
+                if self.start_time is not None else 0.0
+            )
+            with self.diag.lock:
+                self.diag.data['elapsed_time'] = elapsed_time
+                self.diag.data['lwir_timestamp'] = self._lwir_timestamp_metadata()
+                self.diag.data['camera_sync'] = self._camera_sync_metadata()
+                self.diag.data['cpu_scheduling'] = (
+                    self._cpu_scheduling_metadata()
+                )
+            summary = self.diag.build_record_summary(
+                end_timestamp=self.completion_time,
+                elapsed_time=elapsed_time
+            )
+            self.post_processor.write_record_summary(summary)
+        finally:
+            self.is_running = False
     
-    def cleanup(self):
-        r"""Release resources after a stop. This implementation is empty."""
-        pass
-            
     def signal_handler(self, sig, frame):
-            r"""Handle a stop signal by stopping the collector.
+            r"""Handle a stop signal by setting the stop event only.
+
+            Signal handlers must not take locks, log, or join threads. The
+            main thread does the cleanup after it sees the event.
 
             Args:
                 sig (int): Signal number.
                 frame: Interpreter frame at the signal.
             """
-            logger.info("\n⚠️ Interrupt received. Cleaning up...")
-            self.stop_async()
-            self.cleanup()              # for bahar shared memory
+            self.stop_event.set()
     
     
     def close_hardware(self):
@@ -447,60 +633,99 @@ class DataCollector:
         operations.
         """
         # Close hardware resources immediately
-        
-        
+        alive = set(getattr(self, '_alive_threads', set()))
+
+        def _owner_alive(*names):
+            for name in names:
+                if name in alive:
+                    return True
+            return False
+
         # Close synchronous files if they were opened for ablation
-        self.writer.close_sync_files()
+        writer = getattr(self, 'writer', None)
+        if writer is not None:
+            if alive:
+                logger.error(
+                    "Producer threads still alive; skipping synchronous "
+                    "file close"
+                )
+            else:
+                writer.close_sync_files()
         
         try:
             if hasattr(self, 'cam') and self.cam:
-                try:
-                    # Stop camera grabbing if active
-                    if hasattr(self.cam, 'camera') and self.cam.camera:
-                        try:
-                            self.cam.camera.StopGrabbing()
-                            logger.info("basler camera grabbing stopped")
-                        except:
-                            pass
-                    self.cam.close()
-                    logger.info('basler camera closed')
-                except Exception as e:
-                    logger.warning(f"Error closing basler camera: {e}")
+                if _owner_alive("basler_loop"):
+                    logger.error(
+                        "Basler thread did not stop; skipping camera close"
+                    )
+                else:
+                    try:
+                        # Stop camera grabbing if active
+                        if hasattr(self.cam, 'camera') and self.cam.camera:
+                            try:
+                                self.cam.camera.StopGrabbing()
+                                logger.info("basler camera grabbing stopped")
+                            except:
+                                pass
+                        self.cam.close()
+                        logger.info('basler camera closed')
+                    except Exception as e:
+                        logger.warning(f"Error closing basler camera: {e}")
         except Exception as e:
             logger.warning(f"Error accessing camera: {e}")
         
         try:
             if hasattr(self, 'cam2') and self.cam2:
-                try:
-                    if hasattr(self.cam2, 'close'):
-                        self.cam2.close()
-                        logger.info('lwir camera closed')
-                    elif hasattr(self.cam2, 'camera') and self.cam2.camera:
-                        try:
-                            self.cam2.camera.release()
+                if _owner_alive("lwir_loop"):
+                    logger.error(
+                        "LWIR thread did not stop; skipping camera close"
+                    )
+                else:
+                    try:
+                        if hasattr(self.cam2, 'close'):
+                            self.cam2.close()
                             logger.info('lwir camera closed')
-                        except:
-                            pass
-                except Exception as e:
-                    logger.warning(f"Error closing lwir camera: {e}")
+                        elif hasattr(self.cam2, 'camera') and self.cam2.camera:
+                            try:
+                                self.cam2.camera.release()
+                                logger.info('lwir camera closed')
+                            except:
+                                pass
+                    except Exception as e:
+                        logger.warning(f"Error closing lwir camera: {e}")
         except Exception as e:
             logger.warning(f"Error accessing camera: {e}")
             
         try:
             if hasattr(self, 'sens') and self.sens:
-                self.sens.close()
+                if _owner_alive("imu_fifo", "mag_loop", "bmp_loop"):
+                    logger.error(
+                        "Sensor thread did not stop; skipping sensor close"
+                    )
+                else:
+                    self.sens.close()
         except Exception as e:
             logger.warning(f"Error closing sensors: {e}")
             
         try:
             if hasattr(self, 'gps') and self.gps:
-                self.gps.close()
+                if _owner_alive("gps_loop"):
+                    logger.error(
+                        "GPS thread did not stop; skipping GPS close"
+                    )
+                else:
+                    self.gps.close()
         except Exception as e:
             logger.warning(f"Error closing GPS: {e}")
         
         try:
             if hasattr(self, 'board') and self.board:
-                self.board.close()
+                if _owner_alive("board_monitor_loop"):
+                    logger.error(
+                        "Board thread did not stop; skipping board close"
+                    )
+                else:
+                    self.board.close()
         except Exception as e:
             logger.warning(f"Error closing board handler: {e}")
 
@@ -533,7 +758,6 @@ class DataCollector:
         The timestamp path depends on the LWIR handler: V4L2 capture time,
         OpenCV arrival time, or a camera stream clock plus filtered offset.
         """
-        #logger.info("camera loop running")
         cam = self.cam2
 
         # Optional FPS limit. Use deadline pacing and drain frames during the
@@ -547,6 +771,7 @@ class DataCollector:
         # The V4L2 handler stamps frames with the kernel capture time in the
         # session epoch clock. Never add the moving average to that time.
         timestamps_pre_synced = bool(getattr(cam, "timestamps_pre_synced", False))
+        last_frame_ts_ns = None
 
         while not self.stop_event.is_set():
             ret, grab = False, None
@@ -571,10 +796,16 @@ class DataCollector:
                 time.sleep(0.001)
                 continue
 
+            if self.stop_event.is_set():
+                break
+
             if ret:
                 img = grab
                 cam_ns = cam.last_timestamp_ns
-                sys_ns = TimeKeeper.get_time_ns()
+                sys_ns = (
+                    getattr(cam, "last_read_sys_ns", None)
+                    or TimeKeeper.get_time_ns()
+                )
                 delta = sys_ns - cam_ns
                 ts_is_outlier = False
                 arrival_only = bool(getattr(cam, "arrival_time_stamping", False))
@@ -584,14 +815,14 @@ class DataCollector:
                     # is. delta is delivery latency (kernel capture to
                     # userspace), not a clock offset.
                     ts_ns = cam_ns
-                    if self.use_cam2_moving_average:
-                        is_accepted = self.cam2.offset_avg.update(delta)
+                    if (getattr(self, "use_cam2_lower_envelope", False)
+                            or self.use_cam2_moving_average):
+                        is_accepted = self.cam2.offset_avg.update(
+                            delta, t_cam=cam_ns
+                        )
                         if not is_accepted:
                             ts_is_outlier = True
                             self.diag.increment('delta_t_outliers_count')
-                    self._save_sensor_procedure(
-                        'latency', (ts_ns, 'lwir', delta), count=False
-                    )
                 elif arrival_only:
                     # OpenCV monotonic domain: the timestamp is the userspace
                     # arrival time, not a hardware camera clock. Do not report
@@ -599,38 +830,119 @@ class DataCollector:
                     ts_ns = sys_ns
                     ts_is_outlier = True
                 else:
-                    #  Ablation study - conditionally update the moving average
-                    if self.use_cam2_moving_average:
-                        is_accepted = self.cam2.offset_avg.update(delta)
+                    #  Ablation study - conditionally update the offset filter
+                    filter_active = (
+                        getattr(self, "use_cam2_lower_envelope", False)
+                        or self.use_cam2_moving_average
+                    )
+                    if filter_active:
+                        is_accepted = self.cam2.offset_avg.update(
+                            delta, t_cam=cam_ns
+                        )
                         if not is_accepted:
                             ts_is_outlier = True
                             self.diag.increment('delta_t_outliers_count')
+                        offset_ns = self.cam2.offset_avg.mean_ns(
+                            t_cam=cam_ns
+                        )
+                    else:
+                        # Raw mode: use the current unsmoothed delta.
+                        offset_ns = delta
 
                     # Use integer nanoseconds for both camera record and frame filename
-                    ts_ns = cam_ns + self.cam2.offset_avg.mean_ns()
+                    ts_ns = cam_ns + offset_ns
 
-                #,camId,ts,delta
-                payload_data = (1, ts_ns, delta, ts_is_outlier)
-                self._save_sensor_procedure('camera',
-                        payload_data,                       
-                        False,
-                    )
-                self._save_frame_procedure('frame_t', img, ts_ns)
+                # Keep frame filenames strictly increasing so a frame never
+                # overwrites an earlier frame with the same timestamp.
+                if last_frame_ts_ns is not None and ts_ns <= last_frame_ts_ns:
+                    ts_ns = last_frame_ts_ns + 1
+                last_frame_ts_ns = ts_ns
+
+                # Save the frame first. Log the camera.csv row only when the
+                # frame was really queued or written, so CSV rows and frame
+                # files stay aligned.
+                frame_saved = self._save_frame_procedure('frame_t', img, ts_ns)
+                if frame_saved:
+                    # Log latency and the camera row for saved frames only,
+                    # after ts_ns has been clamped for strict monotonicity.
+                    if timestamps_pre_synced:
+                        self._save_sensor_procedure(
+                            'latency',
+                            (ts_ns, 'lwir', delta / 1e9),
+                            count=False,
+                        )
+                    #,camId,ts,delta
+                    payload_data = (1, ts_ns, delta, ts_is_outlier)
+                    self._save_sensor_procedure('camera',
+                            payload_data,                       
+                            False,
+                        )
             else:
                 if self.stop_event.is_set():
                     break
                 logger.error("[lwir_loop] : error reading frame (LWIR camera)")
                 time.sleep(0.001)
+        # Hardware teardown is owned by close_hardware(), not this loop.
 
-        try:
-            if hasattr(cam, 'close'):
-                cam.close()
-            else:
-                cam.release()
-        except Exception as e:
-            error_msg = f"[DataCollector] Error stopping camera2: {str(e)}"
-            logger.warning(error_msg)
-            self.diag.add_error(error_msg)
+    def _camera_sync_metadata(self):
+        r"""Describe the active timestamp synchronization estimator."""
+        def _mode(use_env, use_ma, use_outlier):
+            if use_env:
+                return "lower_envelope_linear"
+            if not use_ma:
+                return "raw"
+            if use_outlier:
+                return "moving_average_outlier_rejected"
+            return "moving_average"
+
+        def _info(handler, use_env, use_ma, use_outlier):
+            if handler is None:
+                return {"enabled": False}
+            filt = getattr(handler, "offset_avg", None)
+            return {
+                "enabled": True,
+                "mode": _mode(use_env, use_ma, use_outlier),
+                "skew_ppm": float(
+                    getattr(filt, "skew_ppm", 0.0) or 0.0
+                ),
+                "offset_ns": (
+                    int(filt.mean_ns()) if filt is not None else None
+                ),
+            }
+
+        return {
+            "basler": _info(
+                getattr(self, "cam", None),
+                getattr(self, "use_cam1_lower_envelope", False),
+                getattr(self, "use_cam1_moving_average", True),
+                getattr(self, "use_cam1_outlier_rejection", True),
+            ),
+            "lwir": _info(
+                getattr(self, "cam2", None),
+                getattr(self, "use_cam2_lower_envelope", False),
+                getattr(self, "use_cam2_moving_average", True),
+                getattr(self, "use_cam2_outlier_rejection", True),
+            ),
+        }
+
+    def _cpu_scheduling_metadata(self):
+        r"""Describe the active CPU affinity and priority configuration."""
+        pin = bool(getattr(self, "pin_threads", True))
+        return {
+            "mode": (
+                "core_isolated" if pin else "default_cfs"
+            ),
+            "pin_threads": pin,
+            "acquisition_cores": list(
+                getattr(self, "acquisition_cores", (0, 1))
+            ) if pin else [],
+            "frame_saver_cores": list(
+                getattr(self, "frame_saver_cores", (2, 3))
+            ) if pin else [],
+            "elevate_priority": bool(
+                pin and getattr(self, "elevate_imu_priority", True)
+            ),
+        }
 
     def _lwir_timestamp_metadata(self):
         r"""Describe how LWIR frame timestamps are made.
@@ -671,6 +983,9 @@ class DataCollector:
             "domain": domain,
             "source": source,
             "arrival_time_only": arrival,
+            "skew_ppm": float(
+                getattr(self.cam2.offset_avg, "skew_ppm", 0.0) or 0.0
+            ),
             "note": note,
         }
 
@@ -684,7 +999,7 @@ class DataCollector:
         # Hardware acquisition rate is set in CameraHandler; do not sleep here.
         cam = self.cam.camera
         ts_is_outlier = False # from cam use_cam2_moving_average   
-        # set_exposure_and_gain(cam, self.cam1_exposure, self.cam1_gain)
+        last_frame_ts_ns = None
         try:
             # OneByOne returns every frame in order. LatestImageOnly lets the
             # driver drop frames without any count.
@@ -710,32 +1025,57 @@ class DataCollector:
                 continue
             try:
                 if grab.GrabSucceeded():
-                    img = grab.Array.copy()
-                    if self.enable_auto_exposure:
-                        self.cam.control_exposure(frame=img)
+                    # Capture the timestamps before image copy and USB control,
+                    # so their latency does not bias the clock delta.
                     cam_ns = grab.TimeStamp
                     sys_ns = TimeKeeper.get_time_ns()
                     delta = sys_ns - cam_ns
+                    img = grab.Array.copy()
+                    if (
+                        getattr(self, "enable_auto_exposure", False)
+                        and getattr(
+                            self, "enable_software_auto_exposure", True
+                        )
+                        and not getattr(
+                            self.cam, 'hardware_auto_exposure', False
+                        )
+                    ):
+                        self.cam.control_exposure(frame=img)
                    
-                    #  Ablation study - conditionally update the moving average               
-                    if self.use_cam1_moving_average:
+                                        #  Ablation study - conditionally update the offset filter
+                    filter_active = (
+                        getattr(self, "use_cam1_lower_envelope", False)
+                        or self.use_cam1_moving_average
+                    )
+                    if filter_active:
                         ts_is_outlier = False
-                        is_accepted = self.cam.offset_avg.update(delta)
+                        is_accepted = self.cam.offset_avg.update(
+                            delta, t_cam=cam_ns
+                        )
                         if not is_accepted:
                             ts_is_outlier = True
                             self.diag.increment('delta_m_outliers_count')
-                                       
-                    # ts = self.cam.get_synced_ts(cam_ns)
-                    # self._save_frame_procedure('frame_m', img, ts)                    
-                    ts_ns = cam_ns + self.cam.offset_avg.mean_ns()
-
-                    self._save_frame_procedure('frame_m', img, ts_ns)
-
-                    payload_data = (0, ts_ns, delta, ts_is_outlier)
-                    self._save_sensor_procedure('camera',
-                            payload_data,
-                            False,
+                        offset_ns = self.cam.offset_avg.mean_ns(
+                            t_cam=cam_ns
                         )
+                    else:
+                        # Raw mode: use the current unsmoothed delta.
+                        offset_ns = delta
+                    ts_ns = cam_ns + offset_ns
+                    # Keep frame filenames strictly increasing.
+                    if last_frame_ts_ns is not None and ts_ns <= last_frame_ts_ns:
+                        ts_ns = last_frame_ts_ns + 1
+                    last_frame_ts_ns = ts_ns
+
+                    frame_saved = self._save_frame_procedure(
+                        'frame_m', img, ts_ns
+                    )
+                    if frame_saved:
+                        payload_data = (0, ts_ns, delta, ts_is_outlier)
+                        self._save_sensor_procedure('camera',
+                                payload_data,
+                                False,
+                            )
                 else:
                     self.diag.increment('cam1_grab_failures')
                     error_msg = (
@@ -766,11 +1106,21 @@ class DataCollector:
         # Direct mode gates on DATA_RDY_INT inside read_direct(); a short backoff
         # in the empty branch avoids tight-spinning without missing 1000 Hz samples.
         while not self.stop_event.is_set():
+            overflows_before = getattr(self.sens, "fifo_overflow_count", 0)
             samples = self.sens.read_fifo(max_samples=self.sens.fifo_max_samples if hasattr(self.sens, 'fifo_max_samples') else None)
+            new_overflows = (
+                getattr(self.sens, "fifo_overflow_count", 0)
+                - overflows_before
+            )
+            if new_overflows > 0:
+                self.diag.increment('imu_fifo_overflows', new_overflows)
+                self.diag.increment(
+                    'sensors_dropped', new_overflows * FIFO_MAX_SAMPLES
+                )
             if samples:
-                for s in samples:
-                    # s: (ts, ax, ay, az, gx, gy, gz, latency?)
-                    self._save_sensor_procedure('imu', s)
+                # Enqueue the whole burst with one queue put and one counter
+                # update. The writer formats each sample in the saver loop.
+                self._save_sensor_procedure('imu_batch', samples)
 
                 """imu_fifo_loop and mag_loop manually update imu_rate and mag_rate.
                 DiagnosticsManager.update_rates() already does this every second, leading to inconsistent values.  
@@ -797,11 +1147,11 @@ class DataCollector:
             if mag:
                 self._save_sensor_procedure('mag', mag)
             # Sleep only the remaining part of the period; read_mag() waits
-            # for conversion time (~10 ms) itself.
+            # for conversion time itself.
             next_t += period
             delay = next_t - time.monotonic()
             if delay > 0:
-                time.sleep(delay)
+                self.stop_event.wait(delay)
             else:
                 next_t = time.monotonic()
             
@@ -809,12 +1159,19 @@ class DataCollector:
     def board_loop(self):
         r"""Sample SoC temperature and CPU use once per second and queue them."""
         logger.info("board monitor loop running")
-        sleep_t = 1.0 / self.target_board_rate
+        period = 1.0 / self.target_board_rate
+        next_t = time.monotonic()
         
         while not self.stop_event.is_set():
             ts = TimeKeeper.get_time()
             temp_c = None
             cpu_p = None
+            per_core = None
+            cpu_freq_mhz = None
+            throttled = None
+            iowait = None
+            dirty_kb = None
+            writeback_kb = None
             
             if self.enable_board_temperature:
                 board_temp = self.board.read_board_temperature()
@@ -823,15 +1180,29 @@ class DataCollector:
                     self.diag.record_board_temperature(ts, temp_c)
 
             if self.enable_cpu_monitor:
-                cpu_data = self.board.read_cpu_usage()
-                if cpu_data and cpu_data[1] is not None:
-                    cpu_p = cpu_data[1]
-                    self.diag.data['cpu_history'].append({'timestamp': ts, 'cpu': cpu_p})
+                telemetry = self.board.read_cpu_telemetry()
+                cpu_p = telemetry.get("cpu_percent")
+                per_core = telemetry.get("cpu_per_core")
+                cpu_freq_mhz = telemetry.get("cpu_freq_mhz")
+                throttled = telemetry.get("throttled")
+                iowait = telemetry.get("iowait")
+                dirty_kb = telemetry.get("dirty_kb")
+                writeback_kb = telemetry.get("writeback_kb")
+                if cpu_p is not None:
+                    self.diag.record_cpu(ts, cpu_p)
 
-            payload_data = (ts, temp_c, cpu_p)
+            payload_data = (
+                ts, temp_c, cpu_p, per_core, cpu_freq_mhz, throttled,
+                iowait, dirty_kb, writeback_kb,
+            )
             self._save_sensor_procedure('board', payload_data)
             
-            time.sleep(sleep_t)
+            next_t += period
+            delay = next_t - time.monotonic()
+            if delay > 0:
+                self.stop_event.wait(delay)
+            else:
+                next_t = time.monotonic()
             
     def bmp_loop(self):
         r"""Poll the barometer at ``target_bmp_rate`` and queue samples."""
@@ -843,11 +1214,11 @@ class DataCollector:
             if bmp:
                 self._save_sensor_procedure('bmp', bmp)
             # Sleep only the remaining part of the period; read_bmp() waits
-            # for conversion time (~50 ms) itself.
+            # for conversion time itself.
             next_t += period
             delay = next_t - time.monotonic()
             if delay > 0:
-                time.sleep(delay)
+                self.stop_event.wait(delay)
             else:
                 next_t = time.monotonic()
     
@@ -859,11 +1230,9 @@ class DataCollector:
         """
         logger.info("GPS loop running")
         while not self.stop_event.is_set():
-            gps_data = self.gps.read_gps_data()
+            gps_data = self.gps.read_gps_data(stop_event=self.stop_event)
             logger.debug(gps_data)
             if gps_data:
-                # Use the system timestamp when the sentence was received for queuing
-                #ts = gps_data['sys_timestamp']
                 self._save_sensor_procedure('gps', gps_data)
                     
             else:
@@ -873,120 +1242,109 @@ class DataCollector:
     def start(self):
         r"""Start collection and block for the configured duration.
 
-        When ``duration`` is zero or less, run until ``KeyboardInterrupt``.
+        When ``duration`` is zero or less, run until ``KeyboardInterrupt``
+        or until another caller stops the collector.
         """
-        self.stop_event.clear()
-        if not self._wait_for_gps_lock():
-            logger.info("Start cancelled while waiting for GPS lock")
+        if not self.start_async():
             return
-        self.reset_diagnostics()
-        ###TODO
-        if self.board and self.enable_board_temperature:
-            self.diag.set_start_board_temperature(
-                self.board.read_board_temperature()
-            )
-        self.is_running = True
-
-        self.start_time = TimeKeeper.get_time()
-        self.completion_time = None
-        self.diag.data['start_timestamp'] = self.start_time
-        
-        #  Open files directly if bypassing queue for ablation
-        if self.sensor_q is None:
-            self.writer.open_sync_files()
-        self._spawn_threads()
-        # run for duration
         try:
             if self.duration > 0:
-                time.sleep(self.duration)
-                self.stop()
+                self.stop_event.wait(self.duration)
             else:
-                # run until Ctrl-C
-                while True:
-                    time.sleep(1)
+                while not self.stop_event.wait(1.0):
+                    pass
         except KeyboardInterrupt:
-            self.stop()
-        
-    def stop(self):
-        r"""Stop the blocking collection and write the record summary."""
-        self.stop_event.set()
-        self.completion_time = TimeKeeper.get_time()
-        self._join_threads()
-        self.close_hardware()        
+            logger.info("Blocking start interrupted; stopping collector")
+        finally:
+            self.stop_async()
 
-        self.diag.data['lwir_timestamp'] = self._lwir_timestamp_metadata()
-        summary = self.diag.build_record_summary(
-            end_timestamp=self.completion_time,
-            elapsed_time=self.completion_time - self.start_time
-        )
-        self.post_processor.write_record_summary(summary)
-        self.is_running = False
+    def stop(self):
+        r"""Stop collection; alias for :meth:`stop_async`."""
+        self.stop_async()
         
+    ACQUISITION_THREADS = (
+        "imu_fifo",
+        "basler_loop",
+        "lwir_loop",
+    )
+
+    def _thread_entry(self, name, target, *args):
+        r"""Apply optional CPU affinity and priority, then run the thread.
+
+        When ``pin_threads`` is ``False``, no thread is pinned and all
+        threads use the default CFS scheduler. Affinity and priority calls
+        catch errors, so an unsupported or unprivileged system continues
+        without them.
+        """
+        if getattr(self, "pin_threads", True):
+            if name in self.ACQUISITION_THREADS:
+                cores = getattr(self, "acquisition_cores", (0, 1))
+                if cores:
+                    set_current_thread_affinity(cores)
+                if getattr(self, "elevate_imu_priority", True):
+                    elevate_current_thread_priority()
+            elif name.startswith("dsaver_frame_") or name == "dsaver_sensor":
+                cores = getattr(self, "frame_saver_cores", (2, 3))
+                if cores:
+                    set_current_thread_affinity(cores)
+        return target(*args)
+
     def _spawn_threads(self):
         r"""Create and start all producer and saver threads.
 
         Disabled sensors do not get a thread. Frame saver threads start
         only when a camera is enabled and background saving is active.
+        Each thread runs :meth:`_thread_entry` so affinity and priority are
+        applied when ``pin_threads`` is ``True``.
         """
+        def make_thread(name, target, args=()):
+            return threading.Thread(
+                target=self._thread_entry,
+                args=(name, target, *args),
+                name=name,
+                daemon=True,
+            )
+
         self.threads = [
-            threading.Thread(
-                target=self.basler_loop,
-                name="basler_loop",
-                daemon=True
-            ) if self.enable_basler_cam else None,
+            make_thread("basler_loop", self.basler_loop)
+            if self.enable_basler_cam else None,
 
-            threading.Thread(
-                target=self.lwir_loop,
-                name="lwir_loop",
-                daemon=True
-            ) if self.enable_thermal_cam else None,
+            make_thread("lwir_loop", self.lwir_loop)
+            if self.enable_thermal_cam else None,
 
-            threading.Thread(
-                target=self.imu_fifo_loop,
-                name="imu_fifo",
-                daemon=True
-            ) if self.enable_imu else None,
+            make_thread("imu_fifo", self.imu_fifo_loop)
+            if self.enable_imu else None,
 
-            threading.Thread(
-                target=self.mag_loop,
-                name="mag_loop",
-                daemon=True
-            ) if self.enable_mag else None,
+            make_thread("mag_loop", self.mag_loop)
+            if self.enable_mag else None,
 
-            threading.Thread(
-                target=self.bmp_loop,
-                name="bmp_loop",
-                daemon=True
-            ) if self.enable_bmp else None,
+            make_thread("bmp_loop", self.bmp_loop)
+            if self.enable_bmp else None,
 
-            threading.Thread(
-                target=self.gps_loop,
-                name="gps_loop",
-                daemon=True
-            ) if self.enable_gps else None,
+            make_thread("gps_loop", self.gps_loop)
+            if self.enable_gps else None,
 
-            threading.Thread(
-                target=self.board_loop,
-                name="board_monitor_loop",
-                daemon=True
-            ) if self.board else None,
+            make_thread("board_monitor_loop", self.board_loop)
+            if self.board else None,
 
-            threading.Thread(
-                target=self.writer.sensor_saver_loop,
-                args=(self.stop_event,),
-                name="dsaver_sensor",
-                daemon=True
-            ) if self.sensor_q else None,
+            make_thread(
+                "dsaver_sensor",
+                self.writer.sensor_saver_loop,
+                (self.stop_event,),
+            )
+            if self.sensor_q else None,
         ]
 
         if (
-            self.enable_basler_cam or self.enable_thermal_cam) and self.background_save_mode != "disabled":
+            (self.enable_basler_cam or self.enable_thermal_cam)
+            and self.background_save_mode == "enabled"
+            and self.frame_q is not None
+        ):
             self.threads += [
-                threading.Thread(
-                    target=self.writer.frame_saver_loop,
-                    args=(self.stop_event,),
-                    name=f"dsaver_frame_{i}",
-                    daemon=True
+                make_thread(
+                    f"dsaver_frame_{i}",
+                    self.writer.frame_saver_loop,
+                    (self.stop_event,),
                 )
                 for i in range(self.num_frame_saver_threads)
             ]
@@ -1000,6 +1358,8 @@ class DataCollector:
     @staticmethod
     def _drain_queue_as_dropped(q, drop_key, kind, diag):
         r"""Remove items left in a queue and count them as dropped.
+
+        ``None`` EOS sentinels are removed but not counted as data.
 
         Args:
             q (queue.Queue | None): Queue to drain.
@@ -1015,10 +1375,13 @@ class DataCollector:
         missing = 0
         while True:
             try:
-                q.get_nowait()
-                missing += 1
+                item = q.get_nowait()
             except queue.Empty:
                 break
+            if item is None:
+                # EOS sentinel is not data.
+                continue
+            missing += 1
         if missing:
             diag.increment(drop_key, missing)
             msg = (
@@ -1029,31 +1392,80 @@ class DataCollector:
             diag.add_error(msg)
         return missing
 
+    def _put_sentinel(self, q, what):
+        try:
+            q.put(None, timeout=5.0)
+        except Exception as _e:
+            msg = f"[DataCollector] Could not enqueue {what} EOS sentinel: {_e}"
+            logger.warning(msg)
+            self.diag.add_error(msg)
+
     def _join_threads(self):
         r"""Wait for producer threads and saver threads, then drain queues.
 
-        Remaining queued frames and sensor samples are counted as dropped.
-        """       
+        Saver threads exit only on an end-of-stream (EOS) sentinel, which is
+        sent after the producers have stopped. Producer names that are still
+        alive are recorded in ``_alive_threads`` so :meth:`close_hardware`
+        does not close a hardware handle that a live thread is using. Remaining
+        queued frames and sensor samples are counted as dropped.
+        """
+        self._alive_threads = set()
         # 1. Wait for all producer/reader threads (short timeout)
         for t in self.threads:
             if t is not None and not t.name.startswith("dsaver_") and t.is_alive():
                 t.join(timeout=2.0)
                 if t.is_alive():
+                    self._alive_threads.add(t.name)
                     msg = f"[DataCollector] Thread {t.name} did not stop within 2.0 s"
                     logger.warning(msg)
                     self.diag.add_error(msg)
-        # 2. Wait for saver threads to finish flushing the queues
+        # Record completion before the saver-thread drain, so a slow flush
+        # does not inflate the recorded duration.
+        self.completion_time = TimeKeeper.get_time()
+        # 2. Send one EOS sentinel to each live saver thread. Each sentinel
+        # is consumed by one worker and ends it after earlier items.
+        if self.sensor_q is not None and any(
+            t is not None
+            and getattr(t, "name", "") == "dsaver_sensor"
+            and t.is_alive()
+            for t in self.threads
+        ):
+            self._put_sentinel(self.sensor_q, "sensor")
+        if self.frame_q is not None:
+            for t in self.threads:
+                if (
+                    t is not None
+                    and t.name.startswith("dsaver_frame_")
+                    and t.is_alive()
+                ):
+                    self._put_sentinel(self.frame_q, f"frame ({t.name})")
+        # 3. Wait for saver threads to finish flushing the queues
         for t in self.threads:
             if t is not None and t.name.startswith("dsaver_") and t.is_alive():
                 t.join(timeout=60.0)  # Give 60 seconds to write remaining images and sensor data
                 if t.is_alive():
+                    self._alive_threads.add(t.name)
                     msg = f"[DataCollector] Saver thread {t.name} did not finish within 60 s"
                     logger.error(msg)
                     self.diag.add_error(msg)
-        # 3. Count items that no saver thread wrote, so stop never loses data silently.
+        # 4. Count items that no saver thread wrote, so stop never loses data silently.
         self._drain_queue_as_dropped(self.frame_q, 'frames_dropped', 'Frame', self.diag)
         self._drain_queue_as_dropped(self.sensor_q, 'sensors_dropped', 'Sensor', self.diag)
     
+    def _calibrate_cameras(self):
+        r"""Anchor the session clock and calibrate the camera offsets."""
+        TimeKeeper.reset_anchor()
+        if self.cam is not None:
+            self.cam.calibrate_offset(
+                self.cam.calibration_frames, stop_event=self.stop_event
+            )
+        if self.cam2 is not None and not self.stop_event.is_set():
+            if hasattr(self.cam2, "start"):
+                self.cam2.start()
+            self.cam2.calibrate_offset(
+                self.cam2.calibration_frames, stop_event=self.stop_event
+            )
+
     def _wait_for_gps_lock(self):
         r"""Wait for a GPS fix when ``ensure_gps_lock`` is enabled.
 
@@ -1063,6 +1475,15 @@ class DataCollector:
         """
         if self.gps and self.ensure_gps_lock:
             if self.stop_event.is_set():
+                return False
+            serial_conn = getattr(self.gps, "serial_conn", None)
+            if not serial_conn or not getattr(serial_conn, "is_open", False):
+                msg = (
+                    "[DataCollector] GPS serial port is not open; "
+                    "cannot wait for GPS lock"
+                )
+                logger.error(msg)
+                self.diag.add_error(msg)
                 return False
             if not self.gps.has_lock(stop_event=self.stop_event):
                 logger.info("Waiting for GPS lock...")
@@ -1076,29 +1497,42 @@ class DataCollector:
         return not self.stop_event.is_set()
             
     def _save_sensor_procedure(self, name, data, count=True):
-        r"""Queue or write one sensor sample and update its counter.
+        r"""Queue or write one sensor sample or IMU burst and update counters.
 
-        The queue path never blocks a reader thread. A full queue drops the
-        sample and increases ``sensors_dropped``.
+        ``imu_batch`` data is a list of IMU samples from one FIFO read. It
+        goes into the queue as one ``('imu_batch', samples)`` item. The
+        ``imu_count`` counter increases once by the batch length. The queue
+        path never blocks a reader thread. A full queue drops the item and
+        increases ``sensors_dropped`` by the number of samples.
 
         Args:
-            name (str): Sensor type, for example ``"imu"`` or ``"gps"``.
+            name (str): Sensor type, for example ``"imu"``, ``"imu_batch"``
+                or ``"gps"``.
             data: Sensor payload for :class:`DataWriter`.
-            count (bool, optional): Increase the ``<name>_count`` counter.
-                Default: ``True``.
+            count (bool, optional): Increase the counter. For normal sensors
+                this is ``<name>_count``; for ``imu_batch`` it is
+                ``imu_count``. Default: ``True``.
         """
+        is_batch = name == 'imu_batch'
+        count_key = 'imu_count' if is_batch else f'{name}_count'
         try:
+            count_amount = len(data) if is_batch else 1
             if self.sensor_q is not None:
                 # Never block the reader thread here. A 100 ms block at 1,000 Hz
-                # overflows the 42-sample FIFO. A full queue drops the sample.
+                # overflows the 42-sample FIFO. A full queue drops the item.
                 self.sensor_q.put_nowait((name, data))
+                saved = True
             else:
-                self.writer.save_sensor_synchronously(name, data)
+                saved = self.writer.save_sensor_synchronously(name, data)
+                if saved is None:
+                    # Write path with no return value (older test doubles).
+                    saved = True
             
-            if count:
-                self.diag.increment(f'{name}_count')
+            if saved and count:
+                self.diag.increment(count_key, count_amount)
         except queue.Full:
-            self.diag.increment('sensors_dropped')
+            dropped = len(data) if is_batch else 1
+            self.diag.increment('sensors_dropped', dropped)
             logger.warning(f"[DataCollector] {name} queue full")
     
     def _save_frame_procedure(self, imtype, img, ts=None):
@@ -1109,21 +1543,31 @@ class DataCollector:
             img (numpy.ndarray): Frame image data.
             ts (int | None, optional): Frame timestamp in session epoch
                 nanoseconds. Default: ``None``.
+
+        Returns:
+            bool: ``True`` if the frame was queued or written, ``False`` if
+            it was dropped.
         """
+        if self.background_save_mode == "none":
+            return False
         
         if self.frame_q is None or self.background_save_mode == "disabled":
             # --- ABLATION STUDY LOGIC ---
-            self.writer.save_frame_synchronously(imtype, img, ts)
-            self.diag.increment(f'{imtype}_count')
+            if self.writer.save_frame_synchronously(imtype, img, ts):
+                self.diag.increment(f'{imtype}_count')
+                return True
+            return False
         else:
             try:
-                self.frame_q.put((imtype, img, ts), timeout=0.5)
+                self.frame_q.put_nowait((imtype, img, ts))
                 self.diag.increment(f'{imtype}_count')
+                return True
             except queue.Full:
-                self.diag.increment('frames_dropped')
+                self.diag.increment('frames_queue_dropped')
                 error_msg = f"[DataCollector] Queue full - {imtype} dropped at {str(TimeKeeper.get_time_ns())}"
                 logger.warning(error_msg)
                 #self.diag.add_error(error_msg)
+                return False
     
     
     @property

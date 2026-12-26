@@ -2,11 +2,33 @@
 
 All notable changes to EdgeSyncDAQ are recorded in this file.
 
-## [Unreleased]
+## [2.5.0] - 2026-12-26
+
+### Added
+
+- `--minimal` mode in `live_demo.py`: newest monochrome frame and a 2-panel IMU plot.
+- Sensor tabs in the full live viewer for IMU, magnetometer, environment, system, and GPS data.
+- PEP 561 `py.typed` marker and package data entry.
 
 ### Changed
 
-- All ablation runners, plotting scripts and their results now live in the `benchmarks/` folder. Results go to `benchmarks/results/` and plots go to `benchmarks/plots/`.
+- `live_demo_enhanced.py` is merged into `live_demo.py`; the enhanced file is removed.
+- `background_save_mode` is the single frame-save setting. The old `enable_frame_queue=False` flag maps to `"disabled"`.
+- `DataCollector.start()` and `stop()` now use `start_async()` and `stop_async()`.
+- `BoardHandler.read_cpu_usage()` is merged into `read_cpu_telemetry()`.
+- Unused helpers, exports, imports, session keys, and dead code are removed.
+- `from __future__ import annotations` is used in all package modules.
+- README and changelog updated. CI workflow added.
+
+### Fixed
+
+- Daemon state key corruption, config save order, PID ownership checks, and state-field duplication.
+- Writer shutdown now drains queued data on the end-of-stream sentinel.
+- GPS read loop no longer stops on an empty line.
+- Camera sync timestamp and exposure validation fixes.
+- Lower-envelope timestamp filter handles resets, `t_cam`, and unsorted samples.
+- CLI config cleanup, log trimming, Windows file locking, and safer `force_release` calls.
+- Benchmark drop-rate, sustained-write, sample-rate, history-size, and heatmap contrast fixes.
 
 ## [2.4.0] - 2026-12-26
 

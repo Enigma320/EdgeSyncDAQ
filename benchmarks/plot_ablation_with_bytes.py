@@ -26,6 +26,7 @@ METRICS = [
     ('drop_rate_percent', 'Frame queue drop rate', '%', 'lower'),
     ('mean_frame_queue', 'Mean frame queue backlog', 'frames', 'lower'),
     ('effective_output_mib_s', 'Effective output data rate', 'MiB/s', 'higher'),
+    ('sustained_write_mib_s', 'Sustained write rate (incl. shutdown)', 'MiB/s', 'higher'),
     ('mean_write_fps', 'Mean reported frame write rate', 'frames/s', 'higher'),
     ('mean_enqueue_fps', 'Mean reported frame enqueue rate', 'frames/s', 'higher'),
     ('mean_cpu_percent', 'Mean CPU usage', '%', 'lower'),
@@ -92,6 +93,9 @@ def heatmap(df, key, title, units, output_path):
     cmap.set_bad('#e5e5e5')
     fig, ax = plt.subplots(figsize=(max(7.5, len(mean.columns) * 1.5), max(5, len(mean.index) * 0.9 + 2)))
     image = ax.imshow(values, cmap=cmap, aspect='auto')
+    # A uniform matrix makes vmin == vmax; Normalize maps every value to the
+    # same color. Pick text contrast from the real rendered color instead of
+    # a normalized threshold, so that case stays readable.
     fig.colorbar(image, ax=ax, label=units)
     ax.set_xticks(range(len(mean.columns)), labels=[f'{v:g}' for v in mean.columns])
     ax.set_yticks(range(len(mean.index)), labels=[f'{v:g}' for v in mean.index])
@@ -108,8 +112,14 @@ def heatmap(df, key, title, units, output_path):
                 label = f'{fmt(m)}\n±{fmt(sd.iat[i,j])} (n={int(n)})'
             else:
                 label = f'{fmt(m)}\n(n={int(n)})'
+            if np.isfinite(m):
+                rgba = image.cmap(image.norm(m))
+                luminance = 0.299 * rgba[0] + 0.587 * rgba[1] + 0.114 * rgba[2]
+                text_color = 'black' if luminance > 0.5 else 'white'
+            else:
+                text_color = 'black'
             ax.text(j, i, label, ha='center', va='center', fontsize=8,
-                    color='white' if np.isfinite(m) and image.norm(m) < 0.45 else 'black')
+                    color=text_color)
     fig.tight_layout()
     fig.savefig(output_path, dpi=300, bbox_inches='tight')
     plt.close(fig)
