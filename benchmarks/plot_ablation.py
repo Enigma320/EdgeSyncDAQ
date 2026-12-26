@@ -1,10 +1,16 @@
+from pathlib import Path
+
 import pandas as pd
 import seaborn as sns
 import matplotlib.pyplot as plt
 
+HERE = Path(__file__).resolve().parent
+RESULTS_CSV = HERE / "results" / "ablation_results.csv"
+PLOTS_DIR = HERE / "plots"
 
 # Load the results
-df = pd.read_csv("ablation_results.csv")
+df = pd.read_csv(RESULTS_CSV)
+PLOTS_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def make_heatmap(df, value_column, title, x_label, color_map, value_format):
@@ -39,7 +45,7 @@ make_heatmap(
     "Reds",
     ".2f",
 )
-plt.savefig("ablation_drop_rate.png", dpi=300)
+plt.savefig(PLOTS_DIR / "ablation_drop_rate.png", dpi=300)
 plt.show()
 
 
@@ -52,7 +58,7 @@ make_heatmap(
     "Blues",
     ".1f",
 )
-plt.savefig("ablation_queue_backlog.png", dpi=300)
+plt.savefig(PLOTS_DIR / "ablation_queue_backlog.png", dpi=300)
 plt.show()
 
 
@@ -65,11 +71,11 @@ make_heatmap(
     "Greens",
     ".1f",
 )
-plt.savefig("ablation_write_throughput.png", dpi=300)
+plt.savefig(PLOTS_DIR / "ablation_write_throughput.png", dpi=300)
 plt.show()
 
 
 print("Heatmaps saved:")
-print("  ablation_drop_rate.png")
-print("  ablation_queue_backlog.png")
-print("  ablation_write_throughput.png")
+print(f"  {PLOTS_DIR / 'ablation_drop_rate.png'}")
+print(f"  {PLOTS_DIR / 'ablation_queue_backlog.png'}")
+print(f"  {PLOTS_DIR / 'ablation_write_throughput.png'}")

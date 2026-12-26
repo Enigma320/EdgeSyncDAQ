@@ -4,6 +4,10 @@ All notable changes to EdgeSyncDAQ are recorded in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- All ablation runners, plotting scripts and their results now live in the `benchmarks/` folder. Results go to `benchmarks/results/` and plots go to `benchmarks/plots/`.
+
 ## [2.4.0] - 2026-12-26
 
 ### Added

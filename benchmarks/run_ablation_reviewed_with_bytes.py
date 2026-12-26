@@ -21,8 +21,10 @@ REPETITIONS = 3
 SAMPLE_INTERVAL = 1.0
 COOLDOWN_SECONDS = 3.0
 RANDOM_SEED = 20261023
-RESULTS_CSV = Path('ablation_results_reviewed.csv')
-RESULTS_JSONL = Path('ablation_results_reviewed.jsonl')
+HERE = Path(__file__).resolve().parent
+RESULTS_DIR = HERE / 'results'
+RESULTS_CSV = RESULTS_DIR / 'ablation_results_reviewed.csv'
+RESULTS_JSONL = RESULTS_DIR / 'ablation_results_reviewed.jsonl'
 
 ABLATION_CONFIG = {
     'duration': RUN_DURATION,
@@ -212,6 +214,7 @@ def run_one(trial, threads, buffer_size):
 
 
 def main():
+    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     rng = random.Random(RANDOM_SEED)
     jobs = [(r, t, b) for r in range(1, REPETITIONS + 1)
             for t in THREADS_LIST for b in BUFFER_LIST]

@@ -5,6 +5,9 @@ from pathlib import Path
 
 from edgesyncdaq import DataCollector
 
+HERE = Path(__file__).resolve().parent
+RESULTS_DIR = HERE / "results"
+
 
 # ============================================================
 # Ablation parameters
@@ -230,7 +233,8 @@ def main():
             if result:
                 results.append(result)
 
-    csv_file = "ablation_results.csv"
+    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    csv_file = RESULTS_DIR / "ablation_results.csv"
 
     fieldnames = [
         "threads",

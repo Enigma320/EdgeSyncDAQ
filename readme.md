@@ -90,6 +90,7 @@ EdgeSyncDAQ/
 ├── app.py                               # Streamlit Web UI (Control Panel, Live Dashboard, History, System Info)
 ├── collector_daemon.py                  # Persistent background DAQ daemon (--config, --stop)
 ├── collect.py                           # CLI entrypoint (standalone or --daemon mode)
+├── prepare_daq.py                       # Keeps collector_daemon.log to its newest 5000 lines before a run
 ├── live_demo.py                         # Merged live viewer: newest camera frame + IMU plots
 ├── live_demo_enhanced.py                # Enhanced live viewer: mono/thermal frames and all sensor plots
 ├── docs/                                # Sphinx API documentation
@@ -97,11 +98,15 @@ EdgeSyncDAQ/
 │   ├── index.rst
 │   ├── api.rst
 │   └── Makefile
-├── scripts/                             # Ablation and helper tools
+├── benchmarks/                          # Unified benchmarking suite
+│   ├── README.md                        # How to run the suite
 │   ├── run_ablation.py                  # Basic factorial ablation runner (threads × buffer size)
 │   ├── run_ablation_reviewed_with_bytes.py  # Randomized, multi-trial ablation runner with disk verification
 │   ├── plot_ablation.py                 # Seaborn heatmap generator for basic ablation results
 │   ├── plot_ablation_with_bytes.py      # Headless Matplotlib heatmap & summary generator
+│   ├── results/                         # Ablation CSV and JSONL results
+│   └── plots/                           # Generated heatmaps and summary statistics
+├── scripts/                             # Helper tools
 │   └── fix_thermal_camera.sh            # Raspberry Pi UVC driver reset helper
 ├── src/
 │   └── edgesyncdaq/
@@ -305,12 +310,14 @@ EdgeSyncDAQ supports controlled ablation experiments across acquisition, synchro
 
 ```bash
 # Run randomized multi-trial sweep (threads × sensor_write_buffer_size)
-# Preserves recordings for disk-count verification and outputs CSV + JSONL
-python3 scripts/run_ablation_reviewed_with_bytes.py
+# Keeps recordings for disk-count verification; writes benchmarks/results/
+python3 benchmarks/run_ablation_reviewed_with_bytes.py
 
-# Generate high-DPI heatmaps and aggregated summary statistics
-python3 scripts/plot_ablation_with_bytes.py --input ablation_results_reviewed.csv --output ablation_plots
+# Generate high-DPI heatmaps and summary statistics into benchmarks/plots/
+python3 benchmarks/plot_ablation_with_bytes.py
 ```
+
+All runners, plotting scripts and results are in the `benchmarks/` folder. See `benchmarks/README.md`.
 
 ---
 

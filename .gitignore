@@ -20,6 +20,7 @@ logs/
 
 # Misc
 .misc/
+misc/
 codebase.txt
 .freebuff/
 

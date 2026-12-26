@@ -1,9 +1,9 @@
 """Plot ablation metrics from original or reviewed recorder experiments.
 
 Usage:
-    python plot_ablation_improved.py
-    python plot_ablation_improved.py --input ablation_results_reviewed.csv
-    python plot_ablation_improved.py --input ablation_results.csv --output plots
+    python benchmarks/plot_ablation_with_bytes.py
+    python benchmarks/plot_ablation_with_bytes.py --input benchmarks/results/ablation_results_reviewed.csv
+    python benchmarks/plot_ablation_with_bytes.py --input benchmarks/results/ablation_results.csv --output benchmarks/plots
 
 Plots summarize measured values, including total bytes saved per run.
 These plots do not validate acquisition/drop accounting.
@@ -15,6 +15,10 @@ import pandas as pd
 import matplotlib
 matplotlib.use('Agg')  # Compatible with headless Raspberry Pi sessions.
 import matplotlib.pyplot as plt
+
+HERE = Path(__file__).resolve().parent
+RESULTS_DIR = HERE / 'results'
+PLOTS_DIR = HERE / 'plots'
 
 METRICS = [
     ('total_bytes_saved', 'Total data saved per run (bytes)', 'bytes', 'context'),
@@ -115,16 +119,16 @@ def heatmap(df, key, title, units, output_path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--input', type=Path, help='Ablation CSV path (auto-detect by default)')
-    parser.add_argument('--output', type=Path, default=Path('ablation_plots'))
+    parser.add_argument('--output', type=Path, default=PLOTS_DIR)
     parser.add_argument('--include-unverified', action='store_true',
                         help='Also include verify_frame_count runs, but not failed/unsafe runs')
     args = parser.parse_args()
     if args.input:
         infile = args.input
     else:
-        infile = next((p for p in [Path('ablation_results_reviewed.csv'), Path('ablation_results.csv')] if p.is_file()), None)
+        infile = next((p for p in [RESULTS_DIR / 'ablation_results_reviewed.csv', RESULTS_DIR / 'ablation_results.csv'] if p.is_file()), None)
         if infile is None:
-            parser.error('No results CSV found. Pass --input PATH (paths are relative to current working directory).')
+            parser.error(f'No results CSV found in {RESULTS_DIR}. Pass --input PATH.')
     args.output.mkdir(parents=True, exist_ok=True)
     df = load_results(infile, args.include_unverified)
     print(f'Reading {len(df)} eligible runs from {infile}')
