@@ -1,15 +1,18 @@
+r"""Basler Pylon helpers for exposure, gain, and camera availability."""
 
 from pypylon import pylon
 
 import logging
 logger = logging.getLogger(__name__)
-def set_exposure(camera, exposure_time):
-    """
-    Sets exposure time (in microseconds) on the camera.
 
-    Parameters:
-        camera: an opened pylon.InstantCamera object
-        exposure_time: float or str('auto'), exposure time in microseconds or exposure mode
+
+def set_exposure(camera, exposure_time):
+    r"""Set the exposure time on a Basler camera.
+
+    Args:
+        camera: An open ``pypylon`` ``InstantCamera`` object.
+        exposure_time (float | str): Exposure time in microseconds, or
+            ``"auto"`` to enable continuous auto exposure.
     """
     if isinstance(exposure_time, str) and exposure_time.lower()=='auto':
         #camera.ExposureAuto.SetValue(mode)
@@ -20,12 +23,12 @@ def set_exposure(camera, exposure_time):
 
 
 def set_gain(camera, gain):
-    """
-    Sets gain (in dB) on the camera.
+    r"""Set the gain on a Basler camera.
 
-    Parameters:
-        camera: an opened pylon.InstantCamera object
-        gain_db: float or str('auto'), gain in dB
+    Args:
+        camera: An open ``pypylon`` ``InstantCamera`` object.
+        gain (float | str): Gain in dB, or ``"auto"`` to enable continuous
+            auto gain.
     """
     if isinstance(gain, str) and gain.lower()=='auto':
         set_gain_auto(camera)
@@ -37,20 +40,22 @@ def set_gain(camera, gain):
 
 
 def set_exposure_and_gain(camera, exposure_time_us, gain_db):
-    """
-    Sets exposure time (in microseconds) and gain (in dB) on the camera.
+    r"""Set both exposure time and gain on a Basler camera.
 
-    Parameters:
-        camera: an opened pylon.InstantCamera object
-        exposure_time_us: float, exposure time in microseconds
-        gain_db: float, gain in dB
+    Args:
+        camera: An open ``pypylon`` ``InstantCamera`` object.
+        exposure_time_us (float): Exposure time in microseconds.
+        gain_db (float): Gain in dB.
     """
     set_exposure(camera, exposure_time_us)
     set_gain(camera, gain_db)
-    
+
+
 def is_any_basler_camera_connected() -> bool:
-    """
-    Returns True if at least one Basler camera is detected.
+    r"""Return whether at least one Basler camera is detected.
+
+    Returns:
+        bool: ``True`` if the Pylon transport layer reports a device.
     """
     try:
         tl_factory = pylon.TlFactory.GetInstance()
@@ -61,22 +66,27 @@ def is_any_basler_camera_connected() -> bool:
         print(f"Error accessing pylon: {e}")
         return False
 
+
 def check_camera_availability():
-    """Check if camera is available before starting"""
+    r"""Check that a Basler camera exists and can be opened.
+
+    Returns:
+        bool: ``True`` if the first camera opens and closes correctly.
+    """
     try:
         from pypylon import pylon
-        
+
         # Initialize Pylon
         pylon.PylonInitialize()
-        
+
         # Get factory and devices
         tl_factory = pylon.TlFactory.GetInstance()
         devices = tl_factory.EnumerateDevices()
-        
+
         if len(devices) == 0:
             logger.error("No Basler cameras found")
             return False
-        
+
         # Try to open first camera
         camera = pylon.InstantCamera(tl_factory.CreateDevice(devices[0]))
         try:
@@ -87,7 +97,7 @@ def check_camera_availability():
         except pylon.RuntimeException as e:
             if "exclusively opened" in str(e):
                 logger.error("Camera is already in use by another application")
-                
+
                 # Try to find which process is using it
                 try:
                     import subprocess
@@ -95,11 +105,11 @@ def check_camera_availability():
                     logger.info(f"Processes using camera:\n{result.stdout}")
                 except:
                     pass
-                
+
                 return False
             else:
                 raise e
-                
+
     except Exception as e:
         logger.error(f"basler Camera check failed: {e}")
         return False
@@ -109,25 +119,33 @@ def check_camera_availability():
         except:
             pass
 
-    
+
 def set_exposure_auto(camera, mode='Continuous'):
-    """
-    Set the exposure auto mode.
-    mode: 'Off' (manual), 'Once' (auto once then stop), 'Continuous'
+    r"""Set the auto-exposure mode on a Basler camera.
+
+    Args:
+        camera: An open ``pypylon`` ``InstantCamera`` object.
+        mode (str, optional): Pylon auto exposure mode: ``"Off"``,
+            ``"Once"``, or ``"Continuous"``. Default: ``"Continuous"``.
     """
     # The "ExposureAuto" node is an enumeration.
     # Valid values are typically "Off", "Once", "Continuous".
     camera.ExposureAuto.SetValue(mode)
     print(f"ExposureAuto set to {camera.ExposureAuto.GetValue()}")
 
+
 def set_gain_auto(camera, mode='Continuous'):
-    """
-    Set the gain auto mode.
-    mode: 'Off' (manual), 'Once', 'Continuous'
+    r"""Set the auto-gain mode on a Basler camera.
+
+    Args:
+        camera: An open ``pypylon`` ``InstantCamera`` object.
+        mode (str, optional): Pylon auto gain mode: ``"Off"``, ``"Once"``,
+            or ``"Continuous"``. Default: ``"Continuous"``.
     """
     camera.GainAuto.SetValue(mode)
     print(f"GainAuto set to {camera.GainAuto.GetValue()}")
-    
+
+
 if __name__ == "__main__":
     # Initialize the pylon runtime
     pylon.PylonInitialize()
@@ -164,7 +182,3 @@ if __name__ == "__main__":
     finally:
         # Shut down the pylon runtime
         pylon.PylonTerminate()
-
-
-
-    

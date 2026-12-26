@@ -241,13 +241,13 @@ Each recording session creates a timestamped directory under `data/`:
 data/YYYY-MM-DD_HH-MM-SS/
 ├── frame_m/             # Monochrome frames (<synced_ts_ns>.jpg or .npy)
 ├── frame_t/             # Thermal LWIR frames (<ts_ns>.jpg or .npy)
-├── imu.csv              # ts,ax,ay,az,gx,gy,gz
-├── mag.csv              # ts,mx_uT,my_uT,mz_uT (µT, FUSE ROM sensitivity corrected)
-├── bmp.csv              # ts,temp,pressure
-├── gps.csv              # ts,latitude,longitude,altitude,altitude_units,num_sats,gps_qual,horizontal_dil,rx_ts (ts = NMEA UTC fix time; rx_ts = receive time)
-├── board.csv            # ts,temp,cpu_util (Raspberry Pi 5 SoC °C & CPU %)
-├── camera.csv           # cam_id,ts,delta,is_outlier (0=Basler, 1=LWIR)
-├── jitter.csv           # ts,sensor_type,latency (time from sample time to end of read: FIFO dwell + SPI transfer)
+├── imu.csv              # ts_ns,ax,ay,az,gx,gy,gz
+├── mag.csv              # ts_ns,mx_uT,my_uT,mz_uT (µT, FUSE ROM sensitivity corrected)
+├── bmp.csv              # ts_ns,temp,pressure
+├── gps.csv              # ts_ns,latitude,longitude,altitude,altitude_units,num_sats,gps_qual,horizontal_dil,rx_ts_ns (ts_ns = NMEA UTC fix time; rx_ts_ns = receive time)
+├── board.csv            # ts_ns,temp,cpu_util (Raspberry Pi 5 SoC °C & CPU %)
+├── camera.csv           # cam_id,ts_ns,delta,is_outlier (0=Basler, 1=LWIR)
+├── jitter.csv           # ts_ns,sensor_type,latency (latency = time from sample time to end of read: FIFO dwell + SPI transfer)
 └── record_summary.json  # Post-processed session metadata, FPS, thermal & clock-delta stats
 ```
 
@@ -274,6 +274,20 @@ python3 run_ablation_reviewed_with_bytes.py
 # Generate high-DPI heatmaps and aggregated summary statistics
 python3 plot_ablation_with_bytes.py --input ablation_results_reviewed.csv --output ablation_plots
 ```
+
+---
+
+## Documentation
+
+The API reference is built with Sphinx and the Napoleon extension. The
+docstrings use the Google style.
+
+```bash
+pip install -e ".[docs]"
+sphinx-build -b html docs docs/_build/html
+```
+
+Open `docs/_build/html/index.html` in a browser to view the API reference.
 
 ---
 

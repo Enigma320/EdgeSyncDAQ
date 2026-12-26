@@ -1,3 +1,9 @@
+r"""Cross-process file locking and atomic JSON helpers.
+
+These helpers protect the state files that the Streamlit UI and the
+background daemon read and write.
+"""
+
 import fcntl
 import os
 import tempfile
@@ -15,13 +21,20 @@ __all__ = [
     "write_json_file",
 ]
 
+
 @contextmanager
 def file_lock(filepath):
-    """
-    Cross-process lock using a sidecar lock file.
+    r"""Take an exclusive cross-process lock for a file.
 
-    The data file itself is never opened for locking, which avoids changing
-    its metadata while it is being read.
+    The lock uses a sidecar ``<filepath>.lock`` file. The data file itself is
+    never opened for locking, so its metadata does not change while a reader
+    reads it.
+
+    Args:
+        filepath (str | os.PathLike): Path of the protected data file.
+
+    Yields:
+        None: The lock is held while the context is active.
     """
     filepath = Path(filepath)
     filepath.parent.mkdir(parents=True, exist_ok=True)
@@ -39,15 +52,24 @@ def file_lock(filepath):
             finally:
                 os.close(fd)
 
-            
+
 def atomic_write(filename, data):
-    """Write data to file atomically."""
+    r"""Write text to a file atomically.
+
+    The function writes a temporary file in the same folder, then renames it
+    over the target. A reader sees either the old file or the new file, not
+    a partial file.
+
+    Args:
+        filename (str | os.PathLike): Target file path.
+        data (str): Text to write.
+    """
     dir_name = os.path.dirname(filename) or '.'
     # Create a temp file in the same directory (so os.rename is atomic)
     with tempfile.NamedTemporaryFile(mode='w', dir=dir_name, delete=False) as tmp_file:
         tmp_file.write(data)
         temp_name = tmp_file.name
-    
+
     # os.rename is strictly atomic on POSIX systems (Linux/Raspberry Pi)
     os.rename(temp_name, filename)
 
@@ -83,9 +105,19 @@ def atomic_write(filename, data):
 #                 os.unlink(temp_name)
 #             except OSError:
 #                 pass
-    
+
+
 def read_json_file(filepath, default=None):
-    """Safely read a JSON file with the same cross-process locking"""
+    r"""Read a JSON file under the cross-process file lock.
+
+    Args:
+        filepath (str | os.PathLike): Path of the JSON file.
+        default: Value to return when the file is missing, empty, or not
+            valid JSON. Default: ``None``.
+
+    Returns:
+        The parsed JSON value, or ``default``.
+    """
     filepath = Path(filepath)
     if not filepath.exists():
         print(f"⚠️ JS file not found {filepath}")
@@ -105,7 +137,7 @@ def read_json_file(filepath, default=None):
         print(f"⚠️ Unexpected error reading JSON file {filepath}: {e}")
         return default
 
-    
+
 # def write_json_file(filepath, data):
 #     """Safely write a JSON file atomically."""
 #     try:
@@ -116,7 +148,15 @@ def read_json_file(filepath, default=None):
 #         print(f"❌ Failed to write {filepath}: {e}")
 
 def write_json_file(filepath, data):
-    """Serialize and atomically write JSON. Returns True on success."""
+    r"""Serialize an object to JSON and write it atomically.
+
+    Args:
+        filepath (str | os.PathLike): Target file path.
+        data: JSON-serializable object.
+
+    Returns:
+        bool: ``True`` if the write succeeded, else ``False``.
+    """
     filepath = Path(filepath)
 
     try:

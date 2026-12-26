@@ -15,6 +15,9 @@ logs/
 codebase.txt
 .freebuff/
 
+# Docs build output
+docs/_build/
+
 # OS
 .DS_Store
 Thumbs.db

@@ -1,3 +1,5 @@
+r"""Raspberry Pi board telemetry: SoC temperature and CPU utilization."""
+
 import time
 import logging
 import psutil
@@ -6,13 +8,22 @@ from ...utils.common import TimeKeeper
 
 logger = logging.getLogger(__name__)
 
+
 # ---------------------------
 # Board Handler
 # ---------------------------
 class BoardHandler:
-    """
-    Handles monitoring of Raspberry Pi system metrics:
-    CPU utilization and board temperature.
+    r"""Read Raspberry Pi system metrics.
+
+    The handler reads the SoC temperature from the Linux thermal sysfs file
+    and the CPU utilization from ``psutil``. All timestamps use the
+    :class:`~EdgeSyncDAQ.utils.common.TimeKeeper` session clock.
+
+    Example:
+        >>> board = BoardHandler()
+        >>> ts, temp_c = board.read_board_temperature()
+        >>> ts, cpu_percent = board.read_cpu_usage()
+        >>> board.close()
     """
     def __init__(self):
         # Initialize psutil baseline for CPU monitoring
@@ -21,9 +32,12 @@ class BoardHandler:
         logger.info("[BoardHandler] Initialized. Monitoring CPU and Board Temperature.")
 
     def read_board_temperature(self):
-        """
-        Reads the Raspberry Pi CPU board temperature from the thermal zone sysfs.
-        Returns: (timestamp, temp_celsius) or (timestamp, None) on error.
+        r"""Read the Raspberry Pi SoC temperature.
+
+        Returns:
+            tuple[float, float | None]: ``(timestamp, temp_celsius)``, where
+            ``timestamp`` is the session time in seconds and
+            ``temp_celsius`` is ``None`` on a read error.
         """
         try:
             with open("/sys/class/thermal/thermal_zone0/temp", "r") as f:
@@ -41,9 +55,12 @@ class BoardHandler:
             return (ts, None)
 
     def read_cpu_usage(self):
-        """
-        Reads the overall system CPU utilization percentage.
-        Returns: (timestamp, cpu_percent) or (timestamp, None) on error.
+        r"""Read the overall CPU utilization percentage.
+
+        Returns:
+            tuple[float, float | None]: ``(timestamp, cpu_percent)``, where
+            ``timestamp`` is the session time in seconds and
+            ``cpu_percent`` is ``None`` on a read error.
         """
         try:
             # interval=None makes it non-blocking, comparing to last call
@@ -56,5 +73,9 @@ class BoardHandler:
             return (ts, None)
 
     def close(self):
-        """Cleanup resources (nothing to close for sysfs/psutil, but good practice)."""
+        r"""Log that the handler is closed.
+
+        The sysfs and ``psutil`` interfaces hold no open resources. This
+        method exists for a common handler lifecycle.
+        """
         logger.info("[BoardHandler] Closed.")

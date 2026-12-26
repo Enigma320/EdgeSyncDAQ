@@ -30,6 +30,15 @@ all = [
     "seaborn==0.13.2",
     "linuxpy==0.13.0",
 ]
+test = [
+    "pytest==8.3.5",
+]
+docs = [
+    "sphinx==7.1.2",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
 
 [build-system]
 requires = ["setuptools>=61"]

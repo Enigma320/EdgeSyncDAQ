@@ -1,3 +1,5 @@
+r"""Native linuxpy V4L2 LWIR camera handler with kernel timestamps."""
+
 import time
 import logging
 import cv2
@@ -11,19 +13,50 @@ logger = logging.getLogger(__name__)
 
 
 class LwirCameraHandler:
-    """
-    LWIR/V4L2 camera handler using the V4L2 buffer timestamp.
+    r"""LWIR/V4L2 camera handler using the V4L2 buffer timestamp.
 
     Important:
         V4L2 timestamps are not necessarily Unix timestamps.
-        When the driver reports CLOCK_MONOTONIC, we convert that
+        When the driver reports CLOCK_MONOTONIC, the handler converts that
         monotonic timestamp into the Unix epoch using a one-time
         clock-domain offset.
+
+    The kernel capture timestamp is already in the session epoch clock. The
+    handler never adds the delivery-latency filter to frame timestamps.
+
+    Args:
+        max_fps_limit (float | None, optional): Maximum capture rate.
+            ``None`` means free-run. Default: ``None``.
+        offset_avg_size (int, optional): Window size of the delivery latency
+            filter. Default: ``200``.
+        calibration_frames (int, optional): Number of frames used to measure
+            delivery latency at open. Default: ``10``.
+        use_outlier_rejection (bool, optional): Enable outlier rejection in
+            the latency filter. Default: ``True``.
+        camera_index (int, optional): V4L2 device number. Default: ``0``.
+
+    Attributes:
+        camera (linuxpy.video.device.Device): Open V4L2 device.
+        capture (linuxpy.video.device.VideoCapture): Frame iterator.
+        offset_avg (MovingAverageWithOutlierRejection): Delivery latency
+            filter in nanoseconds.
+        last_timestamp_ns (int | None): Last frame capture time in Unix
+            epoch nanoseconds.
+
+    Example:
+        >>> cam = LwirCameraHandler(camera_index=0, calibration_frames=2)
+        >>> ok, image = cam.read()
+        >>> cam.close()
     """
 
     V4L2_TIMESTAMP_MONOTONIC = 0x2000
     V4L2_TSTAMP_SRC_MASK = 0x70000
     V4L2_TSTAMP_SRC_SOE = 0x10000
+
+    # The V4L2 buffer timestamp is already the kernel capture time in epoch
+    # nanoseconds. Do not add the delivery-latency filter to it.
+    timestamps_pre_synced = True
+    arrival_time_stamping = False
 
     def __init__(
         self,
@@ -36,6 +69,8 @@ class LwirCameraHandler:
         self.camera_index = camera_index
         self.fps_limit = max_fps_limit
 
+        # Delivery-latency filter (userspace read time minus kernel capture
+        # time). It is used for jitter.csv only, never added to timestamps.
         self.offset_avg = MovingAverageWithOutlierRejection(
             size=offset_avg_size,
             use_outlier_rejection=use_outlier_rejection,
@@ -79,25 +114,55 @@ class LwirCameraHandler:
     # Timestamp handling
     # ------------------------------------------------------------------
 
+    @property
+    def timestamp_domain(self):
+        r"""Name of the timestamp domain.
+
+        Returns:
+            str: Always ``"v4l2_epoch"``.
+        """
+        return "v4l2_epoch"
+
+    @property
+    def timestamp_source(self):
+        r"""Describe the timestamp source.
+
+        Returns:
+            str: Always ``"v4l2_capture_timestamp"``.
+        """
+        return "v4l2_capture_timestamp"
+
     @staticmethod
     def _timeval_to_ns(timestamp):
-        """
-        Convert V4L2 timeval-like object into nanoseconds.
+        r"""Convert a V4L2 timeval-like object into nanoseconds.
 
-        linuxpy exposes the native v4l2_buffer timestamp through
-        frame.buff.timestamp.
+        ``linuxpy`` exposes the native ``v4l2_buffer`` timestamp through
+        ``frame.buff.timestamp``.
+
+        Args:
+            timestamp: Object with ``tv_sec`` and ``tv_usec`` attributes.
+
+        Returns:
+            int: Time value in nanoseconds.
         """
         return int(timestamp.tv_sec) * 1_000_000_000 + int(timestamp.tv_usec) * 1_000
 
     def _v4l2_timestamp_to_epoch_ns(self, frame):
-        """
-        Convert the V4L2 buffer timestamp to Unix epoch nanoseconds.
+        r"""Convert a V4L2 buffer timestamp to Unix epoch nanoseconds.
 
-        For CLOCK_MONOTONIC:
+        For ``CLOCK_MONOTONIC``::
+
             epoch_ns = v4l2_monotonic_ns + anchored_epoch_ns - monotonic_ns
 
-        The clock-domain offset is sampled once from TimeKeeper, so an NTP
-        step during the recording cannot move the frame timestamps.
+        The clock-domain offset is sampled once from :class:`TimeKeeper`, so
+        an NTP step during the recording cannot move the frame timestamps.
+
+        Args:
+            frame: V4L2 buffer frame with ``frame.buff.timestamp`` and
+                ``frame.buff.flags``.
+
+        Returns:
+            int: Capture time in Unix epoch nanoseconds.
         """
         buff = frame.buff
         raw_ts = self._timeval_to_ns(buff.timestamp)
@@ -119,12 +184,13 @@ class LwirCameraHandler:
         return raw_ts
 
     def read(self):
-        """
-        Return:
-            (True, image)
+        r"""Read one V4L2 frame and convert it to NumPy.
 
-        Timestamp for the returned image is available through:
-            self.last_timestamp_ns
+        Returns:
+            tuple[bool, numpy.ndarray | None]: ``(True, image)`` on success.
+            ``(False, None)`` when no frame is available or acquisition
+            fails. The timestamp for the returned image is stored in
+            :attr:`last_timestamp_ns`.
         """
         try:
             frame = next(self.capture)
@@ -150,11 +216,21 @@ class LwirCameraHandler:
     # ------------------------------------------------------------------
 
     def _frame_to_numpy(self, frame):
-        """
-        Convert the V4L2 frame into the NumPy representation expected
-        by the rest of the application.
+        r"""Convert a V4L2 frame to the NumPy form used by the app.
 
-        The exact conversion depends on the negotiated pixel format.
+        The conversion depends on the negotiated pixel format. It supports
+        MJPEG, YUYV, 8-bit grayscale, 16-bit grayscale, and big-endian
+        16-bit grayscale.
+
+        Args:
+            frame: V4L2 frame with a ``data`` buffer.
+
+        Returns:
+            numpy.ndarray: Decoded image array.
+
+        Raises:
+            RuntimeError: If the pixel format is unsupported or an MJPEG
+                frame cannot be decoded.
         """
 
         width = self._width
@@ -225,6 +301,14 @@ class LwirCameraHandler:
     # ------------------------------------------------------------------
 
     def calibrate_offset(self, n=10):
+        r"""Measure the delivery latency of frames at open.
+
+        The measured delta is userspace read time minus kernel capture time.
+        It is used for ``jitter.csv`` only.
+
+        Args:
+            n (int, optional): Number of frames to measure. Default: ``10``.
+        """
         logger.info(
             "[thermalCamera] Calibrating V4L2 timestamp offset "
             "using %d frames...",
@@ -278,13 +362,24 @@ class LwirCameraHandler:
     # ------------------------------------------------------------------
 
     def get_synced_ts(self, cam_ns):
-        return (cam_ns + self.offset_avg.mean_ns()) / 1e9
+        r"""Convert a capture timestamp to session seconds.
+
+        Args:
+            cam_ns (int): Kernel capture time in Unix epoch nanoseconds.
+
+        Returns:
+            float: Session time in seconds.
+        """
+        # cam_ns is already in the session epoch clock. offset_avg holds the
+        # delivery latency only, so it must not be added here.
+        return cam_ns / 1e9
 
     # ------------------------------------------------------------------
     # Cleanup
     # ------------------------------------------------------------------
 
     def close(self):
+        r"""Stop the V4L2 capture and close the device."""
         try:
             self.capture.__exit__(None, None, None)
         except Exception:

@@ -1,0 +1,117 @@
+"""Unit tests for the daemon PID handling in collector_daemon.py.
+
+No process or hardware is started. A small state manager stand-in keeps the
+PID and state in memory.
+"""
+
+import importlib
+import sys
+from unittest import mock
+
+import pytest
+
+
+class FakeStateManager:
+    """In-memory stand-in for StateManager."""
+
+    def __init__(self):
+        self.pid = None
+        self.state = {"status": "idle"}
+        self.config = None
+        self.history = []
+
+    def save_pid(self, pid):
+        self.pid = pid
+
+    def load_pid(self):
+        return self.pid
+
+    def clear_pid(self):
+        self.pid = None
+
+    def save_config(self, config):
+        self.config = config
+
+    def load_config(self):
+        return self.config
+
+    def save_state(self, state_data):
+        self.state = dict(state_data)
+        return True
+
+    def load_state(self):
+        return dict(self.state)
+
+    def add_to_history(self, record):
+        self.history.append(record)
+
+
+@pytest.fixture
+def daemon_module(tmp_path, monkeypatch):
+    # The module opens collector_daemon.log in the current directory on import.
+    monkeypatch.chdir(tmp_path)
+    sys.modules.pop("collector_daemon", None)
+    module = importlib.import_module("collector_daemon")
+    yield module
+    sys.modules.pop("collector_daemon", None)
+
+
+def make_daemon(module, pid=4242):
+    state_manager = FakeStateManager()
+    state_manager.save_pid(pid)
+    daemon = object.__new__(module.PersistentCollector)
+    daemon.state_manager = state_manager
+    daemon.collector = None
+    daemon.running = False
+    daemon.pid = pid
+    daemon.config = {"duration": 5}
+    return daemon, state_manager
+
+
+def test_stop_keeps_pid_file_and_sets_idle_state(daemon_module):
+    daemon, state_manager = make_daemon(daemon_module)
+    daemon.collector = mock.Mock()
+    daemon.running = True
+
+    daemon.stop()
+
+    assert state_manager.load_pid() == 4242
+    assert state_manager.load_state()["status"] == "idle"
+
+
+def test_completion_keeps_pid_file_and_sets_completed_state(daemon_module):
+    daemon, state_manager = make_daemon(daemon_module)
+    collector = mock.Mock()
+    collector.get_diagnostics.return_value = {}
+    collector.duration = 5
+    daemon.collector = collector
+    daemon.running = True
+
+    daemon._handle_completion()
+
+    assert state_manager.load_pid() == 4242
+    assert state_manager.load_state()["status"] == "completed"
+
+
+def test_start_failure_keeps_pid_file(daemon_module):
+    daemon, state_manager = make_daemon(daemon_module)
+
+    with mock.patch.object(
+        daemon_module, "DataCollector", side_effect=RuntimeError("no camera")
+    ):
+        ok = daemon.start_with_config({"duration": 1})
+
+    assert ok is False
+    assert state_manager.load_pid() == 4242
+    assert state_manager.load_state()["status"] == "error"
+
+
+def test_signal_exit_clears_pid_file(daemon_module):
+    daemon, state_manager = make_daemon(daemon_module)
+    daemon.collector = mock.Mock()
+    daemon.running = True
+
+    with pytest.raises(SystemExit):
+        daemon._signal_handler(15, None)
+
+    assert state_manager.load_pid() is None

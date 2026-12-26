@@ -6,6 +6,7 @@ import os
 #from state_manager import StateManager
 from EdgeSyncDAQ import StateManager
 from EdgeSyncDAQ.utils.file_lock import read_json_file
+from EdgeSyncDAQ.utils.common import read_last_line_from
 from collections import deque
 from pathlib import Path
 import logging
@@ -196,15 +197,15 @@ def get_latest_imu_data(data_dir="data"):
     latest_dir = max(subdirs, key=lambda d: d.name)
     imu_file = latest_dir / "imu.csv"    
     try:
-        with open(imu_file, 'r') as f:
+        with open(imu_file, 'rb') as f:
             try:
-                # Efficiently grab ONLY the last line without loading the whole file
-                last_line = deque(f, maxlen=1)[0]
+                # Read only the tail of the file, not the whole file
+                last_line = read_last_line_from(f)
             except IndexError:
                 return None # File is empty or only has header
             
             parts = last_line.strip().split(',')
-            if len(parts) >= 7 and parts[0] != 'ts':
+            if len(parts) >= 7 and parts[0] != 'ts_ns':
                 return {
                     'timestamp': float(parts[0]),
                     'accel': {'x': float(parts[1]), 'y': float(parts[2]), 'z': float(parts[3])},
@@ -228,16 +229,16 @@ def get_latest_bmp_data(data_dir="data"):
     if not bmp_file.exists(): return None
         
     try:
-        with open(bmp_file, 'r') as f:
-            # deque with maxlen=1 efficiently grabs ONLY the last line without loading the whole file
+        with open(bmp_file, 'rb') as f:
+            # Read only the tail of the file, not the whole file
             try:
-                last_line = deque(f, maxlen=1)[0]
+                last_line = read_last_line_from(f)
             except IndexError:
                 return None # File is empty
             
             parts = last_line.strip().split(',')
             # Ensure it's valid data and not the header row
-            if len(parts) >= 3 and parts[0] != 'ts': 
+            if len(parts) >= 3 and parts[0] != 'ts_ns': 
                 return {
                     'temp': float(parts[1]),
                     'pressure': float(parts[2])
@@ -260,14 +261,14 @@ def get_latest_gps_data(data_dir="data"):
     if not gps_file.exists(): return None
         
     try:
-        with open(gps_file, 'r') as f:
+        with open(gps_file, 'rb') as f:
             try:
-                last_line = deque(f, maxlen=1)[0]
+                last_line = read_last_line_from(f)
             except IndexError:
                 return None
             
             last_line = last_line.strip().split(',')
-            if len(last_line) >= 8 and last_line[0] != 'ts':
+            if len(last_line) >= 8 and last_line[0] != 'ts_ns':
                 return {
                     'latitude': last_line[1],
                     'longitude': last_line[2],
@@ -293,14 +294,14 @@ def get_latest_mag_data(data_dir="data"):
     if not mag_file.exists(): return None
         
     try:
-        with open(mag_file, 'r') as f:
+        with open(mag_file, 'rb') as f:
             try:
-                last_line = deque(f, maxlen=1)[0]
+                last_line = read_last_line_from(f)
             except IndexError:
                 return None
             
             parts = last_line.strip().split(',')
-            if len(parts) >= 4 and parts[0] != 'ts':
+            if len(parts) >= 4 and parts[0] != 'ts_ns':
                 return {'x': parts[1], 'y': parts[2], 'z': parts[3]}
     except Exception as e:
         logger.error(f"Error reading mag.csv: {e}")
@@ -1088,7 +1089,7 @@ with tab2:
                 hovermode="x unified"
             )
 
-            st.plotly_chart(fig, width="stretch")
+            st.plotly_chart(fig, use_container_width=True)
 
         else:
             st.info("Collecting camera performance data...")
@@ -1130,7 +1131,7 @@ with tab2:
 
             st.plotly_chart(
                 fig,
-                width='stretch'
+                use_container_width=True
             )
 
 
@@ -1164,7 +1165,7 @@ with tab2:
 
             st.plotly_chart(
                 fig,
-                width='stretch'
+                use_container_width=True
             )
 
         if len(st.session_state.sensor_data_history['mag']) > 2:
@@ -1189,7 +1190,7 @@ with tab2:
 
             st.plotly_chart(
                 fig,
-                width='stretch'
+                use_container_width=True
             )
 
         st.subheader("🖥️ Raspberry Pi CPU Usage")
@@ -1216,7 +1217,7 @@ with tab2:
                 yaxis=dict(range=[0, 100])
             )
 
-            st.plotly_chart(fig, width="stretch")
+            st.plotly_chart(fig, use_container_width=True)
 
         else:
             st.info("Collecting CPU usage data...")
@@ -1242,7 +1243,7 @@ with tab2:
                 yaxis_title="Temperature (°C)"
             )
             
-            # Note: Replaced invalid width='stretch' with use_container_width=True
+            # Streamlit 1.41.1 has no width argument, so use use_container_width.
             st.plotly_chart(fig, use_container_width=True)
         else:
             st.info("Collecting board temperature data...")
@@ -1277,7 +1278,7 @@ with tab2:
                 plot_bgcolor='rgba(0,0,0,0)',
                 paper_bgcolor='rgba(0,0,0,0)'
             )
-            st.plotly_chart(fig, width='stretch')
+            st.plotly_chart(fig, use_container_width=True)
         else:
             st.info("Collecting queue data...")
 
@@ -1388,7 +1389,7 @@ with tab3:
             existing_cols = [col for col in col_order if col in df.columns]
             df = df[existing_cols]
 
-            st.dataframe(df, width='stretch', height=400)
+            st.dataframe(df, use_container_width=True, height=400)
 
             csv = df.to_csv(index=False).encode('utf-8')
             st.download_button(
@@ -1396,7 +1397,7 @@ with tab3:
                 data=csv,
                 file_name="vio_recorder_history.csv",
                 mime="text/csv",
-                width='stretch'
+                use_container_width=True
             )
     else:
         st.info("📭 No recording history available yet. Complete a recording to see it here.")

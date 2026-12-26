@@ -1,3 +1,5 @@
+r"""Serial UART NMEA reader for the U-blox NEO-M8N GPS receiver."""
+
 # ---------------------------
 import serial
 import pynmea2 # Library for parsing NMEA sentences
@@ -20,9 +22,37 @@ GPS_NMEA_LATENCY_OFFSET_S = 0.0
 GPS_MAX_CLOCK_SKEW_S = 5.0
 # Max time to wait for the RMC sentence that carries the UTC date of a GGA epoch.
 GPS_RMC_WAIT_S = 0.15
+
+
 # ---------------------------
 # GPS Handler
+# ---------------------------
 class GPSHandler:
+    r"""Read and parse NMEA GGA fixes from a serial GPS receiver.
+
+    The handler reads NMEA sentences from the UART. For each GGA sentence it
+    returns the position data, the receive time on the session clock, and
+    the NMEA UTC fix time. The fix time is used only when it agrees with
+    the Pi clock within :data:`GPS_MAX_CLOCK_SKEW_S`.
+
+    Args:
+        port (str, optional): Serial device path. Default:
+            ``"/dev/ttyAMA0"``.
+        baudrate (int, optional): Serial baud rate. Default: ``9600``.
+        timeout (float, optional): Serial read timeout in seconds.
+            Default: ``1.0``.
+        nmea_latency_offset_s (float, optional): Fixed latency added to the
+            NMEA UTC fix time in seconds. Default: ``0.0``.
+
+    Attributes:
+        serial_conn: Open ``pyserial`` connection, or ``None``.
+        _pending_data (dict | None): Parsed fix kept for the next read.
+
+    Example:
+        >>> gps = GPSHandler(port="/dev/ttyAMA0")
+        >>> data = gps.read_gps_data()
+        >>> gps.close()
+    """
     def __init__(self, port=GPS_SERIAL_PORT, baudrate=GPS_BAUDRATE, timeout=GPS_TIMEOUT,
                  nmea_latency_offset_s=GPS_NMEA_LATENCY_OFFSET_S):
         self.port = port
@@ -37,7 +67,11 @@ class GPSHandler:
         self._init_serial()
 
     def _init_serial(self):
-        """Initialize the serial connection to the GPS module."""
+        r"""Open the serial connection to the GPS module.
+
+        If the port cannot be opened, ``self.serial_conn`` is set to
+        ``None`` and the error is logged.
+        """
         try:
             # Open serial port
             self.serial_conn = serial.Serial(
@@ -57,7 +91,15 @@ class GPSHandler:
 
     @staticmethod
     def _parse_line(line_bytes):
-        """Parse one NMEA line. Returns a pynmea2 sentence or None."""
+        r"""Parse one NMEA line.
+
+        Args:
+            line_bytes (bytes): One line from the serial port.
+
+        Returns:
+            pynmea2.NMEASentence | None: Parsed sentence, or ``None`` when
+            the line is not valid NMEA.
+        """
         line_str = line_bytes.decode('ascii', errors='replace').strip()
         if not line_str.startswith('$'):
             return None
@@ -67,10 +109,20 @@ class GPSHandler:
             return None
 
     def _fix_utc_timestamp(self, gga, rx_timestamp):
-        """
-        Convert the GGA UTC time and the last RMC date to Unix time (seconds).
-        Adds the fixed latency offset. Returns None if the date is unknown or
-        disagrees with the Pi clock.
+        r"""Convert a GGA time and the last RMC date to Unix time.
+
+        The method adds :attr:`nmea_latency_offset_s` to the fix time. It
+        returns ``None`` when the date is unknown or when the fix time
+        differs from the Pi receive time by more than
+        :data:`GPS_MAX_CLOCK_SKEW_S`.
+
+        Args:
+            gga (pynmea2.GGA): GGA sentence with a UTC time.
+            rx_timestamp (float): Receive time on the session clock in
+                seconds.
+
+        Returns:
+            float | None: Unix fix time in seconds, or ``None``.
         """
         utc_time = getattr(gga, 'timestamp', None)
         if utc_time is None or self._last_utc_date is None:
@@ -94,10 +146,18 @@ class GPSHandler:
         return utc_ts
 
     def read_gps_data(self):
-        """
-        Reads and parses NMEA sentences from the serial port.
-        Returns a dictionary with the GGA fields, the receive time (Pi clock)
-        and the NMEA UTC fix time (+ fixed latency offset), or None.
+        r"""Read and parse NMEA sentences until one GGA fix is found.
+
+        Non-GGA sentences do not leave stale data in the UART buffer. The
+        method waits briefly for the RMC sentence that carries the UTC date
+        after it sees a GGA sentence.
+
+        Returns:
+            dict | None: Fix data with keys ``latitude``, ``longitude``,
+            ``altitude``, ``altitude_units``, ``num_sats``, ``gps_qual``,
+            ``horizontal_dil``, ``sys_timestamp`` (receive time in seconds)
+            and ``utc_timestamp`` (NMEA UTC fix time in seconds or ``None``).
+            Returns ``None`` when no valid fix is parsed.
         """
         if self._pending_data is not None:
             data = self._pending_data
@@ -174,9 +234,20 @@ class GPSHandler:
         return None # Return None if no valid data was parsed
 
     def has_lock(self, max_wait=5.0, stop_event=None):
-        """Check if GPS has a valid fix by reading until a GGA sentence is parsed or timeout.
-        The parsed sentence is kept for the next read_gps_data() call.
-        Returns False early when stop_event is set.
+        r"""Check for a valid GPS fix.
+
+        The method reads sentences until it parses a GGA fix or the timeout
+        expires. The parsed fix is kept for the next
+        :meth:`read_gps_data` call.
+
+        Args:
+            max_wait (float, optional): Maximum wait in seconds.
+                Default: ``5.0``.
+            stop_event (threading.Event, optional): When set, the wait ends
+                early and the method returns ``False``. Default: ``None``.
+
+        Returns:
+            bool: ``True`` when a fix with ``gps_qual > 0`` is found.
         """
         deadline = time.monotonic() + max_wait
         while time.monotonic() < deadline:
@@ -192,7 +263,7 @@ class GPSHandler:
         return False
 
     def close(self):
-        """Close the serial connection."""
+        r"""Close the serial connection when it is open."""
         if self.serial_conn and self.serial_conn.is_open:
             self.serial_conn.close()
             logger.info("[GPSHandler] GPS serial connection closed.")

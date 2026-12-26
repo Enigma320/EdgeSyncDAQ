@@ -65,7 +65,7 @@ def _parse_imu_columns(headers):
         "gz": find_column(headers, ["gz", "gyroz", "gyroscopez"]),
         "time": find_column(
             headers,
-            ["time", "timestamp", "ts", "timestampns"]
+            ["time", "timestamp", "ts", "tsns", "timestampns"]
         )
     }
 

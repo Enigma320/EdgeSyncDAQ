@@ -1,0 +1,38 @@
+"""Shared setup for the unit tests.
+
+Some modules of EdgeSyncDAQ import hardware libraries. These libraries do not
+exist on a development PC, but the logic under test does not call them. This
+file adds a small stand-in module for each missing library, so the tests can
+run on a PC. On the Raspberry Pi the real libraries are used.
+"""
+
+import importlib
+import sys
+import types
+
+
+def _install_stub(name):
+    """Add an empty module called ``name`` if the real one is not available."""
+    try:
+        importlib.import_module(name)
+        return
+    except Exception:
+        pass
+    module = types.ModuleType(name)
+    module.__doc__ = f"Stand-in for the missing package {name!r} during tests."
+    sys.modules[name] = module
+
+
+for _name in ("cv2", "spidev", "serial", "pynmea2"):
+    _install_stub(_name)
+
+# "from pypylon import pylon" needs a module attribute, not only a module name.
+if "pypylon" not in sys.modules:
+    try:
+        importlib.import_module("pypylon")
+    except Exception:
+        _pypylon = types.ModuleType("pypylon")
+        _pylon = types.ModuleType("pypylon.pylon")
+        _pypylon.pylon = _pylon
+        sys.modules["pypylon"] = _pypylon
+        sys.modules["pypylon.pylon"] = _pylon

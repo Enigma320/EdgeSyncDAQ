@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Emergency release of a locked Basler camera.
+r"""Emergency release of a locked Basler camera.
 
 Only kills processes that belong to the recorder (daemon, CLI, Streamlit UI).
 It does not kill unrelated Python processes.
@@ -17,7 +17,11 @@ RECORDER_PATTERNS = (
 
 
 def _kill_matching(pattern):
-    """Kill processes whose command line matches pattern."""
+    r"""Kill processes whose command line matches a pattern.
+
+    Args:
+        pattern (str): Pattern passed to ``pgrep``/``pkill -f``.
+    """
     try:
         result = subprocess.run(
             ["sudo", "pkill", "-9", "-f", pattern],
@@ -31,6 +35,13 @@ def _kill_matching(pattern):
 
 
 def force_release_camera():
+    r"""Kill recorder processes and reset the Basler USB device.
+
+    This helper is for recovery on the Raspberry Pi. It kills only the
+    recorder processes listed in :data:`RECORDER_PATTERNS`, resets the USB
+    device, clears shared memory files, and waits for the device to come
+    back.
+    """
     print("Force releasing Basler camera...")
 
     # Kill only recorder processes (not all Python processes).
@@ -52,6 +63,11 @@ def force_release_camera():
 
 
 def test_camera():
+    r"""Open and close the first Basler camera to check availability.
+
+    Returns:
+        bool: ``True`` if a camera opens, else ``False``.
+    """
     try:
         from pypylon import pylon
         tl = pylon.TlFactory.GetInstance()

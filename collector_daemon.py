@@ -39,6 +39,8 @@ class PersistentCollector:
         """Handle shutdown signals"""
         logger.info(f"Received signal {signum}, shutting down...")
         self.stop()
+        # The process exits now, so the PID file must go too.
+        self.state_manager.clear_pid()
         sys.exit(0)
     
     def start_with_config(self, config):
@@ -65,14 +67,12 @@ class PersistentCollector:
                 error_msg = "Failed to start collector "
                 logger.error(error_msg)
                 self._update_state({"status": "error", "errors": [error_msg]})
-                self.state_manager.clear_pid()
                 return False
 
         except Exception as e:
             error_msg = f"Exception starting collector: {str(e)}"
             logger.exception(error_msg)
             self._update_state({"status": "error", "errors": [error_msg]})
-            self.state_manager.clear_pid()
             return False
     
     def stop(self):
@@ -87,9 +87,10 @@ class PersistentCollector:
             except Exception as e:
                 logger.exception(f"Error stopping collector: {e}")
         
-        # Update state and cleanup
+        # Update state only. The daemon process may stay alive for the next
+        # recording, so the PID file is not removed here. It is removed when
+        # the process exits.
         self._update_state({"status": "idle"})
-        self.state_manager.clear_pid()
     
     def _update_state_loop(self):
         """Continuously update state while running"""
@@ -190,7 +191,7 @@ class PersistentCollector:
 
                     # Other diagnostics
                     "start_board_temperature_c": diagnostics.get('start_board_temperature_c', 0.0),
-                    "errors": list(diagnostics.get('errors', [])[-10:]) if diagnostics.get('errors') else [],
+                    "errors": list(diagnostics.get('errors', []))[-10:] if diagnostics.get('errors') else [],
                     "thread_status": diagnostics.get('thread_status', {}),
                     "delta_m_outliers_count": diagnostics.get('delta_m_outliers_count', 0),
                     "delta_t_outliers_count": diagnostics.get('delta_t_outliers_count', 0)
@@ -298,7 +299,8 @@ class PersistentCollector:
             self.state_manager.add_to_history(run_record)
         
         self.running = False
-        self.state_manager.clear_pid()
+        # Keep the PID file: the daemon process is still alive and waits for
+        # the next start command. Recording state is in collector_state.json.
         logger.info("Completion handling finished")
     
     def _process_commands(self):
@@ -354,7 +356,8 @@ def main():
         if check_existing_instance(state_manager):
             print("Collector already running")
             return
-            
+
+        collector = None
         try:
             with open(args.config, 'r') as f:
                 config = json.load(f)
@@ -367,6 +370,10 @@ def main():
                 print("Failed to start collector")
         except Exception as e:
             print(f"Error starting collector: {e}")
+        finally:
+            # One-shot mode: this process exits after the session.
+            if collector is not None:
+                state_manager.clear_pid()
         return
     
     # Check if already running
@@ -380,27 +387,31 @@ def main():
     print("Waiting for commands...")
 
     # Main daemon loop
-    while True:
-        try:
-            commands = state_manager.get_pending_commands()
-            for cmd in commands:
-                if cmd['type'] == 'start':
-                    print("Starting collector from daemon")
-                    collector = PersistentCollector()
-                    collector.start_with_config(cmd['params'])
-                    break
-                elif cmd['type'] == 'stop':
-                    print("Stop command received but no collector running")
-                    
-            time.sleep(1)
-        except KeyboardInterrupt:
-            print("Daemon shutting down...")
-            state_manager.clear_pid()
-            break
-        except Exception as e:
-            print(f"Daemon error: {e}")
-            #asyncio.sleep(1)
-            time.sleep(1)
+    try:
+        while True:
+            try:
+                commands = state_manager.get_pending_commands()
+                for cmd in commands:
+                    if cmd['type'] == 'start':
+                        print("Starting collector from daemon")
+                        collector = PersistentCollector()
+                        collector.start_with_config(cmd['params'])
+                        break
+                    elif cmd['type'] == 'stop':
+                        print("Stop command received but no collector running")
+                        
+                time.sleep(1)
+            except KeyboardInterrupt:
+                raise
+            except Exception as e:
+                print(f"Daemon error: {e}")
+                #asyncio.sleep(1)
+                time.sleep(1)
+    except KeyboardInterrupt:
+        print("Daemon shutting down...")
+    finally:
+        # Remove the PID file only when the daemon process itself exits.
+        state_manager.clear_pid()
 
 if __name__ == "__main__":
     main()

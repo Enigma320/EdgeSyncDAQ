@@ -1,0 +1,251 @@
+"""Unit tests for the IMU FIFO and LWIR timestamp fixes.
+
+No hardware is used. SPI and camera handlers are small stand-ins.
+"""
+
+import threading
+from unittest import mock
+
+import pytest
+
+from EdgeSyncDAQ.core.data_collector import DataCollector
+from EdgeSyncDAQ.core.diagnostics import DiagnosticsManager
+from EdgeSyncDAQ.core.hardware import sensor_handler
+from EdgeSyncDAQ.core.hardware.sensor_handler import SensorHandler
+from EdgeSyncDAQ.utils.common import (
+    MovingAverageWithOutlierRejection,
+    TimeKeeper,
+)
+
+
+# ----------------------------------------------------------------- IMU FIFO
+
+
+class FakeSpi:
+    """SPI stand-in that returns a chosen number of FIFO samples."""
+
+    def __init__(self):
+        self.samples_available = 0
+
+    def set_samples(self, n):
+        self.samples_available = n
+
+    def xfer2(self, out):
+        reg = out[0] & 0x7F
+        n = len(out) - 1
+        if reg == sensor_handler.REG_FIFO_COUNT_H:
+            count = self.samples_available * 12
+            return [0, (count >> 8) & 0xFF, count & 0xFF]
+        if reg == sensor_handler.REG_INT_STATUS:
+            return [0, 0]
+        if reg == sensor_handler.REG_FIFO_R_W:
+            return [0] + [0] * n
+        return [0] * (n + 1)
+
+
+def make_fifo_sensor(dt_nominal):
+    sens = object.__new__(SensorHandler)
+    sens.use_fifo = True
+    sens._lock = threading.Lock()
+    sens.bytes_per_sample = 12
+    sens.fifo_max_samples = 40
+    sens.accel_scale = 2048.0
+    sens.gyro_scale = 16.4
+    sens.dt_nominal = dt_nominal
+    sens._dt_est = dt_nominal
+    sens.actual_imu_rate = 1.0 / dt_nominal
+    sens._last_sample_ts = None
+    sens._last_burst_ts = None
+    sens.spi = FakeSpi()
+    return sens
+
+
+def test_fifo_bursts_follow_a_faster_imu_clock_without_forward_ratchet():
+    dt_nominal = 0.003
+    real_dt = dt_nominal * 0.96  # IMU clock runs 4% faster than the Pi clock
+    sens = make_fifo_sensor(dt_nominal)
+    fake_now = [1000.0]
+    newest = []
+    last_samples = []
+
+    with mock.patch.object(
+        sensor_handler.TimeKeeper,
+        "get_time",
+        side_effect=lambda: fake_now[0],
+    ):
+        for _ in range(400):
+            fake_now[0] += 10 * real_dt
+            sens.spi.set_samples(10)
+            samples = sens.read_fifo()
+            assert len(samples) == 10
+            # No sample may be stamped after the read time.
+            assert all(s[7] >= 0 for s in samples)
+            assert samples[-1][0] <= fake_now[0]
+            newest.append(samples[-1][0])
+            last_samples = samples
+
+    # The tracked period follows the real IMU clock.
+    assert sens._dt_est == pytest.approx(real_dt, rel=0.01)
+    spacing = last_samples[1][0] - last_samples[0][0]
+    assert spacing == pytest.approx(real_dt, rel=0.01)
+    # The newest sample stays anchored near the arrival time; it does not
+    # drift ahead of the Pi clock.
+    age = fake_now[0] - newest[-1]
+    assert 0.0 < age <= 2.0 * dt_nominal
+
+
+def test_first_burst_spacing_uses_actual_divider_rate():
+    actual_rate = 1000.0 / 3  # requested 300 Hz -> smplrt_div 2
+    sens = make_fifo_sensor(1.0 / actual_rate)
+    sens.spi.set_samples(5)
+
+    with mock.patch.object(
+        sensor_handler.TimeKeeper,
+        "get_time",
+        side_effect=lambda: 10.0,
+    ):
+        samples = sens.read_fifo()
+
+    spacing = samples[1][0] - samples[0][0]
+    assert spacing == pytest.approx(0.003, rel=1e-9)
+
+
+class WriteOnlySpi:
+    def xfer2(self, out):
+        return [0] * len(out)
+
+
+def test_init_mpu_uses_the_real_divider_rate():
+    sens = object.__new__(SensorHandler)
+    sens.imu_rate = 300
+    sens.use_fifo = True
+    sens.spi = WriteOnlySpi()
+
+    with mock.patch.object(sensor_handler.time, "sleep"):
+        sens._init_mpu()
+
+    assert sens.smplrt_div == 2
+    assert sens.actual_imu_rate == pytest.approx(1000.0 / 3, rel=1e-6)
+    assert sens._dt_est == pytest.approx(0.003, rel=1e-6)
+
+
+# -------------------------------------------------------------------- LWIR
+
+
+class FakeLwirCam:
+    def __init__(self, timestamps, stop_event, **attrs):
+        self._timestamps = list(timestamps)
+        self._stop_event = stop_event
+        self.last_timestamp_ns = None
+        self.offset_avg = MovingAverageWithOutlierRejection(size=10)
+        self.closed = False
+        for key, value in attrs.items():
+            setattr(self, key, value)
+
+    def read(self):
+        if not self._timestamps:
+            self._stop_event.set()
+            return False, None
+        self.last_timestamp_ns = self._timestamps.pop(0)
+        return True, "frame"
+
+    def close(self):
+        self.closed = True
+
+
+def make_lwir_collector(cam, stop_event):
+    collector = object.__new__(DataCollector)
+    collector.cam2 = cam
+    collector.cam2_fps_limit = None
+    collector.use_cam2_moving_average = True
+    collector.stop_event = stop_event
+    collector.diag = DiagnosticsManager()
+    collector.lwir_backend = "v4l2"
+    calls = []
+    collector._save_sensor_procedure = (
+        lambda name, data, count=True: calls.append((name, data))
+    )
+    collector._save_frame_procedure = (
+        lambda typ, img, ts: calls.append((typ, img, ts))
+    )
+    return collector, calls
+
+
+def test_v4l2_lwir_loop_keeps_capture_time_and_logs_delivery_latency():
+    stop_event = threading.Event()
+    cam_ns = 5_000_000_000
+    delivery = 20_000_000
+    cam = FakeLwirCam(
+        [cam_ns],
+        stop_event,
+        timestamps_pre_synced=True,
+        arrival_time_stamping=False,
+        timestamp_domain="v4l2_epoch",
+        timestamp_source="v4l2_capture_timestamp",
+    )
+    collector, calls = make_lwir_collector(cam, stop_event)
+
+    with mock.patch.object(
+        TimeKeeper,
+        "get_time_ns",
+        side_effect=lambda: cam_ns + delivery,
+    ):
+        collector.lwir_loop()
+
+    camera = [c for c in calls if c[0] == "camera"][0][1]
+    frame = [c for c in calls if c[0] == "frame_t"][0]
+    latency = [c for c in calls if c[0] == "latency"][0][1]
+    assert camera[1] == cam_ns
+    assert frame[2] == cam_ns
+    assert latency == (cam_ns, "lwir", delivery)
+    assert cam.closed
+
+
+def test_opencv_monotonic_lwir_loop_marks_arrival_time_as_outlier():
+    stop_event = threading.Event()
+    cam = FakeLwirCam(
+        [1_000_000],
+        stop_event,
+        timestamps_pre_synced=False,
+        arrival_time_stamping=True,
+        timestamp_domain="monotonic",
+        timestamp_source="arrival_time",
+    )
+    collector, calls = make_lwir_collector(cam, stop_event)
+    arrival = 7_000_000_000
+
+    with mock.patch.object(
+        TimeKeeper, "get_time_ns", side_effect=lambda: arrival
+    ):
+        collector.lwir_loop()
+
+    camera = [c for c in calls if c[0] == "camera"][0][1]
+    frame = [c for c in calls if c[0] == "frame_t"][0]
+    assert camera[1] == arrival
+    assert camera[3] is True
+    assert frame[2] == arrival
+    assert not any(c[0] == "latency" for c in calls)
+
+
+def test_opencv_pos_msec_lwir_loop_still_adds_the_offset():
+    stop_event = threading.Event()
+    cam_ns = 2_000_000_000
+    sys_ns = 2_000_500_000
+    cam = FakeLwirCam(
+        [cam_ns],
+        stop_event,
+        timestamps_pre_synced=False,
+        arrival_time_stamping=False,
+        timestamp_domain="pos_msec",
+        timestamp_source="camera_stream_clock",
+    )
+    collector, calls = make_lwir_collector(cam, stop_event)
+
+    with mock.patch.object(
+        TimeKeeper, "get_time_ns", side_effect=lambda: sys_ns
+    ):
+        collector.lwir_loop()
+
+    camera = [c for c in calls if c[0] == "camera"][0][1]
+    assert camera[1] == sys_ns
+    assert camera[3] is False

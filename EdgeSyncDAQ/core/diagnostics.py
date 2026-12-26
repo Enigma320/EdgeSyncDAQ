@@ -1,3 +1,9 @@
+r"""Runtime diagnostics: counters, rates, histories, and error records.
+
+The :class:`DiagnosticsManager` keeps a shared ``data`` dictionary that the
+collector, saver threads, and UI read. Mutations of shared counters and
+error messages use one lock on the manager.
+"""
 import time
 import threading
 from collections import deque
@@ -5,33 +11,51 @@ from ..utils.common import TimeKeeper
 from typing import Any, Deque, Dict, List, Optional
 
 
+ERROR_LOG_MAXLEN = 200
 __all__ = ["DiagnosticsManager"]
 
 class DiagnosticsManager:
-    """
-    Collects and exposes runtime diagnostics for the data-collection pipeline.
+    r"""Collect and expose runtime diagnostics for the pipeline.
 
-    The manager maintains a shared ``data`` dictionary that producer and
+    The manager keeps a shared ``data`` dictionary that producer and
     consumer threads update with counters, rates, queue sizes, and error
-    messages. It also tracks internal state needed to compute per-second
-    rates (e.g., the last observed counts and the timestamp of the last
-    rate calculation).
+    messages. It also tracks the state needed to compute per-second rates,
+    such as the last observed counts and the last rate time.
 
-    The public API consists of :meth:`update_rates`, :meth:`get_snapshot`,
-    and :meth:`reset`. The ``data`` dictionary is intended to be read by
-    UI/monitoring code via ``get_snapshot``.
+    Rolling histories use bounded deques. The error list is a deque with a
+    maximum of 200 entries. Use :meth:`increment` and :meth:`add_error` to
+    change counters and errors in a thread-safe way. Use
+    :meth:`get_snapshot` to read a copy.
+
+    Args:
+        monitoring_deque_size (int | None, optional): Maximum length of the
+            rolling history deques for queue size, board temperature, and
+            CPU history. ``None`` uses an unbounded deque.
+            Default: ``None``.
+
+    Attributes:
+        data (dict): Shared diagnostics data.
+        lock (threading.Lock): Lock for counters and the error deque.
+
+    Note:
+        Monitoring history updates do not take the lock. They are an
+        approximation to keep the overhead low.
+
+    Example:
+        >>> diag = DiagnosticsManager(monitoring_deque_size=60)
+        >>> diag.increment("imu_count")
+        >>> diag.add_error("camera timeout")
+        >>> snapshot = diag.get_snapshot(0, 0, {}, None, record=False)
     """
     
     def __init__(self, monitoring_deque_size=None):
-        """
-        Initialize the diagnostics manager.
+        r"""Initialize the diagnostics manager.
 
         Args:
-            monitoring_deque_size: Maximum length of the rolling history
-                deques (queue sizes, board temperature, CPU usage). Older
-                entries are automatically discarded.
-        Note:
-            monitoring data is approximation due to we don't use threading.Lock() to update dictonary values(because of overheads).
+            monitoring_deque_size (int | None, optional): Maximum length of
+                the rolling history deques (queue sizes, board temperature,
+                CPU usage). Older entries are discarded automatically.
+                ``None`` uses unbounded deques. Default: ``None``.
         """
         self.data = {
             'sensor_queue_size_history': deque(maxlen=monitoring_deque_size),
@@ -61,13 +85,14 @@ class DiagnosticsManager:
                         'imu_rate': 0,
             'mag_rate': 0,
             'bmp_rate': 0.0,
-            'frame_write_fps': 0,  
+            'frame_write_fps': 0, 
             'last_update': TimeKeeper.get_time(),
-            'errors': [],
+            'errors': deque(maxlen=ERROR_LOG_MAXLEN),
             'thread_status': {},
             'delta_m_outliers_count': 0,
             'delta_t_outliers_count': 0,
-            'cam1_grab_failures': 0
+            'cam1_grab_failures': 0,
+            'lwir_timestamp': {}
         }
          
         # Counters for rate calculation
@@ -95,12 +120,36 @@ class DiagnosticsManager:
         self.lock = threading.Lock()
 
     def increment(self, key, amount=1):
-        """Add to a numeric counter in a thread-safe way."""
+        r"""Add to a numeric counter in a thread-safe way.
+
+        Args:
+            key (str): Counter name in :attr:`data`. Missing keys start at
+                zero.
+            amount (int, optional): Value to add. Default: ``1``.
+        """
         with self.lock:
             self.data[key] = self.data.get(key, 0) + amount
 
+    def add_error(self, msg):
+        r"""Append an error message to the bounded error history.
+
+        Args:
+            msg (str): Error message to store. Only the newest 200 messages
+                are kept.
+        """
+        with self.lock:
+            errors = self.data.get('errors')
+            if not isinstance(errors, deque):
+                errors = deque(errors or (), maxlen=ERROR_LOG_MAXLEN)
+                self.data['errors'] = errors
+            errors.append(msg)
+
     def update_rates(self):
-        """Return current diagnostic information"""
+        r"""Recompute per-second rates once per second.
+
+        The rates use the elapsed monotonic time since the previous update.
+        A call inside the same one-second window does not change the data.
+        """
         # Update rates periodically
         current_time = time.monotonic()
         if current_time - self._last_rate_calc_time >= 1.0:  # Update rates every second
@@ -129,14 +178,25 @@ class DiagnosticsManager:
             self._last_rate_calc_time = current_time
     
     def get_snapshot(self, sensor_q_size, frame_q_size, thread_status, start_time, record=True):
-        """Return a snapshot of the diagnostics data.
+        r"""Return a copy of the diagnostics data.
 
-        When ``record`` is True (the default, used while monitoring a
-        running collection), rates are recomputed, queue sizes and FPS
-        values are appended to the rolling histories, and elapsed time /
-        thread status are refreshed. When ``record`` is False, the data is
-        returned unchanged (a frozen copy), so a post-stop read cannot
-        inject an extra sample into the run histories.
+        When ``record`` is ``True`` (the default while a collection runs),
+        rates are recomputed, queue sizes and FPS values are appended to
+        the rolling histories, and elapsed time and thread status are
+        refreshed. When ``record`` is ``False``, the data is returned
+        unchanged, so a post-stop read cannot add a history sample.
+
+        Args:
+            sensor_q_size (int): Current sensor queue size.
+            frame_q_size (int): Current frame queue size.
+            thread_status (dict): Thread status from the collector.
+            start_time (float | None): Recording start time in seconds on
+                the session clock.
+            record (bool, optional): Add one history sample when ``True``.
+                Default: ``True``.
+
+        Returns:
+            dict: Copy of :attr:`data` with deques converted to lists.
         """
         if record:
             self.update_rates()
@@ -165,7 +225,11 @@ class DiagnosticsManager:
         return self._snapshot_copy()
 
     def _snapshot_copy(self):
-        """Return a deep-enough copy of ``data`` (deques/lists become lists)."""
+        r"""Return a copy of ``data`` with deques and lists as lists.
+
+        Returns:
+            dict: Copy of the diagnostics data.
+        """
         out = {}
         for key, value in self.data.items():
             if isinstance(value, deque):
@@ -179,7 +243,13 @@ class DiagnosticsManager:
         return out
     
     def record_board_temperature(self, timestamp, temp_c):
-        """Append a board temperature sample and update full-run stats."""
+        r"""Append a board temperature sample and update full-run stats.
+
+        Args:
+            timestamp (float): Sample time in seconds on the session clock.
+            temp_c (float | None): SoC temperature in Celsius. ``None`` is
+                ignored.
+        """
         if temp_c is None:
             return
         self.data['board_temperature_history'].append({'timestamp': timestamp, 'temp': temp_c})
@@ -189,6 +259,7 @@ class DiagnosticsManager:
         self._temp_count += 1
 
     def reset(self):
+        r"""Clear all counters, histories, errors, and run statistics."""
         for k in self.data.keys():
             if isinstance(self.data[k], deque): self.data[k].clear()
             elif isinstance(self.data[k], int): self.data[k] = 0
@@ -210,11 +281,13 @@ class DiagnosticsManager:
         self._last_rate_calc_time =  time.monotonic()
     
     def set_start_board_temperature(self, board_reading):
-        """
-        Store the board temperature measured immediately before acquisition starts.
+        r"""Store the board temperature measured before acquisition starts.
 
-        board_reading is expected to be the tuple returned by
-        BoardHandler.read_board_temperature().
+        Args:
+            board_reading (tuple | None): Tuple returned by
+                :meth:`BoardHandler.read_board_temperature`, usually
+                ``(timestamp, temp_celsius)``. Invalid input stores
+                ``None``.
         """
         if board_reading is not None:
             try:
@@ -224,7 +297,21 @@ class DiagnosticsManager:
             self.data['start_board_temperature_c'] = temperature
    
     def build_record_summary(self, end_timestamp=None, elapsed_time=None):
-        """Build a JSON-serializable summary of the completed recording."""
+        r"""Build a JSON-serializable summary of the recording.
+
+        Args:
+            end_timestamp (float | None, optional): End time in seconds on
+                the session clock. ``None`` uses the current time.
+                Default: ``None``.
+            elapsed_time (float | None, optional): Recording duration in
+                seconds. ``None`` uses the stored elapsed time.
+                Default: ``None``.
+
+        Returns:
+            dict: Summary with record times, frame and sensor counts,
+            temperature statistics, data quality counters, timestamp
+            metadata, monitoring histories, and errors.
+        """
 
         if end_timestamp is None:
             end_timestamp = TimeKeeper.get_time()
@@ -313,6 +400,10 @@ class DiagnosticsManager:
                     self.data.get('delta_m_outliers_count', 0),
                 "delta_t_outliers":
                     self.data.get('delta_t_outliers_count', 0)
+            },
+
+            "timestamping": {
+                "lwir": dict(self.data.get('lwir_timestamp', {}))
             },
 
             "monitoring": {

@@ -1,3 +1,5 @@
+r"""Shared utilities: clocks, filtering, locking, JSON I/O, and camera setup."""
+
 from .common import (
     TimeKeeper,
     get_all_supported_sensors,
@@ -6,6 +8,7 @@ from .common import (
     MovingAverageWithOutlierRejection,
     precise_sleep,
     to_int16,
+    read_last_line_from,
     time_stamp_verification,
 )
 from .sensory import (
@@ -26,6 +29,7 @@ __all__ = [
     "MovingAverageWithOutlierRejection",
     "precise_sleep",
     "to_int16",
+    "read_last_line_from",
     "time_stamp_verification",
     "set_exposure",
     "set_gain",

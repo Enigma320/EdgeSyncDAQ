@@ -1,4 +1,16 @@
-r"""EdgeSyncDAQ package."""
+r"""EdgeSyncDAQ: asynchronous, synchronized multimodal data acquisition.
+
+EdgeSyncDAQ records camera frames and sensor samples on a Raspberry Pi 5.
+It aligns all streams to one session clock and saves them to per-session
+CSV files, image files, and a JSON summary.
+
+The top-level package re-exports the main classes and helper functions.
+
+Example:
+    >>> from EdgeSyncDAQ import DataCollector
+    >>> collector = DataCollector(duration=10.0)
+    >>> collector.start_async()
+"""
 
 
 from .core.hardware.sensor_handler import SensorHandler
