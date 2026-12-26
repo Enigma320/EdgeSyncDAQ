@@ -1,6 +1,6 @@
 """Shared setup for the unit tests.
 
-Some modules of EdgeSyncDAQ import hardware libraries. These libraries do not
+Some modules of edgesyncdaq import hardware libraries. These libraries do not
 exist on a development PC, but the logic under test does not call them. This
 file adds a small stand-in module for each missing library, so the tests can
 run on a PC. On the Raspberry Pi the real libraries are used.
@@ -9,6 +9,13 @@ run on a PC. On the Raspberry Pi the real libraries are used.
 import importlib
 import sys
 import types
+from pathlib import Path
+
+
+_ROOT = Path(__file__).resolve().parents[1]
+for _path in (_ROOT, _ROOT / "src", _ROOT / "scripts"):
+    if str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
 
 
 def _install_stub(name):

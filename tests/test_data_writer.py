@@ -8,7 +8,7 @@ import threading
 
 import pytest
 
-from EdgeSyncDAQ.core.data_writer import DataWriter, _SENSOR_FILES
+from edgesyncdaq.core.data_writer import DataWriter, _SENSOR_FILES
 
 
 def make_writer(path, sensor_q=None, buffer_size=1000):

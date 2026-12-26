@@ -4,27 +4,27 @@ API Reference
 Core
 ----
 
-.. automodule:: EdgeSyncDAQ.core.data_collector
+.. automodule:: edgesyncdaq.core.data_collector
    :members:
    :undoc-members:
    :show-inheritance:
 
-.. automodule:: EdgeSyncDAQ.core.data_writer
+.. automodule:: edgesyncdaq.core.data_writer
    :members:
    :undoc-members:
    :show-inheritance:
 
-.. automodule:: EdgeSyncDAQ.core.diagnostics
+.. automodule:: edgesyncdaq.core.diagnostics
    :members:
    :undoc-members:
    :show-inheritance:
 
-.. automodule:: EdgeSyncDAQ.core.post_processor
+.. automodule:: edgesyncdaq.core.post_processor
    :members:
    :undoc-members:
    :show-inheritance:
 
-.. automodule:: EdgeSyncDAQ.core.state_manager
+.. automodule:: edgesyncdaq.core.state_manager
    :members:
    :undoc-members:
    :show-inheritance:
@@ -32,32 +32,32 @@ Core
 Hardware
 --------
 
-.. automodule:: EdgeSyncDAQ.core.hardware.camera_handler
+.. automodule:: edgesyncdaq.core.hardware.camera_handler
    :members:
    :undoc-members:
    :show-inheritance:
 
-.. automodule:: EdgeSyncDAQ.core.hardware.lwir_handler
+.. automodule:: edgesyncdaq.core.hardware.lwir_handler
    :members:
    :undoc-members:
    :show-inheritance:
 
-.. automodule:: EdgeSyncDAQ.core.hardware.lwir_handlerV4L2
+.. automodule:: edgesyncdaq.core.hardware.lwir_handler_v4l2
    :members:
    :undoc-members:
    :show-inheritance:
 
-.. automodule:: EdgeSyncDAQ.core.hardware.sensor_handler
+.. automodule:: edgesyncdaq.core.hardware.sensor_handler
    :members:
    :undoc-members:
    :show-inheritance:
 
-.. automodule:: EdgeSyncDAQ.core.hardware.gps_handler
+.. automodule:: edgesyncdaq.core.hardware.gps_handler
    :members:
    :undoc-members:
    :show-inheritance:
 
-.. automodule:: EdgeSyncDAQ.core.hardware.board_handler
+.. automodule:: edgesyncdaq.core.hardware.board_handler
    :members:
    :undoc-members:
    :show-inheritance:
@@ -65,22 +65,22 @@ Hardware
 Utilities
 ---------
 
-.. automodule:: EdgeSyncDAQ.utils.common
+.. automodule:: edgesyncdaq.utils.common
    :members:
    :undoc-members:
    :show-inheritance:
 
-.. automodule:: EdgeSyncDAQ.utils.file_lock
+.. automodule:: edgesyncdaq.utils.file_lock
    :members:
    :undoc-members:
    :show-inheritance:
 
-.. automodule:: EdgeSyncDAQ.utils.sensory
+.. automodule:: edgesyncdaq.utils.sensory
    :members:
    :undoc-members:
    :show-inheritance:
 
-.. automodule:: EdgeSyncDAQ.utils.force_release
+.. automodule:: edgesyncdaq.utils.force_release
    :members:
    :undoc-members:
    :show-inheritance:

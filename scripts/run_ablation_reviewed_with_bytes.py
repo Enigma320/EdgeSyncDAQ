@@ -12,7 +12,7 @@ import traceback
 from datetime import datetime, timezone
 from pathlib import Path
 
-from EdgeSyncDAQ import DataCollector
+from edgesyncdaq import DataCollector
 
 THREADS_LIST = (1, 2, 3, 4)
 BUFFER_LIST = (50, 100, 500, 1000)

@@ -1,4 +1,4 @@
-from EdgeSyncDAQ import DataCollector, StateManager
+from edgesyncdaq import DataCollector, StateManager
 import sys
 import logging
 import inspect
@@ -7,6 +7,7 @@ import tempfile
 import os
 import subprocess
 import signal
+from pathlib import Path
 
 
 logging.basicConfig(
@@ -56,8 +57,9 @@ def run_daemon(duration=5.0, **kwargs):
         config_file = f.name
 
     try:
+        daemon_script = Path(__file__).resolve().with_name("collector_daemon.py")
         result = subprocess.run(
-            [sys.executable, "collector_daemon.py", "--config", config_file],
+            [sys.executable, str(daemon_script), "--config", config_file],
             capture_output=True,
             text=True,
         )

@@ -5,7 +5,7 @@
 [![Python](https://img.shields.io/badge/Python-3.9%2B-blue.svg)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/Platform-Raspberry%20Pi%205-C51A4A.svg)](https://www.raspberrypi.com/)
 [![UI](https://img.shields.io/badge/UI-Streamlit-FF4B4B.svg)](https://streamlit.io/)
-[![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 
 **EdgeSyncDAQ** is a decoupled, multi-threaded data acquisition (DAQ) software framework designed for reliable, high-throughput, temporally synchronized multimodal dataset collection on resource-constrained embedded Linux platforms. Running on a Raspberry Pi 5, it concurrently captures and aligns data from a thermal infrared camera, a high-speed monochrome industrial camera, a 1000 Hz inertial measurement unit (IMU), a magnetometer, a barometer, a GNSS receiver, and onboard system telemetry while mitigating SD card I/O and CPU bottlenecks.
 
@@ -71,7 +71,7 @@ EdgeSyncDAQ was developed and benchmarked on a compact, self-contained enclosure
 | Component | Model / Spec | Interface | Acquisition Method |
 | :--- | :--- | :--- | :--- |
 | **Compute & Storage** | Raspberry Pi 5 + 256 GB SanDisk Extreme SD | — | Linux (Raspberry Pi OS) + `BoardHandler` (`psutil` / sysfs) |
-| **Thermal IR Camera** | DatumVision Ivaster LWIR (60 Hz, 4.1 mm, 90° FOV) | USB | OpenCV V4L2 (`lwir_handler.py`) or `linuxpy` (`lwir_handlerV4L2.py`) |
+| **Thermal IR Camera** | DatumVision Ivaster LWIR (60 Hz, 4.1 mm, 90° FOV) | USB | OpenCV V4L2 (`lwir_handler.py`) or `linuxpy` (`lwir_handler_v4l2.py`) |
 | **Monochrome Camera** | Basler acA1920-155um Grayscale (30° FOV) | USB 3.0 | Basler Pylon SDK (`Mono8`, free-run + ROI auto-exposure) |
 | **IMU & Magnetometer** | GY-91 (MPU-9250 + AK8963) | GPIO SPI0 (CE0, 8 MHz) | Low-level `spidev` FIFO burst (1000 Hz IMU / 100 Hz Mag) |
 | **Barometer** | GY-91 (BMP280) | GPIO SPI0 (CE1, 500 kHz) | Low-level `spidev` forced polling (10 Hz) |
@@ -83,35 +83,50 @@ EdgeSyncDAQ was developed and benchmarked on a compact, self-contained enclosure
 
 ```text
 EdgeSyncDAQ/
+├── pyproject.toml                       # Packaging metadata, dependencies, and tool config
+├── readme.md
+├── CHANGELOG.md
+├── LICENSE
 ├── app.py                               # Streamlit Web UI (Control Panel, Live Dashboard, History, System Info)
 ├── collector_daemon.py                  # Persistent background DAQ daemon (--config, --stop)
 ├── collect.py                           # CLI entrypoint (standalone or --daemon mode)
-├── run_ablation.py                      # Basic factorial ablation runner (threads × buffer size)
-├── run_ablation_reviewed_with_bytes.py  # Randomized, multi-trial ablation runner with disk verification
-├── plot_ablation.py                     # Seaborn heatmap generator for basic ablation results
-├── plot_ablation_with_bytes.py          # Headless Matplotlib heatmap & summary generator
-├── live_demo.py / live_demo2.py         # Standalone OpenCV/Matplotlib live frame & IMU viewers
-├── EdgeSyncDAQ/
-│   ├── __init__.py                      # Package exports (v2.3.0)
-│   ├── core/
-│   │   ├── data_collector.py            # Central multi-threaded pipeline orchestrator
-│   │   ├── data_writer.py               # Async batched & sync ablation persistence layer
-│   │   ├── diagnostics.py               # Real-time rate, queue, thermal, and CPU telemetry
-│   │   ├── post_processor.py            # Post-run clock-delta statistics & summary writer
-│   │   ├── state_manager.py             # Atomic file-based IPC between UI and daemon
-│   │   └── hardware/
-│   │       ├── camera_handler.py        # Basler Pylon SDK driver, clock sync & auto-exposure
-│   │       ├── lwir_handler.py          # LWIR thermal OpenCV V4L2 driver & clock sync
-│   │       ├── lwir_handlerV4L2.py      # Native linuxpy V4L2 buffer-timestamp LWIR driver
-│   │       ├── sensor_handler.py        # Low-level SPI driver (MPU-9250 FIFO/direct, AK8963, BMP280)
-│   │       ├── gps_handler.py           # Serial UART NMEA GGA reader
-│   │       └── board_handler.py         # Raspberry Pi SoC temperature & CPU monitor
-│   └── utils/
-│       ├── common.py                    # TimeKeeper, MovingAverageWithOutlierRejection, helpers
-│       ├── file_lock.py                 # Cross-process sidecar flock & POSIX atomic JSON I/O
-│       ├── sensory.py                   # Pylon exposure/gain & camera availability utilities
-│       ├── force_release.py             # Emergency USB/process reset for locked Basler cameras
-└── state/
+├── live_demo.py                         # Merged live viewer: newest camera frame + IMU plots
+├── live_demo_enhanced.py                # Enhanced live viewer: mono/thermal frames and all sensor plots
+├── docs/                                # Sphinx API documentation
+│   ├── conf.py
+│   ├── index.rst
+│   ├── api.rst
+│   └── Makefile
+├── scripts/                             # Ablation and helper tools
+│   ├── run_ablation.py                  # Basic factorial ablation runner (threads × buffer size)
+│   ├── run_ablation_reviewed_with_bytes.py  # Randomized, multi-trial ablation runner with disk verification
+│   ├── plot_ablation.py                 # Seaborn heatmap generator for basic ablation results
+│   ├── plot_ablation_with_bytes.py      # Headless Matplotlib heatmap & summary generator
+│   └── fix_thermal_camera.sh            # Raspberry Pi UVC driver reset helper
+├── src/
+│   └── edgesyncdaq/
+│       ├── __init__.py                  # Package exports and version
+│       ├── _version.py                  # Single source of truth for __version__
+│       ├── core/
+│       │   ├── data_collector.py        # Central multi-threaded pipeline orchestrator
+│       │   ├── data_writer.py           # Async batched & sync ablation persistence layer
+│       │   ├── diagnostics.py           # Real-time rate, queue, thermal, and CPU telemetry
+│       │   ├── post_processor.py        # Post-run clock-delta statistics & summary writer
+│       │   ├── state_manager.py         # Atomic file-based IPC between UI and daemon
+│       │   └── hardware/
+│       │       ├── camera_handler.py    # Basler Pylon SDK driver, clock sync & auto-exposure
+│       │       ├── lwir_handler.py      # LWIR thermal OpenCV V4L2 driver & clock sync
+│       │       ├── lwir_handler_v4l2.py # Native linuxpy V4L2 buffer-timestamp LWIR driver
+│       │       ├── sensor_handler.py    # Low-level SPI driver (MPU-9250 FIFO/direct, AK8963, BMP280)
+│       │       ├── gps_handler.py       # Serial UART NMEA GGA reader
+│       │       └── board_handler.py     # Raspberry Pi SoC temperature & CPU monitor
+│       └── utils/
+│           ├── common.py                # TimeKeeper, MovingAverageWithOutlierRejection, helpers
+│           ├── file_lock.py             # Cross-process sidecar flock & POSIX atomic JSON I/O
+│           ├── sensory.py               # Pylon exposure/gain & camera availability utilities
+│           └── force_release.py         # Emergency USB/process reset for locked Basler cameras
+├── tests/                               # Unit tests (no hardware needed)
+└── state/                               # Runtime IPC state (local, not tracked)
     ├── collector_settings.json          # Default acquisition & ablation configuration
     ├── collector_state.json             # Live daemon telemetry & status IPC file
     ├── collector_pid.txt                # Active daemon process ID
@@ -179,6 +194,28 @@ python3 collect.py 120 --daemon
 # Stop an active daemon recording
 python3 collect.py --stop
 ```
+
+### Option C: Live Viewers
+
+Watch a recording while it is written, or view a finished session. Both viewers follow the newest folder in `data/`.
+
+```bash
+# Merged viewer: newest camera frame + IMU plots
+python3 live_demo.py
+
+# Enhanced viewer: mono and thermal frames, IMU, magnetometer,
+# barometer, board telemetry, and GPS track
+python3 live_demo_enhanced.py
+
+# View one session, or list the sessions
+python3 live_demo_enhanced.py --session data/YYYY-MM-DD_HH-MM-SS
+python3 live_demo_enhanced.py --list
+
+# Show only the plots
+python3 live_demo_enhanced.py --no-camera
+```
+
+Keys: `q` or `Esc` quits. In the enhanced viewer, `p` pauses or resumes updates, and `r` reads the files again from the start.
 
 ---
 
@@ -269,10 +306,10 @@ EdgeSyncDAQ supports controlled ablation experiments across acquisition, synchro
 ```bash
 # Run randomized multi-trial sweep (threads × sensor_write_buffer_size)
 # Preserves recordings for disk-count verification and outputs CSV + JSONL
-python3 run_ablation_reviewed_with_bytes.py
+python3 scripts/run_ablation_reviewed_with_bytes.py
 
 # Generate high-DPI heatmaps and aggregated summary statistics
-python3 plot_ablation_with_bytes.py --input ablation_results_reviewed.csv --output ablation_plots
+python3 scripts/plot_ablation_with_bytes.py --input ablation_results_reviewed.csv --output ablation_plots
 ```
 
 ---
@@ -308,4 +345,9 @@ If you use **EdgeSyncDAQ** in your research, please cite:
 
 ## License
 
-This project is released under the [MIT License](LICENSE).
+This project is released under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE),
+with SPDX identifier `LicenseRef-MITNC-1.0`. It keeps the MIT-style permissions
+for everyone, except Anthropic, PBC, its affiliates, the people who act for them,
+and their automated systems. See the
+[official MITNC-1.0 text](https://github.com/the-shop/mitnc/blob/main/versions/MITNC-1.0/LICENSE)
+for the full terms.

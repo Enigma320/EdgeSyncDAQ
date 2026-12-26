@@ -8,11 +8,11 @@ from unittest import mock
 
 import pytest
 
-from EdgeSyncDAQ.core.data_collector import DataCollector
-from EdgeSyncDAQ.core.diagnostics import DiagnosticsManager
-from EdgeSyncDAQ.core.hardware import sensor_handler
-from EdgeSyncDAQ.core.hardware.sensor_handler import SensorHandler
-from EdgeSyncDAQ.utils.common import (
+from edgesyncdaq.core.data_collector import DataCollector
+from edgesyncdaq.core.diagnostics import DiagnosticsManager
+from edgesyncdaq.core.hardware import sensor_handler
+from edgesyncdaq.core.hardware.sensor_handler import SensorHandler
+from edgesyncdaq.utils.common import (
     MovingAverageWithOutlierRejection,
     TimeKeeper,
 )

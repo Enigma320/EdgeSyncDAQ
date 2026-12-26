@@ -8,7 +8,7 @@ import time
 
 import pytest
 
-from EdgeSyncDAQ.core.diagnostics import DiagnosticsManager
+from edgesyncdaq.core.diagnostics import DiagnosticsManager
 
 
 def test_increment_adds_one_by_default():

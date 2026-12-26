@@ -5,8 +5,8 @@ import signal
 import sys
 import json
 import logging
-from EdgeSyncDAQ import DataCollector
-from EdgeSyncDAQ import StateManager
+from edgesyncdaq import DataCollector
+from edgesyncdaq import StateManager
 
 
 

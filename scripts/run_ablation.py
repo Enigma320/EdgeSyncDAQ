@@ -3,7 +3,7 @@ import shutil
 import time
 from pathlib import Path
 
-from EdgeSyncDAQ import DataCollector
+from edgesyncdaq import DataCollector
 
 
 # ============================================================

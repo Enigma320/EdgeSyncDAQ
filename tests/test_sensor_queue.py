@@ -10,8 +10,8 @@ from unittest import mock
 
 import pytest
 
-from EdgeSyncDAQ.core.data_collector import DataCollector
-from EdgeSyncDAQ.core.diagnostics import DiagnosticsManager
+from edgesyncdaq.core.data_collector import DataCollector
+from edgesyncdaq.core.diagnostics import DiagnosticsManager
 
 
 def make_collector(queue_maxsize=1, use_queue=True):

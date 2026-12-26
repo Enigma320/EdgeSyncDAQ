@@ -2,6 +2,23 @@
 
 All notable changes to EdgeSyncDAQ are recorded in this file.
 
+## [Unreleased]
+
+## [2.4.0] - 2026-12-26
+
+### Added
+
+- New `live_demo_enhanced.py` viewer: mono and thermal frames, IMU, magnetometer, barometer, board telemetry, GPS track, session selection, and pause/reset keys.
+
+### Changed
+
+- The package now uses the `src/edgesyncdaq` layout and the import name `edgesyncdaq`.
+- The version lives in `src/edgesyncdaq/_version.py`; `pyproject.toml` and the docs read it from there.
+- Main entry points (`app.py`, `collect.py`, `collector_daemon.py`) stay at the repository root; ablation and helper tools are in `scripts/`.
+- `live_demo.py` and `live_demo2.py` are merged into one viewer, `live_demo.py`.
+- `lwir_handlerV4L2.py` renamed to `lwir_handler_v4l2.py`.
+- Project license changed from MIT to MITNC-1.0 (MIT + NO CLAUDE).
+
 ## [2.3.0] - 2026-12-25
 
 ### Fixed
@@ -26,4 +43,5 @@ All notable changes to EdgeSyncDAQ are recorded in this file.
 
 - Code was checked with `py_compile`. No Raspberry Pi hardware test was done for this release.
 
+[2.4.0]: https://github.com/Enigma320/EdgeSyncDAQ/releases/tag/v2.4.0
 [2.3.0]: https://github.com/Enigma320/EdgeSyncDAQ/releases/tag/v2.3.0

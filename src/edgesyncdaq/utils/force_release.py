@@ -12,7 +12,7 @@ import subprocess
 RECORDER_PATTERNS = (
     "collector_daemon.py",
     "collect.py",
-    "streamlit run app.py",
+    "streamlit run .*app.py",
 )
 
 

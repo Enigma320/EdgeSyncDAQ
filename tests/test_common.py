@@ -1,10 +1,10 @@
-"""Unit tests for EdgeSyncDAQ.utils.common."""
+"""Unit tests for edgesyncdaq.utils.common."""
 
 import time
 
 import pytest
 
-from EdgeSyncDAQ.utils.common import (
+from edgesyncdaq.utils.common import (
     MovingAverage,
     MovingAverageWithOutlierRejection,
     TimeKeeper,

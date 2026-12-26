@@ -17,7 +17,7 @@ class BoardHandler:
 
     The handler reads the SoC temperature from the Linux thermal sysfs file
     and the CPU utilization from ``psutil``. All timestamps use the
-    :class:`~EdgeSyncDAQ.utils.common.TimeKeeper` session clock.
+    :class:`~edgesyncdaq.utils.common.TimeKeeper` session clock.
 
     Example:
         >>> board = BoardHandler()

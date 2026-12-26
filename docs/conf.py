@@ -1,15 +1,22 @@
 r"""Sphinx configuration for the EdgeSyncDAQ API documentation."""
 
-import os
+import pathlib
 import sys
 
-sys.path.insert(0, os.path.abspath(".."))
+_ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(_ROOT / "src"))
+
+_version_ns = {}
+exec(
+    (_ROOT / "src" / "edgesyncdaq" / "_version.py").read_text(encoding="utf-8"),
+    _version_ns,
+)
 
 project = "EdgeSyncDAQ"
 copyright = "2026, EdgeSyncDAQ contributors"
 author = "EdgeSyncDAQ contributors"
-release = "2.3.0"
-version = "2.3"
+release = _version_ns["__version__"]
+version = ".".join(release.split(".")[:2])
 
 extensions = [
     "sphinx.ext.autodoc",

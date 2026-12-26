@@ -2,7 +2,7 @@ r"""Multi-threaded acquisition pipeline for cameras and sensors.
 
 The :class:`DataCollector` owns the hardware handlers, producer threads,
 save queues, diagnostics, and persistence layer. All timestamps use the
-:class:`~EdgeSyncDAQ.utils.common.TimeKeeper` session clock.
+:class:`~edgesyncdaq.utils.common.TimeKeeper` session clock.
 """
 from __future__ import annotations
 
@@ -256,7 +256,7 @@ class DataCollector:
         self.lwir_backend = str(lwir_backend).lower()
         if enable_thermal_cam and self.lwir_backend == "v4l2":
             # Import lazily: linuxpy is optional.
-            from .hardware.lwir_handlerV4L2 import LwirCameraHandler as LwirV4L2Handler
+            from .hardware.lwir_handler_v4l2 import LwirCameraHandler as LwirV4L2Handler
             self.cam2 = LwirV4L2Handler(
                 max_fps_limit=cam2_fps_limit,
                 offset_avg_size=cam2_offset_avg_size,

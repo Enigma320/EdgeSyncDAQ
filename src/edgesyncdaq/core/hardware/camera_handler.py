@@ -15,7 +15,7 @@ class CameraHandler:
 
     The handler opens the first Basler camera, configures Mono8 output, and
     keeps a moving-average offset between the camera clock and the
-    :class:`~EdgeSyncDAQ.utils.common.TimeKeeper` session clock. It also
+    :class:`~edgesyncdaq.utils.common.TimeKeeper` session clock. It also
     controls exposure with a proportional update on the central image ROI.
 
     Args:

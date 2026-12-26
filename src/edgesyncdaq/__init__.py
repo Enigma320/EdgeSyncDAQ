@@ -7,12 +7,12 @@ CSV files, image files, and a JSON summary.
 The top-level package re-exports the main classes and helper functions.
 
 Example:
-    >>> from EdgeSyncDAQ import DataCollector
+    >>> from edgesyncdaq import DataCollector
     >>> collector = DataCollector(duration=10.0)
     >>> collector.start_async()
 """
 
-
+from ._version import __version__
 from .core.hardware.sensor_handler import SensorHandler
 from .core.hardware.camera_handler import CameraHandler
 from .core.data_collector import DataCollector
@@ -40,6 +40,7 @@ from .utils import (
 
 
 __all__ = [
+    "__version__",
     "SensorHandler",
     "CameraHandler",
     "DataCollector",
@@ -62,5 +63,3 @@ __all__ = [
     "is_any_basler_camera_connected",
     "check_camera_availability",
 ]
-
-__version__ = "2.3.0"

@@ -4,9 +4,9 @@ import pandas as pd
 import plotly.graph_objects as go
 import os
 #from state_manager import StateManager
-from EdgeSyncDAQ import StateManager
-from EdgeSyncDAQ.utils.file_lock import read_json_file
-from EdgeSyncDAQ.utils.common import read_last_line_from
+from edgesyncdaq import StateManager
+from edgesyncdaq.utils.file_lock import read_json_file
+from edgesyncdaq.utils.common import read_last_line_from
 from collections import deque
 from pathlib import Path
 import logging
