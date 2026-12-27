@@ -29,6 +29,9 @@ dependencies = [
 Homepage = "https://github.com/Enigma320/EdgeSyncDAQ"
 Repository = "https://github.com/Enigma320/EdgeSyncDAQ"
 
+[project.scripts]
+edgesyncdaq-check = "edgesyncdaq.utils.connectivity_check:main"
+
 [project.optional-dependencies]
 plots = [
     "matplotlib==3.9.3",

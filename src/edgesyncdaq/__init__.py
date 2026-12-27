@@ -39,6 +39,12 @@ _LAZY_ATTRS = {
     "check_camera_availability": (
         "edgesyncdaq.utils.sensory", "check_camera_availability",
     ),
+    "ConnectivityReport": (
+        "edgesyncdaq.utils.connectivity_check", "ConnectivityReport",
+    ),
+    "run_connectivity_checks": (
+        "edgesyncdaq.utils.connectivity_check", "run_connectivity_checks",
+    ),
 }
 
 __all__ = ["__version__", *sorted(_LAZY_ATTRS)]

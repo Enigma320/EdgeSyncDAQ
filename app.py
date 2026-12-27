@@ -8,6 +8,7 @@ import os
 from edgesyncdaq import StateManager
 from edgesyncdaq.utils.file_lock import read_json_file, write_json_file
 from edgesyncdaq.utils.common import read_last_line_from
+from edgesyncdaq.utils.connectivity_check import CheckStatus, run_connectivity_checks
 from collections import deque
 from pathlib import Path
 import logging
@@ -921,6 +922,25 @@ with tab1:
             disabled=(current_status not in ('starting', 'running') or not running)
         ):
             send_stop_command()
+
+    with btn_col3:
+        if st.button("Check Hardware Connections"):
+            with st.spinner("Probing sensors and cameras sequentially..."):
+                report = run_connectivity_checks(
+                    config=st.session_state.get("config"),
+                    respect_enabled_flags=True,
+                )
+
+            for item in report.results:
+                msg = f"**{item.label}** ({item.elapsed_ms:.0f} ms) — {item.summary}"
+                if item.status == CheckStatus.PASS:
+                    st.success(msg)
+                elif item.status == CheckStatus.WARN:
+                    st.warning(msg)
+                elif item.status == CheckStatus.SKIP:
+                    st.info(msg)
+                else:
+                    st.error(msg)
 
 
 
