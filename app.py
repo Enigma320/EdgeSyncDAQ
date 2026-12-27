@@ -1,18 +1,25 @@
-import streamlit as st
+r"""Streamlit control center for EdgeSyncDAQ.
+
+The UI reads state files and sends start/stop commands. It never opens
+hardware directly; the collector daemon owns all hardware.
+"""
+import json
+import logging
+import os
 import subprocess
 import time
-import pandas as pd
-import plotly.graph_objects as go
-import os
-#from state_manager import StateManager
-from edgesyncdaq import StateManager
-from edgesyncdaq.utils.file_lock import read_json_file, write_json_file
-from edgesyncdaq.utils.common import read_last_line_from
-from edgesyncdaq.utils.connectivity_check import CheckStatus, run_connectivity_checks
 from collections import deque
 from pathlib import Path
-import logging
-import json
+
+import pandas as pd
+import plotly.graph_objects as go
+import streamlit as st
+
+from edgesyncdaq import StateManager
+from edgesyncdaq.utils.common import read_last_line_from
+from edgesyncdaq.utils.connectivity_check import CheckStatus, run_connectivity_checks
+from edgesyncdaq.utils.file_lock import read_json_file, write_json_file
+from edgesyncdaq.utils.process_check import pid_looks_like_daemon
 
 HOME_DIR = Path(
     os.environ.get("EDGESYNCDAQ_HOME", Path(__file__).resolve().parent)
@@ -31,73 +38,13 @@ path = tmp / "collector_settings.json"
 # Complete configuration schema matching DataCollector.__init__.
 from edgesyncdaq import CollectorConfig
 
-_CONFIG_DEFAULTS = CollectorConfig().to_dict()
-CONFIG_DEFAULTS = dict(_CONFIG_DEFAULTS)
+CONFIG_DEFAULTS = CollectorConfig().to_dict()
 CONFIG_DEFAULTS["acquisition_cores"] = list(
     CONFIG_DEFAULTS["acquisition_cores"]
 )
 CONFIG_DEFAULTS["frame_saver_cores"] = list(
     CONFIG_DEFAULTS["frame_saver_cores"]
 )
-# Preserve the legacy UI-only defaults that CollectorConfig does not own.
-CONFIG_DEFAULTS.setdefault("duration", 60.0)
-
-# (old literal default block removed)
-if False:
-    _OLD_CONFIG_DEFAULTS_START = {
-        "duration": 60.0,
-    "enable_basler_cam": True,
-    "enable_thermal_cam": True,
-    "enable_imu": True,
-    "enable_mag": True,
-    "enable_bmp": True,
-    "enable_gps": True,
-    "enable_board_temperature": True,
-    "enable_cpu_monitor": True,
-    "target_imu_rate": 1000,
-    "target_mag_rate": 100,
-    "target_bmp_rate": 10,
-    "target_gps_rate": 1,
-    "ensure_gps_lock": True,
-    "sensor_write_buffer_size": 1000,
-    "compression_quality": 70,
-    "num_frame_saver_threads": 2,
-    "compress_frames": True,
-    "cam1_fps_limit": None,
-    "cam2_fps_limit": None,
-    "cam1_exposure": 5000,
-    "cam1_gain": 10,
-    "enable_auto_exposure": False,
-    "enable_software_auto_exposure": True,
-    "lwir_backend": "opencv",
-    "use_imu_FIFO": True,
-    "fifo_max_samples": 40,
-    "enable_sensor_queue": True,
-    "enable_frame_queue": True,
-    "sensor_queue_maxsize": 10000,
-    "frame_queue_maxsize": 100,
-    "frame_writer_batch_size": 1,
-    "background_save_mode": "enabled",
-    "use_cam1_moving_average": True,
-    "use_cam2_moving_average": True,
-    "cam1_offset_avg_size": 200,
-    "cam1_calibration_frames": 10,
-    "cam2_offset_avg_size": 200,
-    "cam2_calibration_frames": 10,
-    "use_cam1_outlier_rejection": True,
-    "use_cam2_outlier_rejection": True,
-    "use_cam1_lower_envelope": False,
-    "use_cam2_lower_envelope": False,
-    "starting_delay": 0,
-    "exposure_interval": 10,
-    "max_flush_interval": None,
-    "lwir_camera_index": 0,
-    "pin_threads": True,
-    "elevate_imu_priority": True,
-    "monitoring_deque_size": 600,
-    "acquisition_cores": [0, 1],
-    "frame_saver_cores": [2, 3],
-}
 
 cfg_loaded = read_json_file(path) or {}
 cfg_default = {**CONFIG_DEFAULTS, **cfg_loaded}
@@ -146,12 +93,33 @@ st.markdown("""
 st.title("🎥 RPL Recorder Control Center")
 # ============ HELPER FUNCTIONS ============
 def is_collector_running():
+    r"""Return ``True`` when the stored PID is a live collector daemon.
+
+    Clears a stale PID and resets stale ``starting``/``running`` state when
+    the PID was reused by another process.
+    """
     try:
         pid = st.session_state.state_manager.load_pid()
         if not pid:
             return False
         try:
             os.kill(pid, 0)  # Check if process exists
+            if not pid_looks_like_daemon(pid):
+                # PID reuse: the stored PID now belongs to another process.
+                st.session_state.state_manager.clear_pid()
+                try:
+                    state = st.session_state.state_manager.load_state()
+                    if isinstance(state, dict) and state.get("status") in (
+                        "starting", "running"
+                    ):
+                        state["status"] = "idle"
+                        st.session_state.state_manager.save_state(state)
+                except Exception:
+                    logger.debug(
+                        "Could not reset stale collector state",
+                        exc_info=True,
+                    )
+                return False
             return True
         except ProcessLookupError:
             # Process doesn't exist
@@ -167,14 +135,16 @@ def is_collector_running():
         return False
 
 def _to_float(value):
-    """Return value as float, or None when it is not numeric."""
+    """Return value as a finite float, or None when it is not numeric."""
     try:
-        return float(value)
+        number = float(value)
     except (TypeError, ValueError):
         return None
+    return number if number == number and abs(number) != float("inf") else None
 
 
 def get_current_state():
+    r"""Return the collector state dict, or the default state on error."""
     try:
         state = st.session_state.state_manager.load_state()
         if not isinstance(state, dict):
@@ -186,6 +156,7 @@ def get_current_state():
         return StateManager()._get_default_state()
 
 def get_run_history():
+    r"""Return the run history list, or an empty list on error."""
     try:
         history = st.session_state.state_manager.load_history()
         if not isinstance(history, list):
@@ -212,29 +183,90 @@ def _active_session_dir(data_dir=DATA_DIR, state=None):
     return max(subdirs, key=lambda d: (d.stat().st_mtime, d.name))
 
 
+def _wait_for_command_result(command_id, timeout_s=5.0):
+    """Poll collector_state.json until the daemon acknowledges a command."""
+    if not command_id:
+        return None
+    deadline = time.monotonic() + timeout_s
+    manager = st.session_state.state_manager
+    while time.monotonic() < deadline:
+        state = manager.load_state()
+        if isinstance(state, dict) and state.get('command_id') == command_id:
+            result = state.get('command_result')
+            if result:
+                return result
+        time.sleep(0.1)
+    return None
+
+def _set_command_feedback(level, message):
+    """Persist banner feedback across the following st.rerun()."""
+    st.session_state.command_feedback = {
+        "level": level,
+        "message": message,
+    }
+
 def send_start_command(config):
+    r"""Send a start command with ``config`` and show the result banner.
+
+    Side effects: writes a command file, polls for the daemon reply, and
+    calls ``st.rerun()``.
+    """
     if not is_collector_running():
-        st.error("\u274c Collector daemon is not running. Start it first.")
-        return
+        _set_command_feedback(
+            "error",
+            "❌ Collector daemon is not running. Start it first.",
+        )
+        st.rerun()
     try:
-        st.session_state.state_manager.save_command('start', config)
-        st.success("✅ Start command sent!")
-        time.sleep(3)
+        command = st.session_state.state_manager.save_command('start', config)
+        command_id = command.get('id') if command else None
+        result = _wait_for_command_result(command_id)
+        if result in (None, 'accepted'):
+            _set_command_feedback("success", "✅ Start command sent!")
+        elif result in ('started', 'running'):
+            _set_command_feedback("success", "✅ Recording started!")
+        elif result in ('failed', 'cancelled'):
+            _set_command_feedback(
+                "error", f"❌ Daemon reported: {result}"
+            )
+        else:
+            _set_command_feedback(
+                "info", f"Command status: {result}"
+            )
         st.rerun()
     except Exception as e:
-        st.error(f"❌ Failed to send start: {e}")
+        _set_command_feedback("error", f"❌ Failed to send start: {e}")
+        st.rerun()
 
 def send_stop_command():
+    r"""Send a stop command and show the result banner.
+
+    Side effects: writes a command file, polls for the daemon reply, and
+    calls ``st.rerun()``.
+    """
     try:
-        st.session_state.state_manager.save_command('stop')
-        st.success("✅ Stop command sent!")
-        time.sleep(3)
+        command = st.session_state.state_manager.save_command('stop')
+        command_id = command.get('id') if command else None
+        result = _wait_for_command_result(command_id, timeout_s=3.0)
+        if result == 'stopped':
+            _set_command_feedback("success", "✅ Recording stopped!")
+        else:
+            _set_command_feedback("success", "✅ Stop command sent!")
         st.rerun()
     except Exception as e:
-        st.error(f"❌ Failed to send stop: {e}")
+        _set_command_feedback("error", f"❌ Failed to send stop: {e}")
+        st.rerun()
 
 def get_latest_imu_data(data_dir=DATA_DIR, state=None):
-    """Read the latest IMU data from the most recent session's imu.csv"""
+    r"""Read the latest IMU row from the active session ``imu.csv``.
+
+    Args:
+        data_dir (str, optional): Root data folder. Default: ``DATA_DIR``.
+        state (dict | None, optional): Collector state, or ``None`` to load it.
+
+    Returns:
+        dict | None: Timestamp (epoch ns) and accel/gyro values, or ``None``.
+    """
     latest_dir = _active_session_dir(data_dir, state=state)
     if latest_dir is None: return None
     imu_file = latest_dir / "imu.csv"    
@@ -260,7 +292,12 @@ def get_latest_imu_data(data_dir=DATA_DIR, state=None):
     return None
 
 def get_latest_bmp_data(data_dir=DATA_DIR, state=None):
-    """Efficiently grabs the last line of the most recent bmp.csv for Streamlit UI"""
+    r"""Return temperature (C) and pressure (hPa) from the latest ``bmp.csv`` row.
+
+    Args:
+        data_dir (str, optional): Root data folder. Default: ``DATA_DIR``.
+        state (dict | None, optional): Collector state, or ``None`` to load it.
+    """
     latest_dir = _active_session_dir(data_dir, state=state)
     if latest_dir is None: return None
     bmp_file = latest_dir / "bmp.csv"
@@ -288,7 +325,12 @@ def get_latest_bmp_data(data_dir=DATA_DIR, state=None):
     return None
 
 def get_latest_gps_data(data_dir=DATA_DIR, state=None):
-    """Read the latest GPS data from the most recent session's gps.csv"""
+    r"""Read the latest GPS row from the active session ``gps.csv``.
+
+    Args:
+        data_dir (str, optional): Root data folder. Default: ``DATA_DIR``.
+        state (dict | None, optional): Collector state, or ``None`` to load it.
+    """
     latest_dir = _active_session_dir(data_dir, state=state)
     if latest_dir is None: return None
     gps_file = latest_dir / "gps.csv"
@@ -310,14 +352,23 @@ def get_latest_gps_data(data_dir=DATA_DIR, state=None):
                     'altitude': last_line[3],
                     'units': last_line[4],
                     'num_sats': last_line[5],
-                    'gps_qual': last_line[6]
+                    'gps_qual': last_line[6],
+                    # Non-empty t_acc_ns marks a UBX fix row.
+                    't_acc_ns': (
+                        last_line[10] if len(last_line) > 10 else ''
+                    ),
                 }
     except Exception as e:
         logger.error(f"Error reading gps.csv: {e}")
     return None
 
 def get_latest_mag_data(data_dir=DATA_DIR, state=None):
-    """Read the latest Magnetometer data from the most recent session's mag.csv"""
+    r"""Read the latest magnetometer row (uT) from the active ``mag.csv``.
+
+    Args:
+        data_dir (str, optional): Root data folder. Default: ``DATA_DIR``.
+        state (dict | None, optional): Collector state, or ``None`` to load it.
+    """
     latest_dir = _active_session_dir(data_dir, state=state)
     if latest_dir is None: return None
     mag_file = latest_dir / "mag.csv"
@@ -341,7 +392,11 @@ def get_latest_mag_data(data_dir=DATA_DIR, state=None):
 
 @st.cache_data(ttl=30)
 def get_storage_usage(data_dir_path):
-    """Return (file_count, total_size_bytes), cached for 30 seconds."""
+    r"""Return ``(file_count, total_size_bytes)`` for a folder, cached 30 s.
+
+    Args:
+        data_dir_path (str | os.PathLike): Folder to scan.
+    """
     data_dir = Path(data_dir_path)
     total_size = 0
     file_count = 0
@@ -356,15 +411,26 @@ def get_storage_usage(data_dir_path):
     return file_count, total_size
 
 
+AUTOSTART_HELPER = Path("/usr/local/bin/edgesyncdaq-autostart")
+
+
+def _autostart_command(action):
+    """Return the command for the systemd autostart action.
+
+    A privileged helper script, when installed by the administrator, is used
+    instead of giving the web UI direct sudo rights. Without the helper the
+    plain systemctl command is tried and may require a polkit rule.
+    """
+    if AUTOSTART_HELPER.is_file():
+        return [str(AUTOSTART_HELPER), action, "recorder.service"]
+    return ["/usr/bin/systemctl", action, "recorder.service"]
+
+
 def get_autostart_status():
+    r"""Return ``True`` when the recorder systemd unit is enabled."""
     try:
         result = subprocess.run(
-            [
-                "sudo",
-                "/usr/bin/systemctl",
-                "is-enabled",
-                "recorder.service"
-            ],
+            _autostart_command("is-enabled"),
             capture_output=True,
             text=True
         )
@@ -375,28 +441,29 @@ def get_autostart_status():
         return False
     
 def update_autostart():
-    """Toggle the recorder systemd unit via sudo.
+    """Toggle the recorder systemd unit through the helper or polkit.
 
-    Security note: this runs privileged systemctl commands for any client
-    that can open the Streamlit UI. Run the UI only on a trusted LAN or bind
-    it to localhost behind an SSH tunnel.
+    Security note: run the UI only on a trusted LAN or bind it to localhost
+    behind an SSH tunnel.
     """
     enabled = st.session_state.autostart_toggle
 
     action = "enable" if enabled else "disable"
 
     try:
-        subprocess.run(
-            [
-                "sudo",
-                "/usr/bin/systemctl",
-                action,
-                "recorder.service"
-            ],
-            check=True,
+        result = subprocess.run(
+            _autostart_command(action),
             capture_output=True,
             text=True
         )
+        if result.returncode != 0:
+            st.session_state.autostart_message = (
+                "Autostart change failed: "
+                f"{result.stderr.strip() or result.stdout.strip()}"
+            )
+            # Revert the toggle so the UI matches systemd.
+            st.session_state.autostart_toggle = st.session_state.autostart_status
+            return
 
         st.session_state.autostart_status = enabled
         st.session_state.autostart_message = (
@@ -416,14 +483,23 @@ def update_autostart():
 
 
 def load_startup_delay():
+    r"""Return the saved startup delay in seconds, or ``30`` on error."""
     try:
         with open(STARTUP_SETTINGS_FILE, "r") as f:
             settings = json.load(f)
-        return int(settings.get("delay_seconds", 30))
-    except (FileNotFoundError, json.JSONDecodeError, ValueError):
+        if not isinstance(settings, dict):
+            return 30
+        return max(0, int(settings.get("delay_seconds", 30)))
+    except (OSError, json.JSONDecodeError, ValueError, TypeError):
         return 30
 
 def save_startup_settings(auto_start, delay):
+    r"""Persist auto-start and delay settings; log and ignore write errors.
+
+    Args:
+        auto_start (bool): Auto-start recording flag.
+        delay (int): Startup delay in seconds.
+    """
     settings = {
         "auto_start_recording": bool(auto_start),
         "delay_seconds": int(delay)
@@ -449,6 +525,19 @@ tab1, tab2, tab3, tab4= st.tabs(["🎛️ Control Panel", "📊 Live Dashboard",
 
 # ============ TAB 1: CONTROL PANEL ============
 with tab1:
+    command_feedback = st.session_state.pop("command_feedback", None)
+    if isinstance(command_feedback, dict):
+        level = command_feedback.get("level", "info")
+        message = command_feedback.get("message")
+        if message:
+            render_feedback = {
+                "success": st.success,
+                "error": st.error,
+                "warning": st.warning,
+                "info": st.info,
+            }.get(level, st.info)
+            render_feedback(message)
+
     st.subheader("System Settings")
 
     if "autostart_status" not in st.session_state:
@@ -643,10 +732,21 @@ with tab1:
 
         g1, g2 = st.columns(2)
         with g1:
-            target_gps_rate = st.number_input(
-                "GPS Rate (Hz)", min_value=1, max_value=100,
-                value=int(cfg_default["target_gps_rate"]), step=1
+            gps_rate_options = [1, 2, 5, 10]
+            gps_rate_default = int(
+                cfg_default.get("gps_rate_hz")
+                or cfg_default.get("target_gps_rate")
+                or 1
             )
+            if gps_rate_default not in gps_rate_options:
+                gps_rate_default = 1
+            gps_rate = st.selectbox(
+                "GPS Rate (Hz)",
+                options=gps_rate_options,
+                index=gps_rate_options.index(gps_rate_default),
+                help="UBX receiver measurement rate; 10 Hz needs the GPS+GLONASS profile.",
+            )
+            target_gps_rate = gps_rate
         with g2:
             ensure_gps = st.checkbox(
                 "Wait for GPS Lock", value=bool(cfg_default["ensure_gps_lock"])
@@ -827,6 +927,27 @@ with tab1:
         help="Wait this many seconds before this recording starts."
     )
 
+    st.markdown("#### Safety and Capacity")
+    s1, s2 = st.columns(2)
+    with s1:
+        safe_mode = st.checkbox(
+            "Safe mode (preflight hardware check before recording)",
+            value=bool(cfg_default.get("safe_mode", True)),
+            help=(
+                "Runs the connectivity check before opening hardware. "
+                "A failed check stops the start and is saved in the manifest."
+            ),
+        )
+    with s2:
+        dry_run = st.checkbox(
+            "Dry run (count frames only, no payload disk writes)",
+            value=bool(cfg_default.get("dry_run", False)),
+            help=(
+                "Counts frames and sensor samples without writing image or "
+                "CSV files. Saves only a summary for capacity planning."
+            ),
+        )
+
     st.subheader("Actions")
     if not running:
         st.warning(
@@ -846,6 +967,7 @@ with tab1:
     with btn_col1:
         if st.button("▶️ Start Recording", type="primary", disabled=(start_invalid or current_status in ('starting', 'running'))):
             config = {
+                **cfg_default,
                 # Session
                 'duration': duration,
 
@@ -864,6 +986,7 @@ with tab1:
                 'target_mag_rate': target_mag_rate,
                 'target_bmp_rate': target_bmp_rate,
                 'target_gps_rate': target_gps_rate,
+                'gps_rate_hz': gps_rate,
                 'ensure_gps_lock': ensure_gps,
 
                 # Camera acquisition
@@ -875,6 +998,14 @@ with tab1:
                 'enable_software_auto_exposure': (
                     enable_software_auto_exposure
                 ),
+                'gps_protocol': cfg_default.get('gps_protocol', 'nmea'),
+                'gps_baudrate': cfg_default.get('gps_baudrate', 9600),
+                'frame_storage': cfg_default.get('frame_storage', 'directory'),
+                'gc_mode': cfg_default.get('gc_mode', 'default'),
+                'frame_worker_backend': cfg_default.get('frame_worker_backend', 'thread'),
+                'jpeg_encoder': cfg_default.get('jpeg_encoder', 'opencv'),
+                'offline_refine_method': cfg_default.get('offline_refine_method', 'none'),
+                'imu_calibration': cfg_default.get('imu_calibration', False),
                 'lwir_backend': lwir_backend,
 
                 # IMU / FIFO
@@ -913,6 +1044,8 @@ with tab1:
                 'acquisition_cores': acquisition_cores,
                 'frame_saver_cores': frame_saver_cores,
                 'elevate_imu_priority': elevate_imu_priority,
+                'safe_mode': safe_mode,
+                'dry_run': dry_run,
             }
             send_start_command(config)
 
@@ -924,10 +1057,29 @@ with tab1:
             send_stop_command()
 
     with btn_col3:
-        if st.button("Check Hardware Connections"):
+        hardware_check_disabled = current_status in ('starting', 'running')
+        if st.button(
+            "Check Hardware Connections",
+            disabled=hardware_check_disabled,
+        ):
+            live_config = {
+                'enable_basler_cam': enable_basler_cam,
+                'enable_thermal_cam': enable_thermal_cam,
+                'enable_imu': enable_imu,
+                'enable_mag': enable_mag,
+                'enable_bmp': enable_bmp,
+                'enable_gps': enable_gps,
+                'enable_board_temperature': enable_board_temperature,
+                'enable_cpu_monitor': enable_cpu_monitor,
+                'lwir_backend': lwir_backend,
+                'lwir_camera_index': cfg_default.get(
+                    'lwir_camera_index', 0
+                ),
+                'gps_baudrate': cfg_default.get('gps_baudrate', 9600),
+            }
             with st.spinner("Probing sensors and cameras sequentially..."):
                 report = run_connectivity_checks(
-                    config=st.session_state.get("config"),
+                    config=live_config,
                     respect_enabled_flags=True,
                 )
 
@@ -949,10 +1101,9 @@ with tab2:
     st.header("Live Dashboard")
     st.session_state.auto_refresh = st.checkbox("Auto-refresh dashboard", value=st.session_state.auto_refresh)
 
-    @st.fragment(run_every="1s")
+    @st.fragment(run_every="1s" if st.session_state.auto_refresh else None)
     def render_live_dashboard():
-        if not st.session_state.auto_refresh:
-            return
+        r"""Render live queue and sensor charts from current session files."""
         current_state = get_current_state()
         current_status = current_state.get('status', 'idle')
 
@@ -1092,10 +1243,23 @@ with tab2:
                     st.metric("Satellites", str(sats))
             
                 with gps_c5:
-                                    # Convert quality code to text
-                    fix_status = "Searching..."
-                    if str(qual) == '1': fix_status = "3D Fix"
-                    elif str(qual) == '2': fix_status = "DGPS Fix"
+                                    # NMEA quality and UBX fixType use different codes.
+                    if str(latest_gps.get('t_acc_ns', '')).strip():
+                        fix_status = {
+                            '0': 'No Fix',
+                            '1': 'Dead Reckoning',
+                            '2': '2D Fix',
+                            '3': '3D Fix',
+                            '4': 'GNSS + DR',
+                            '5': 'Time Only',
+                        }.get(str(qual).strip(), 'Unknown')
+                    else:
+                        fix_status = {
+                            '0': 'No Fix',
+                            '1': 'GPS Fix',
+                            '2': 'DGPS Fix',
+                            '3': 'PPS Fix',
+                        }.get(str(qual).strip(), 'Searching...')
                 
                     st.metric("Fix Quality", fix_status)
             else:

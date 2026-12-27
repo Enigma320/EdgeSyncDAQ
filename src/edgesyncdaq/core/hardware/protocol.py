@@ -12,6 +12,7 @@ class HardwareHandler(Protocol):
     """
 
     def close(self) -> None:
+        r"""Release the hardware handle; calls must be safe to repeat."""
         ...
 
     def __enter__(self) -> "HardwareHandler":

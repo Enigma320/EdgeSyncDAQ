@@ -2,6 +2,27 @@
 
 All notable changes to EdgeSyncDAQ are recorded in this file.
 
+## [2.6.0] - 2026-12-27
+
+### Added
+
+- Online and offline IMU clock period tracking with lower-envelope FIFO skew estimation and SPI spike rejection.
+- IMU clock skew logged with board temperature in `record_summary.json`.
+- EuRoC, TUM-VI, MCAP, HDF5, and Parquet dataset exports with both cameras and calibrated IMU columns.
+- Typed `CollectorConfig`, HIL simulator, preflight checks, session verification, and structured logging.
+
+### Changed
+
+- Dataset exporters use EuRoC `camX/data/` layout and consistent seconds timestamps for TUM-VI.
+- `DataCollector` validates settings before opening hardware and copies HIL config instead of mutating it.
+- Sensor queue and frame queue handling, GPS UBX fallback, and ROS 2 bridge skew limits are improved.
+
+### Fixed
+
+- FIFO magnetometer register restore, FIFO watermark clamping, and direct-mode IMU backoff.
+- MCAP unsigned timestamps and `verify_session.py` container bounds checks.
+- Configuration keys now match the `DataCollector` constructor signature.
+
 ## [2.5.0] - 2026-12-26
 
 ### Added

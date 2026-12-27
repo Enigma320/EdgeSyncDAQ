@@ -6,6 +6,7 @@ try:
 except Exception:  # pragma: no cover - hardware dependency
     pylon = None
 import logging
+
 logger = logging.getLogger(__name__)
 
 

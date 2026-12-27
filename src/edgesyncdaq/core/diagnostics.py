@@ -6,12 +6,11 @@ error messages use one lock on the manager.
 """
 from __future__ import annotations
 
-import time
 import threading
+import time
 from collections import deque
-from ..utils.common import TimeKeeper
-from typing import Any, Deque, Dict, List, Optional
 
+from ..utils.common import TimeKeeper
 
 ERROR_LOG_MAXLEN = 200
 __all__ = ["DiagnosticsManager"]
@@ -72,12 +71,20 @@ class DiagnosticsManager:
             # queue was full; those are counted in 'frames_queue_dropped'.
             'frames_queue_dropped': 0,# frames rejected when the queue was full
             'sensors_dropped': 0,# if any sensor_data had dropped
+            'sensor_queue_dropped': 0,# sensor samples dropped on a full queue
+            'csv_write_failures': 0,# failed CSV write operations
+            'csv_rows_dropped': 0,# CSV rows lost in failed writes
             'imu_count': 0,
             'mag_count': 0,
             'bmp_count': 0,
             'gps_count': 0,
             'board_count': 0,          
             'write_count': 0,# number of frames successfully written
+            'frame_m_written': 0,
+            'frame_t_written': 0,
+            'frame_m_write_failures': 0,
+            'frame_t_write_failures': 0,
+            'frames_drain_dropped': 0,
             'start_timestamp': None,
             
             'start_board_temperature_c': None,# starting temperature of board on start_timestamp
@@ -97,6 +104,13 @@ class DiagnosticsManager:
             'delta_t_outliers_count': 0,
             'cam1_grab_failures': 0,
             'imu_fifo_overflows': 0,
+            'imu_overflow_samples': 0,
+            'imu_partial_drain_bursts': 0,
+            'imu_partial_drain_samples': 0,
+            'dry_run_frame_m_bytes': 0,
+            'dry_run_frame_t_bytes': 0,
+            'background_save_mode': 'enabled',
+            'dry_run_enabled': False,
             'lwir_timestamp': {}
         }
          
@@ -366,7 +380,8 @@ class DiagnosticsManager:
         Returns:
             dict: Summary with record times, frame and sensor counts,
             temperature statistics, data quality counters, timestamp
-            metadata, monitoring histories, and errors.
+            metadata, monitoring histories, errors, and an ``error_table``
+            with nonzero loss and failure rows.
         """
 
         if end_timestamp is None:
@@ -415,6 +430,30 @@ class DiagnosticsManager:
             self.data.get('frame_write_fps', 0.0),
         )
 
+        written_m = self.data.get('frame_m_written', 0)
+        written_t = self.data.get('frame_t_written', 0)
+        written_total = written_m + written_t
+        fail_m = self.data.get('frame_m_write_failures', 0)
+        fail_t = self.data.get('frame_t_write_failures', 0)
+        fail_total = fail_m + fail_t
+        queue_dropped = self.data.get('frames_queue_dropped', 0)
+        drain_dropped = self.data.get('frames_drain_dropped', 0)
+        # ``frames_dropped`` is the aggregate of write failures and drain
+        # leftovers. Queue rejects are counted only in
+        # ``frames_queue_dropped``. ``total_lost`` is the non-overlapping
+        # total of all lost frames.
+        total_lost = fail_total + drain_dropped + queue_dropped
+        save_mode = self.data.get('background_save_mode', 'enabled')
+        dry_run = bool(self.data.get('dry_run_enabled', False))
+        if dry_run:
+            unaccounted = 0
+        elif save_mode == 'enabled':
+            unaccounted = total_frames_enqueued - (
+                written_total + fail_total + drain_dropped
+            )
+        else:
+            unaccounted = total_frames_enqueued - written_total
+
         return {
             "record": {
                 "start_timestamp": self.data.get('start_timestamp'),
@@ -431,9 +470,29 @@ class DiagnosticsManager:
                 "basler_enqueued": self.data.get('frame_m_count', 0),
                 "thermal_enqueued": self.data.get('frame_t_count', 0),
                 "total_enqueued": total_frames_enqueued,
-                "queue_dropped": self.data.get('frames_queue_dropped', 0),
+                "basler_written": written_m,
+                "thermal_written": written_t,
+                "written_total": written_total,
+                "basler_write_failures": fail_m,
+                "thermal_write_failures": fail_t,
+                "write_failures_total": fail_total,
+                "queue_dropped": queue_dropped,
+                "drain_dropped": drain_dropped,
+                # Aggregate of write failures and drain leftovers.
                 "dropped": self.data.get('frames_dropped', 0),
+                "total_lost": total_lost,
                 "basler_grab_failures": self.data.get('cam1_grab_failures', 0),
+                "reconciliation": {
+                    "save_mode": save_mode,
+                    "dry_run": dry_run,
+                    "enqueued": total_frames_enqueued,
+                    "written": written_total,
+                    "queue_dropped": queue_dropped,
+                    "write_failures": fail_total,
+                    "drain_dropped": drain_dropped,
+                    "unaccounted": unaccounted,
+                    "ok": unaccounted == 0,
+                },
 
                 "camera1_enqueue_fps": camera1_avg,
                 "camera2_enqueue_fps": camera2_avg,
@@ -471,6 +530,12 @@ class DiagnosticsManager:
             "sensors": {
                 "imu_fifo_overflows":
                     self.data.get('imu_fifo_overflows', 0),
+                "imu_overflow_samples":
+                    self.data.get('imu_overflow_samples', 0),
+                "imu_partial_drain_bursts":
+                    self.data.get('imu_partial_drain_bursts', 0),
+                "imu_partial_drain_samples":
+                    self.data.get('imu_partial_drain_samples', 0),
                 "imu_count": self.data.get('imu_count', 0),
                 "mag_count": self.data.get('mag_count', 0),
                 "bmp_count": self.data.get('bmp_count', 0),
@@ -481,6 +546,12 @@ class DiagnosticsManager:
             "data_quality": {
                 "sensors_dropped":
                     self.data.get('sensors_dropped', 0),
+                "sensor_queue_dropped":
+                    self.data.get('sensor_queue_dropped', 0),
+                "csv_write_failures":
+                    self.data.get('csv_write_failures', 0),
+                "csv_rows_dropped":
+                    self.data.get('csv_rows_dropped', 0),
                 "frames_queue_dropped":
                     self.data.get('frames_queue_dropped', 0),
                 "frames_dropped":
@@ -490,10 +561,23 @@ class DiagnosticsManager:
                 "delta_t_outliers":
                     self.data.get('delta_t_outliers_count', 0),
                 "imu_fifo_overflows":
-                    self.data.get('imu_fifo_overflows', 0)
+                    self.data.get('imu_fifo_overflows', 0),
+                "imu_overflow_samples":
+                    self.data.get('imu_overflow_samples', 0),
+                "imu_partial_drain_bursts":
+                    self.data.get('imu_partial_drain_bursts', 0),
+                "imu_partial_drain_samples":
+                    self.data.get('imu_partial_drain_samples', 0),
+                "basler_write_failures":
+                    self.data.get('frame_m_write_failures', 0),
+                "thermal_write_failures":
+                    self.data.get('frame_t_write_failures', 0),
+                "frames_drain_dropped":
+                    self.data.get('frames_drain_dropped', 0)
             },
 
             "timestamping": {
+                "imu": dict(self.data.get('imu_clock', {})),
                 "lwir": dict(self.data.get('lwir_timestamp', {})),
                 "camera_sync": dict(self.data.get('camera_sync', {})),
             },
@@ -512,5 +596,81 @@ class DiagnosticsManager:
             },
 
             "errors":
-                list(self.data.get('errors', []))
+                list(self.data.get('errors', [])),
+
+            "error_table": self._build_error_table()
         }
+
+    def _build_error_table(self):
+        r"""Return nonzero loss rows for ``record_summary.json``.
+
+        Caller must hold :attr:`lock`. The table has one row per active
+        loss source. Each row contains ``category`` (``dropped_frames``,
+        ``failed_csv_write``, or ``queue_overflow``), ``source``, ``count``
+        (lost frames, CSV rows, or sensor samples), and ``detail`` text.
+
+        Returns:
+            list[dict]: Rows with positive ``count`` values. A clean session
+            returns an empty list.
+        """
+        rows = []
+
+        def add(category, source, count, detail):
+            try:
+                value = int(count or 0)
+            except (TypeError, ValueError):
+                value = 0
+            if value > 0:
+                rows.append({
+                    "category": category,
+                    "source": source,
+                    "count": value,
+                    "detail": detail,
+                })
+
+        add(
+            "dropped_frames",
+            "basler_frames",
+            self.data.get('frame_m_write_failures', 0),
+            "Basler frame write failures",
+        )
+        add(
+            "dropped_frames",
+            "thermal_frames",
+            self.data.get('frame_t_write_failures', 0),
+            "Thermal frame write failures",
+        )
+        add(
+            "dropped_frames",
+            "frame_queue_drain",
+            self.data.get('frames_drain_dropped', 0),
+            "Frames still queued at shutdown",
+        )
+        csv_failures = self.data.get('csv_write_failures', 0)
+        csv_rows = self.data.get('csv_rows_dropped', 0)
+        add(
+            "failed_csv_write",
+            "csv",
+            csv_rows if csv_rows else csv_failures,
+            f"{csv_failures} failed CSV write operations",
+        )
+        add(
+            "queue_overflow",
+            "frame_queue",
+            self.data.get('frames_queue_dropped', 0),
+            "Frames rejected because the frame queue or shared-memory ring "
+            "was full",
+        )
+        add(
+            "queue_overflow",
+            "sensor_queue",
+            self.data.get('sensor_queue_dropped', 0),
+            "Sensor samples rejected because the sensor queue was full",
+        )
+        add(
+            "queue_overflow",
+            "imu_fifo",
+            self.data.get('imu_overflow_samples', 0),
+            "IMU samples lost in hardware FIFO overflow",
+        )
+        return rows

@@ -13,25 +13,30 @@ import argparse
 import csv
 import json
 import math
+import multiprocessing
 import os
 import random
 import shutil
 import statistics
 import subprocess
 import tempfile
-import threading
 import time
 import traceback
 from datetime import datetime, timezone
 from pathlib import Path
 
-from edgesyncdaq import DataCollector
+from page_cache import (
+    page_cache_pressure_kb,
+    sync_disks,
+    wait_for_page_cache_settle,
+)
 
-from page_cache import sync_disks, wait_for_page_cache_settle
+from edgesyncdaq import DataCollector
 
 THREADS_LIST = (1, 2, 3, 4)
 BUFFER_LIST = (50, 100, 500, 1000)
 RUN_DURATION = 60.0
+WARMUP_SECONDS = 2.0
 REPETITIONS = 3
 SAMPLE_INTERVAL = 1.0
 COOLDOWN_SECONDS = 3.0
@@ -55,6 +60,7 @@ ABLATION_CONFIG = {
     'target_mag_rate': 100,
     'target_bmp_rate': 10,
     'target_gps_rate': 1,
+    'gps_rate_hz': 1,
     'ensure_gps_lock': False,
     'cam1_fps_limit': 30,
     'cam2_fps_limit': 30,
@@ -86,6 +92,10 @@ ABLATION_CONFIG = {
     'acquisition_cores': (0, 1),
     'frame_saver_cores': (2, 3),
     'elevate_imu_priority': True,
+    # Ablation trials run after a manual connectivity check, so skip the
+    # per-trial safe-mode preflight to keep timing comparable.
+    'safe_mode': False,
+    'dry_run': False,
 }
 
 FIELDS = [
@@ -102,7 +112,11 @@ FIELDS = [
     'remaining_threads', 'diagnostic_keys', 'imu_hz', 'imu_fifo_overflows',
     'jitter_p50_ms', 'jitter_p99_ms', 'jitter_p999_ms',
     'camera_delta_mean_ns', 'camera_delta_std_ns', 'camera_delta_p99_ns',
+    'camera_delta_std_raw_ns', 'camera_delta_jitter_ns',
+    'lwir_delta_mean_ns', 'lwir_delta_std_ns', 'lwir_delta_p99_ns',
+    'lwir_delta_std_raw_ns', 'lwir_delta_jitter_ns',
     'cpu_scheduling_mode', 'stress_workers',
+    'warmup_seconds', 'pre_trial_dirty_kb', 'pre_trial_writeback_kb',
 ]
 
 
@@ -116,10 +130,14 @@ def numeric(x):
         return None
 
 
-def history_values(history, field):
+def history_values(history, field, min_timestamp=None):
     result = []
     for item in history or []:
         if isinstance(item, dict):
+            if min_timestamp is not None:
+                ts = numeric(item.get('timestamp'))
+                if ts is None or ts < min_timestamp:
+                    continue
             x = numeric(item.get(field))
             if x is not None:
                 result.append(x)
@@ -175,14 +193,18 @@ def sample_queue_sizes(collector, snapshots):
             snapshots[key].append(val)
 
 
-def imu_latency_percentiles_ms(data_dir):
-    """Percentiles of per-sample latency from imu.csv."""
+def imu_latency_percentiles_ms(data_dir, min_ts_ns=None):
+    """Percentiles of per-sample latency from imu.csv after warm-up."""
     path = Path(data_dir) / 'imu.csv'
     latencies = []
     if path.exists():
         with path.open(newline='', encoding='utf-8') as file:
             reader = csv.DictReader(file)
             for row in reader:
+                if min_ts_ns is not None:
+                    ts = numeric(row.get('ts_ns'))
+                    if ts is None or ts < min_ts_ns:
+                        continue
                 value = numeric(row.get('latency_s'))
                 if value is not None:
                     latencies.append(value * 1000.0)
@@ -193,9 +215,17 @@ def imu_latency_percentiles_ms(data_dir):
     )
 
 
-def camera_delta_stats(data_dir, cam_id=0):
+def camera_delta_stats(data_dir, cam_id=0, min_ts_ns=None):
+    """Return mean, raw std, detrended jitter std, and detrended p99.
+
+    Clock drift (camera crystal minus Pi crystal) adds a linear ramp to the
+    delta. The raw standard deviation counts that ramp as jitter, so the
+    jitter metrics use residuals from a least-squares line fitted against
+    the frame timestamp in seconds, not the row index. This stays correct
+    when frames are dropped or outliers are skipped.
+    """
     path = Path(data_dir) / 'camera.csv'
-    values = []
+    pairs = []
     if path.exists():
         with path.open(newline='', encoding='utf-8') as file:
             reader = csv.DictReader(file)
@@ -203,37 +233,95 @@ def camera_delta_stats(data_dir, cam_id=0):
                 if str(row.get('cam_id', '')).strip() != str(cam_id):
                     continue
                 try:
+                    ts_ns = int(str(row.get('ts_ns', '')).strip())
+                except (TypeError, ValueError):
+                    continue
+                if min_ts_ns is not None and ts_ns < min_ts_ns:
+                    continue
+                try:
                     delta = int(row['delta'].strip())
                 except (KeyError, ValueError):
                     try:
-                        delta = int(round(float(row['delta'].strip())))
-                    except (KeyError, ValueError):
+                        delta_value = float(row['delta'].strip())
+                        if not math.isfinite(delta_value):
+                            continue
+                        delta = int(round(delta_value))
+                    except (KeyError, ValueError, OverflowError):
                         continue
                 if row.get('is_outlier', '').strip().lower() in {'1', 'true'}:
                     continue
-                values.append(delta)
-    if not values:
-        return None, None, None
-    base = values[0]
-    shifted = [value - base for value in values]
-    mean = base + statistics.fmean(shifted)
-    std = statistics.pstdev(shifted) if len(values) > 1 else 0.0
+                pairs.append((ts_ns, delta))
+    if not pairs:
+        return None, None, None, None
+    t0_ns = pairs[0][0]
+    xs = [(ts_ns - t0_ns) / 1e9 for ts_ns, _ in pairs]
+    base = pairs[0][1]
+    shifted = [delta - base for _, delta in pairs]
+    n = len(shifted)
+    mean_shifted = statistics.fmean(shifted)
+    mean = base + mean_shifted
+    raw_std = statistics.pstdev(shifted) if n > 1 else 0.0
+    if n > 1:
+        mx = statistics.fmean(xs)
+        denom = sum((x - mx) ** 2 for x in xs)
+        slope = (
+            sum((x - mx) * (v - mean_shifted)
+                for x, v in zip(xs, shifted)) / denom
+            if denom else 0.0
+        )
+        residuals = [
+            v - (mean_shifted + slope * (x - mx))
+            for x, v in zip(xs, shifted)
+        ]
+        jitter_std = statistics.pstdev(residuals)
+        jitter_p99 = percentile([abs(r) for r in residuals], 99)
+    else:
+        jitter_std = 0.0
+        jitter_p99 = 0.0
     return (
         float(mean),
-        float(std),
-        percentile([abs(value) for value in shifted], 99),
+        float(raw_std),
+        float(jitter_std),
+        float(jitter_p99),
     )
 
 
+def _stress_cpu_worker(stop_event):
+    while not stop_event.is_set():
+        x = 0
+        for _ in range(100000):
+            x = (x * 37 + 17) % 1000003
+        _ = x
+
+
+def _stress_io_worker(stop_event):
+    temp_dir = Path(tempfile.mkdtemp(prefix='edgesyncdaq-stress-'))
+    path = temp_dir / 'stress.bin'
+    try:
+        while not stop_event.is_set():
+            with path.open('wb') as file:
+                file.write(os.urandom(1024 * 1024))
+                file.flush()
+                os.fsync(file.fileno())
+            with path.open('rb') as file:
+                file.read()
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
 class Stressor:
-    """Run a reproducible CPU and I/O load during a benchmark trial."""
+    """Run a reproducible CPU and I/O load during a benchmark trial.
+
+    The fallback uses separate processes, not Python threads, so CPU load is
+    not limited by the GIL of the benchmark process.
+    """
 
     def __init__(self, workers, io=True):
         self.workers = max(1, int(workers))
         self.io = bool(io)
         self.process = None
-        self.stop_event = threading.Event()
-        self.threads = []
+        self.stop_event = multiprocessing.Event()
+        self.processes = []
 
     def start(self):
         stress_ng = shutil.which('stress-ng')
@@ -241,46 +329,30 @@ class Stressor:
             args = [
                 stress_ng,
                 '--cpu', str(self.workers),
-                '--io', str(max(1, self.workers // 2)),
                 '--timeout', '0',
             ]
             if self.io:
-                args += ['--vm', str(max(1, self.workers // 2)), '--vm-bytes', '64M']
+                args += [
+                    '--io', str(max(1, self.workers // 2)),
+                    '--vm', str(max(1, self.workers // 2)), '--vm-bytes', '64M',
+                ]
             self.process = subprocess.Popen(
                 args,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
             return
-        for _ in range(self.workers):
-            thread = threading.Thread(target=self._cpu_worker, daemon=True)
-            thread.start()
-            self.threads.append(thread)
+        targets = [_stress_cpu_worker] * self.workers
         if self.io:
-            thread = threading.Thread(target=self._io_worker, daemon=True)
-            thread.start()
-            self.threads.append(thread)
-
-    def _cpu_worker(self):
-        while not self.stop_event.is_set():
-            x = 0
-            for _ in range(100000):
-                x = (x * 37 + 17) % 1000003
-            _ = x
-
-    def _io_worker(self):
-        temp_dir = Path(tempfile.mkdtemp(prefix='edgesyncdaq-stress-'))
-        path = temp_dir / 'stress.bin'
-        try:
-            while not self.stop_event.is_set():
-                with path.open('wb') as file:
-                    file.write(os.urandom(1024 * 1024))
-                    file.flush()
-                    os.fsync(file.fileno())
-                with path.open('rb') as file:
-                    file.read()
-        finally:
-            shutil.rmtree(temp_dir, ignore_errors=True)
+            targets.append(_stress_io_worker)
+        for target in targets:
+            process = multiprocessing.Process(
+                target=target,
+                args=(self.stop_event,),
+                daemon=True,
+            )
+            process.start()
+            self.processes.append(process)
 
     def stop(self):
         self.stop_event.set()
@@ -294,9 +366,17 @@ class Stressor:
                 except Exception:
                     pass
             self.process = None
-        for thread in self.threads:
-            thread.join(timeout=2.0)
-        self.threads.clear()
+        for process in self.processes:
+            process.join(timeout=2.0)
+            if process.is_alive():
+                process.terminate()
+                process.join(timeout=1.0)
+            if process.is_alive():
+                try:
+                    process.kill()
+                except Exception:
+                    pass
+        self.processes.clear()
 
 
 def profile_variants(profile):
@@ -375,7 +455,12 @@ def run_one(trial, profile, variant, overrides, stress=False, stress_workers=4):
         trial=trial, profile=profile, variant=variant,
         stress='on' if stress else 'off',
         status='failed', error='',
+        warmup_seconds=WARMUP_SECONDS,
     )
+    pressure = page_cache_pressure_kb()
+    if pressure is not None:
+        result['pre_trial_dirty_kb'] = pressure[0]
+        result['pre_trial_writeback_kb'] = pressure[1]
     config = dict(ABLATION_CONFIG)
     config.update(overrides)
     config['duration'] = RUN_DURATION
@@ -399,6 +484,17 @@ def run_one(trial, profile, variant, overrides, stress=False, stress_workers=4):
         if stress:
             stressor = Stressor(stress_workers, io=True)
             stressor.start()
+        # Discard the warm-up window (Page Cache fill, pipeline ramp).
+        if WARMUP_SECONDS > 0:
+            time.sleep(WARMUP_SECONDS)
+        from edgesyncdaq.utils.common import TimeKeeper
+        warm_end_ns = TimeKeeper.get_time_ns()
+        warm_end_s = warm_end_ns / 1e9
+        base_diag = collector.get_diagnostics()
+        root = Path(collector.data_dir)
+        base_bytes = sum(
+            p.stat().st_size for p in root.rglob('*') if p.is_file()
+        )
         t0 = time.monotonic()
         next_sample = t0 + SAMPLE_INTERVAL
         while True:
@@ -433,15 +529,21 @@ def run_one(trial, profile, variant, overrides, stress=False, stress_workers=4):
             raise RuntimeError(f'Threads still running after stop: {remaining}')
         diag = collector.get_diagnostics()
         result['diagnostic_keys'] = ';'.join(sorted(diag.keys()))
-        m, t = diag.get('frame_m_count'), diag.get('frame_t_count')
-        drops = diag.get('frames_dropped')
-        queue_drops = diag.get('frames_queue_dropped', 0)
+
+        def _delta(key, default=0):
+            end = diag.get(key, default)
+            start = base_diag.get(key, default)
+            return (end or 0) - (start or 0)
+
+        m, t = _delta('frame_m_count'), _delta('frame_t_count')
+        drops = _delta('frames_dropped')
+        queue_drops = _delta('frames_queue_dropped')
         result['frame_m_enqueued'] = m
         result['frame_t_enqueued'] = t
         result['frames_dropped'] = drops
         result['frames_queue_dropped'] = queue_drops
-        result['sensors_dropped'] = diag.get('sensors_dropped', 0)
-        result['cam1_grab_failures'] = diag.get('cam1_grab_failures', 0)
+        result['sensors_dropped'] = _delta('sensors_dropped')
+        result['cam1_grab_failures'] = _delta('cam1_grab_failures')
         if all(isinstance(v, (int, float)) for v in (m, t, queue_drops, drops)):
             # frames_dropped is writer-only (write failures + drain leftovers)
             # and excludes frames_queue_dropped, so add both to the numerator.
@@ -452,11 +554,16 @@ def run_one(trial, profile, variant, overrides, stress=False, stress_workers=4):
                 (100 * (queue_drops + drops) / attempted)
                 if attempted else None
             )
-        result['frames_written_reported'] = diag.get('write_count')
-        root = Path(collector.data_dir)
-        result['frames_found_on_disk'] = counts_on_disk(root)
-        if isinstance(m, int) and isinstance(t, int):
-            result['saved_frame_deficit'] = m + t - result['frames_found_on_disk']
+        result['frames_written_reported'] = _delta('write_count')
+        # Disk integrity uses full-session counters and files. A mid-run
+        # snapshot races with warm-up frames still in the frame queue.
+        full_m = int(diag.get('frame_m_count', 0) or 0)
+        full_t = int(diag.get('frame_t_count', 0) or 0)
+        full_drops = int(diag.get('frames_dropped', 0) or 0)
+        total_found = counts_on_disk(root)
+        expected_on_disk = full_m + full_t - full_drops
+        result['frames_found_on_disk'] = total_found
+        result['saved_frame_deficit'] = expected_on_disk - total_found
         result['mean_frame_queue'] = mean_or_none(snapshots['frame'])
         result['max_frame_queue'] = max(snapshots['frame'], default=None)
         result['mean_sensor_queue'] = mean_or_none(snapshots['sensor'])
@@ -466,8 +573,15 @@ def run_one(trial, profile, variant, overrides, stress=False, stress_workers=4):
             ('mean_write_fps', 'frame_write_fps_history', 'value'),
             ('mean_cpu_percent', 'cpu_history', 'cpu'),
         ):
-            result[dest] = mean_or_none(history_values(diag.get(key), value_key))
-        byte_count = sum(p.stat().st_size for p in root.rglob('*') if p.is_file())
+            result[dest] = mean_or_none(
+                history_values(
+                    diag.get(key), value_key, min_timestamp=warm_end_s
+                )
+            )
+        byte_count = (
+            sum(p.stat().st_size for p in root.rglob('*') if p.is_file())
+            - base_bytes
+        )
         result['total_bytes_saved'] = byte_count
         result['total_mib_saved'] = byte_count / (1024 ** 2)
         result['effective_output_mib_s'] = (
@@ -481,18 +595,36 @@ def run_one(trial, profile, variant, overrides, stress=False, stress_workers=4):
             if total_seconds > 0 else None
         )
         result['imu_hz'] = (
-            diag.get('imu_count', 0) / result['recording_seconds']
+            _delta('imu_count') / result['recording_seconds']
             if result['recording_seconds'] else None
         )
-        result['imu_fifo_overflows'] = diag.get('imu_fifo_overflows', 0)
-        p50, p99, p999 = imu_latency_percentiles_ms(collector.data_dir)
+        result['imu_fifo_overflows'] = _delta('imu_fifo_overflows')
+        p50, p99, p999 = imu_latency_percentiles_ms(
+            collector.data_dir, min_ts_ns=warm_end_ns
+        )
         result['jitter_p50_ms'] = p50
         result['jitter_p99_ms'] = p99
         result['jitter_p999_ms'] = p999
-        delta_mean, delta_std, delta_p99 = camera_delta_stats(collector.data_dir)
+        (
+            delta_mean, delta_std_raw, delta_jitter, delta_p99,
+        ) = camera_delta_stats(
+            collector.data_dir, cam_id=0, min_ts_ns=warm_end_ns
+        )
         result['camera_delta_mean_ns'] = delta_mean
-        result['camera_delta_std_ns'] = delta_std
+        result['camera_delta_std_ns'] = delta_std_raw
+        result['camera_delta_std_raw_ns'] = delta_std_raw
+        result['camera_delta_jitter_ns'] = delta_jitter
         result['camera_delta_p99_ns'] = delta_p99
+        (
+            lwir_mean, lwir_std_raw, lwir_jitter, lwir_p99,
+        ) = camera_delta_stats(
+            collector.data_dir, cam_id=1, min_ts_ns=warm_end_ns
+        )
+        result['lwir_delta_mean_ns'] = lwir_mean
+        result['lwir_delta_std_ns'] = lwir_std_raw
+        result['lwir_delta_std_raw_ns'] = lwir_std_raw
+        result['lwir_delta_jitter_ns'] = lwir_jitter
+        result['lwir_delta_p99_ns'] = lwir_p99
         result['cpu_scheduling_mode'] = (
             diag.get('cpu_scheduling', {}).get('mode')
         )
@@ -531,7 +663,7 @@ def run_one(trial, profile, variant, overrides, stress=False, stress_workers=4):
 
 
 def main():
-    global RUN_DURATION
+    global RUN_DURATION, WARMUP_SECONDS
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         '--profile', default='frame-concurrency',
@@ -544,7 +676,9 @@ def main():
     parser.add_argument('--stress-workers', type=int, default=4,
                         help='Number of stress workers')
     parser.add_argument('--duration', type=float, default=RUN_DURATION,
-                        help='Recording length per trial')
+                        help='Recording length per trial (after warm-up)')
+    parser.add_argument('--warmup', type=float, default=WARMUP_SECONDS,
+                        help='Warm-up seconds discarded before each trial')
     trial_group = parser.add_mutually_exclusive_group()
     trial_group.add_argument('--trials', type=int, default=None,
                             help='Trials per variant (alias for --repetitions)')
@@ -561,6 +695,7 @@ def main():
     args = parser.parse_args()
 
     RUN_DURATION = float(args.duration)
+    WARMUP_SECONDS = max(0.0, float(args.warmup))
     repetitions = (
         args.repetitions if args.repetitions is not None
         else (args.trials if args.trials is not None else 3)

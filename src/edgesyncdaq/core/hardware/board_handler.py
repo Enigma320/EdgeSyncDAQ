@@ -1,10 +1,11 @@
 r"""Raspberry Pi board telemetry: temperature, CPU, frequency and I/O."""
 from __future__ import annotations
 
+import logging
 import re
 import shutil
 import subprocess
-import logging
+
 try:
     import psutil
 except Exception:  # pragma: no cover - hardware dependency
@@ -17,6 +18,10 @@ logger = logging.getLogger(__name__)
 THERMAL_PATH = "/sys/class/thermal/thermal_zone0/temp"
 CPU0_FREQ_PATH = "/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq"
 MEMINFO_PATH = "/proc/meminfo"
+THROTTLED_PATHS = (
+    "/sys/devices/platform/soc/soc:firmware/get_throttled",
+    "/sys/class/hwmon/hwmon0/get_throttled",
+)
 
 
 # ---------------------------
@@ -31,9 +36,9 @@ class BoardHandler:
 
     :meth:`read_cpu_telemetry` returns one dictionary with overall CPU %,
     per-core CPU %, the CPU0 frequency, the ``vcgencmd get_throttled``
-    flags, I/O wait %, and the Page Cache dirty and writeback bytes from
-    ``/proc/meminfo``. Missing files or commands give ``None`` for that
-    value and do not stop the other readings.
+    flags, I/O wait %, and the Page Cache dirty and writeback kilobytes
+    (kB) from ``/proc/meminfo``. Missing files or commands give ``None``
+    for that value and do not stop the other readings.
 
     Example:
         >>> board = BoardHandler()
@@ -51,6 +56,26 @@ class BoardHandler:
         self._vcgencmd = None
         self._vcgencmd_checked = False
         logger.info("[BoardHandler] Initialized. Monitoring CPU and Board Temperature.")
+
+    def hardware_info(self):
+        r"""Return Raspberry Pi board model and revision for the manifest."""
+        model = None
+        revision = None
+        try:
+            model_text = self._read_text("/proc/device-tree/model")
+            if model_text:
+                model = model_text.replace("\x00", "").strip()
+        except Exception:
+            pass
+        try:
+            cpuinfo = self._read_text("/proc/cpuinfo") or ""
+            for line in cpuinfo.splitlines():
+                if line.lower().startswith("revision"):
+                    revision = line.split(":", 1)[1].strip()
+                    break
+        except Exception:
+            pass
+        return {"model": model, "revision": revision}
 
     @staticmethod
     def _read_text(path):
@@ -120,6 +145,19 @@ class BoardHandler:
 
         The value is the raw hex flag word, for example ``"0x0"``.
         """
+        # Prefer sysfs (zero process spawning) over vcgencmd.
+        for path in THROTTLED_PATHS:
+            text = self._read_text(path)
+            if text is None:
+                continue
+            match = re.search(r"(0x[0-9a-fA-F]+|\d+)", text)
+            if match:
+                try:
+                    return hex(int(match.group(1), 0))
+                except ValueError:
+                    return match.group(1)
+        # Fallback for hosts without the sysfs node: cache the binary path
+        # and query it (still one process, but only when sysfs is absent).
         if not self._vcgencmd_checked:
             self._vcgencmd_checked = True
             self._vcgencmd = shutil.which("vcgencmd")

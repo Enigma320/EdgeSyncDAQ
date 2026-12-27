@@ -1,17 +1,18 @@
 r"""Native linuxpy V4L2 LWIR camera handler with kernel timestamps."""
 from __future__ import annotations
 
-import time
 import logging
+import select
+import time
+
 try:
     import cv2
 except Exception:  # pragma: no cover - hardware dependency
     cv2 = None
 import numpy as np
+from linuxpy.video.device import BufferType, Device, VideoCapture
 
-from linuxpy.video.device import Device, VideoCapture, BufferType
 from ...utils.common import MovingAverageWithOutlierRejection, TimeKeeper
-
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +39,14 @@ class LwirCameraHandler:
         use_outlier_rejection (bool, optional): Enable outlier rejection in
             the latency filter. Default: ``True``.
         camera_index (int, optional): V4L2 device number. Default: ``0``.
+        use_lower_envelope (bool, optional): Use the sliding lower-envelope
+            linear estimator for delivery latency. Default: ``False``.
+        read_timeout_s (float, optional): Poll timeout per frame read in
+            seconds. Must be non-negative. Default: ``0.2``.
+
+    Raises:
+        ValueError: If ``offset_avg_size`` is not a positive integer or
+            ``calibration_frames`` is less than 1.
 
     Attributes:
         camera (linuxpy.video.device.Device): Open V4L2 device.
@@ -75,10 +84,24 @@ class LwirCameraHandler:
         use_outlier_rejection=True,
         camera_index=0,
         use_lower_envelope=False,
+        read_timeout_s=0.2,
     ):
+        if (
+            isinstance(offset_avg_size, bool)
+            or not isinstance(offset_avg_size, int)
+            or offset_avg_size <= 0
+        ):
+            raise ValueError("offset_avg_size must be a positive integer")
+        if (
+            isinstance(calibration_frames, bool)
+            or not isinstance(calibration_frames, int)
+            or calibration_frames < 1
+        ):
+            raise ValueError("calibration_frames must be at least 1")
         self.camera_index = camera_index
         self.use_lower_envelope = bool(use_lower_envelope)
         self.fps_limit = max_fps_limit
+        self.read_timeout_s = max(0.0, float(read_timeout_s))
 
         # Delivery-latency filter (userspace read time minus kernel capture
         # time). It is delivery latency in camera.csv, never added to timestamps.
@@ -133,12 +156,74 @@ class LwirCameraHandler:
 
         # Calibration runs at recording start, after the GPS wait and delay.
         self.calibration_frames = calibration_frames
+        card = None
+        driver = None
+        bus_info = None
+        try:
+            dev_info = getattr(self.camera, "info", None)
+            if dev_info is not None:
+                card = getattr(dev_info, "card", None)
+                driver = getattr(dev_info, "driver", None)
+                bus_info = getattr(dev_info, "bus_info", None)
+        except Exception:
+            pass
+        self.device_info = {
+            "backend": "v4l2",
+            "camera_index": camera_index,
+            "device": f"/dev/video{camera_index}",
+            "card": card,
+            "driver": driver,
+            "bus_info": bus_info,
+            "serial": None,
+            "model": card,
+            "firmware_version": None,
+            "width": int(self._width),
+            "height": int(self._height),
+            "pixel_format": self._pixelformat,
+            "timestamp_tick_frequency_hz": None,
+        }
+
+    def hardware_info(self):
+        r"""Return LWIR V4L2 camera information for the run manifest."""
+        return dict(getattr(self, "device_info", {}) or {})
 
     def start(self):
         r"""Start V4L2 streaming (VIDIOC_STREAMON) when it is not active."""
         if self.capture is not None and not self._started:
             self.capture.__enter__()
             self._started = True
+
+    def reset_offset(self):
+        r"""Clear the delivery-latency filter for a new recording."""
+        self.offset_avg.reset()
+
+    def _device_fd(self):
+        r"""Return a pollable file descriptor for the V4L2 device, or None."""
+        for name in ("fileno", "fd"):
+            attr = getattr(self.camera, name, None)
+            if callable(attr):
+                try:
+                    return int(attr())
+                except Exception:
+                    pass
+            elif isinstance(attr, int):
+                return attr
+        return None
+
+    def _wait_for_frame(self, timeout):
+        r"""Wait until a frame is ready. Return True when a read can run.
+
+        When the device has no pollable descriptor, return True so the
+        caller keeps the original blocking behaviour.
+        """
+        fd = self._device_fd()
+        if fd is None:
+            return True
+        try:
+            ready, _, _ = select.select([fd], [], [], timeout)
+        except (OSError, ValueError):
+            return True
+        return bool(ready)
 
     # ------------------------------------------------------------------
     # Timestamp handling
@@ -241,6 +326,8 @@ class LwirCameraHandler:
         if self.capture is None or not self._started:
             return False, None
         try:
+            if not self._wait_for_frame(self.read_timeout_s):
+                return False, None
             frame = next(self.capture)
             self.last_read_sys_ns = TimeKeeper.get_time_ns()
 

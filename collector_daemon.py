@@ -1,35 +1,47 @@
+r"""Background daemon that runs EdgeSyncDAQ collection jobs.
+
+Data collection and hardware access stay in this daemon process. The
+Streamlit UI and CLI send commands through shared state files.
+"""
 # collector_daemon.py
-import time
-import os
-import signal
-import sys
 import json
 import logging
 import logging.handlers
+import os
+import signal
+import sys
 import threading
-from edgesyncdaq import DataCollector
-from edgesyncdaq import StateManager
+import time
+
+from edgesyncdaq import DataCollector, StateManager
 from edgesyncdaq.utils.file_lock import file_lock
-
-
+from edgesyncdaq.utils.process_check import pid_looks_like_daemon
+from edgesyncdaq.utils.structured_log import (
+    configure_json_logging,
+    log_event,
+)
 
 logger = logging.getLogger(__name__)
 
 
 def configure_logging():
-    """Set up rotating file logging next to this script and console logging."""
+    """Set up rotating JSON-lines file logging and JSON console logging.
+
+    Each log line is one JSON object with timestamp, level, session_id,
+    thread, event_type, logger, and message fields.
+    """
     log_path = os.path.join(
         os.path.dirname(os.path.abspath(__file__)), "collector_daemon.log"
     )
-    logging.basicConfig(
+    configure_json_logging(
         level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(message)s",
         handlers=[
             logging.handlers.RotatingFileHandler(
                 log_path, maxBytes=5 * 1024 * 1024, backupCount=2
             ),
             logging.StreamHandler(sys.stdout),
         ],
+        replace=True,
     )
 
 # Set by the top-level signal handler; the main loop does the cleanup.
@@ -42,6 +54,13 @@ def _request_shutdown(signum, frame):
 
 
 class PersistentCollector:
+    r"""Manage one collector lifecycle inside the daemon process.
+
+    Args:
+        shutdown_event (threading.Event | None, optional): Shared stop event;
+            ``None`` uses the module-level daemon event.
+    """
+
     def __init__(self, shutdown_event=None):
         self.state_manager = StateManager()
         self.collector = None
@@ -58,13 +77,14 @@ class PersistentCollector:
         """Request shutdown without taking locks or logging."""
         self.shutdown_event.set()
     
-    def start_with_config(self, config):
+    def start_with_config(self, config, command_id=None):
         """Start data collection with given config"""
-        logger.info("Starting collector with config")
+        log_event(logger, logging.INFO, "collector_start_request", "Starting collector with config")
         
         # Save the PID, but save the config only after validation succeeds.
         self.state_manager.save_pid(self.pid)
         self.config = config
+        self.command_id = command_id
         
         try:
             # Create collector from the current configuration.
@@ -72,7 +92,10 @@ class PersistentCollector:
             self.state_manager.save_config(config)
 
             # Publish the starting state so the UI can show it and enable Stop.
-            self._update_state({"status": "starting"})
+            self._update_state(
+                {"status": "starting", "command_id": command_id,
+                 "command_result": "accepted"}
+            )
 
             # Run start_async() in a worker thread, so the daemon keeps
             # polling stop commands and the shutdown event while start_async
@@ -121,9 +144,14 @@ class PersistentCollector:
                             "Startup raised during cancellation: %s",
                             start_result["error"],
                         )
-                    if self.collector is not None:
-                        self.collector.stop_event.set()
-                    self._update_state({"status": "idle"})
+                    self._release_collector()
+                    self._update_state(
+                        {
+                            "status": "idle",
+                            "command_id": command_id,
+                            "command_result": "cancelled",
+                        }
+                    )
                 logger.info("Collector start cancelled")
                 return False
 
@@ -133,31 +161,111 @@ class PersistentCollector:
             success = bool(start_result.get("ok"))
             if success:
                 self.running = True
-                logger.info("Collector started successfully")
+                log_event(
+                    logger, logging.INFO, "collector_started",
+                    "Collector started successfully",
+                )
+                self._update_state({"command_result": "started"})
                 self._update_state_loop()
                 return True
             else:
-                if self.collector.stop_event.is_set():
+                stop_flag = getattr(self.collector, "stop_event", None)
+                cancelled = bool(
+                    stop_flag is not None and stop_flag.is_set()
+                )
+                # A failed start must not leave hardware or writer handles
+                # open while the daemon keeps running.
+                self._release_collector()
+                if cancelled:
                     logger.info("Collector start cancelled")
-                    self._update_state({"status": "idle"})
+                    self._update_state(
+                        {
+                            "status": "idle",
+                            "command_id": command_id,
+                            "command_result": "cancelled",
+                        }
+                    )
                 else:
                     error_msg = "Failed to start collector "
                     logger.error(error_msg)
                     self._update_state(
-                        {"status": "error", "errors": [error_msg]}
+                        {"status": "error", "errors": [error_msg],
+                         "command_result": "failed"}
                     )
                 return False
 
         except Exception as e:
             error_msg = f"Exception starting collector: {str(e)}"
             logger.exception(error_msg)
-            self._update_state({"status": "error", "errors": [error_msg]})
+            self._release_collector()
+            self._update_state(
+                {"status": "error", "errors": [error_msg],
+                 "command_result": "failed"}
+            )
             return False
-    
+
+    def _release_collector(self):
+        r"""Close a collector that did not reach the running state."""
+        collector = self.collector
+        self.collector = None
+        if collector is None:
+            return
+        stop_flag = getattr(collector, "stop_event", None)
+        if stop_flag is not None:
+            try:
+                stop_flag.set()
+            except Exception:
+                pass
+        try:
+            collector.stop_async()
+        except Exception:
+            logger.debug("stop_async cleanup failed", exc_info=True)
+        writer = getattr(collector, "writer", None)
+        if writer is not None:
+            try:
+                writer.close()
+            except Exception:
+                logger.debug("writer cleanup failed", exc_info=True)
+        close_hw = getattr(collector, "close_hardware", None)
+        if callable(close_hw):
+            try:
+                close_hw()
+            except Exception:
+                logger.debug("hardware cleanup failed", exc_info=True)
+
     def _history_record(self, diagnostics):
         """Build one run_history.json record from diagnostics."""
         if not isinstance(diagnostics, dict):
             diagnostics = {}
+        data_dir = None
+        try:
+            candidate = getattr(self.collector, 'data_dir', None)
+            if isinstance(candidate, (str, bytes)) or hasattr(
+                candidate, '__fspath__'
+            ):
+                data_dir = str(candidate)
+        except Exception:
+            data_dir = None
+        summary_hash = None
+        summary_path = None
+        if data_dir:
+            summary_path = os.path.join(data_dir, 'record_summary.json')
+            try:
+                import hashlib
+                if os.path.isfile(summary_path):
+                    digest = hashlib.sha256()
+                    with open(summary_path, 'rb') as handle:
+                        for chunk in iter(lambda: handle.read(65536), b''):
+                            digest.update(chunk)
+                    summary_hash = digest.hexdigest()
+            except OSError:
+                logger.debug(
+                    "Could not hash record_summary.json", exc_info=True
+                )
+        frames_dropped = (
+            int(diagnostics.get('frames_dropped', 0) or 0)
+            + int(diagnostics.get('frames_queue_dropped', 0) or 0)
+        )
         return {
             'Timestamp': time.strftime('%Y-%m-%d %H:%M:%S'),
             'Duration': f"{diagnostics.get('elapsed_time', 0):.1f}s",
@@ -167,11 +275,16 @@ class PersistentCollector:
             ),
             'IMU Samples': diagnostics.get('imu_count', 0),
             'GPS Points': diagnostics.get('gps_count', 0),
+            'Sensors Dropped': diagnostics.get('sensors_dropped', 0),
+            'Frames Dropped': frames_dropped,
+            'Data Dir': data_dir,
+            'Summary SHA256': summary_hash,
+            'Summary Path': summary_path,
         }
 
     def stop(self):
         """Stop data collection and record the run in history."""
-        logger.info("Stopping collector")
+        log_event(logger, logging.INFO, "collector_stop", "Stopping collector")
         diagnostics = None
         try:
             if self.collector:
@@ -290,10 +403,12 @@ class PersistentCollector:
             
                 state_data = {
                     "status": "running",
+                    "command_id": getattr(self, "command_id", None),
+                    "command_result": "running",
                     "start_time": diagnostics.get('start_timestamp'),
                     "elapsed_time": elapsed_time,
                     "duration": duration,
-                    "progress": min(elapsed_time / duration, 1.0) if duration > 0 else 0,
+                    "progress": min(elapsed_time / duration, 1.0)                 if (duration or 0) > 0 else 0,
                     "sensor_queue_size": self.collector.sensor_q_size,
                     "frame_queue_size": self.collector.frame_q_size,
                     **self._diagnostic_state_fields(diagnostics),
@@ -329,9 +444,11 @@ class PersistentCollector:
             
             final_state = {
                 "status": "completed",
+                "command_id": getattr(self, "command_id", None),
+                "command_result": "completed",
                 "start_time": diagnostics.get('start_timestamp'),
                 "elapsed_time": diagnostics.get('elapsed_time', 0),
-                "duration": self.collector.duration if hasattr(self.collector, 'duration') else self.config.get('duration', 0),
+                "duration": (self.collector.duration if hasattr(self.collector, 'duration') else self.config.get('duration', 0)) or 0,
                 "progress": 1.0,
                 "sensor_queue_size": 0,
                 "frame_queue_size": 0,
@@ -360,6 +477,10 @@ class PersistentCollector:
             logger.info(f"Processing command: {cmd['type']}")
             if cmd['type'] == 'stop':
                 self.stop()
+                self._update_state(
+                    {"command_id": cmd.get('id'),
+                     "command_result": "stopped"}
+                )
                 break
             elif cmd['type'] == 'start':
                 # This shouldn't happen in normal operation, but handle it
@@ -378,12 +499,37 @@ class PersistentCollector:
             current_state.update(updates)
             self.state_manager.save_state(current_state)
 
+def _pid_looks_like_daemon(pid):
+    """Backward-compatible alias for the shared daemon PID check."""
+    return pid_looks_like_daemon(pid)
+
+
 def check_existing_instance(state_manager):
-    """Check if collector is already running"""
+    r"""Check if collector is already running.
+
+    Args:
+        state_manager (StateManager): IPC state store for PID and state files.
+
+    Returns:
+        bool: ``True`` if the caller should exit because a daemon is alive.
+    """
     existing_pid = state_manager.load_pid()
     if existing_pid:
         try:
             os.kill(existing_pid, 0)  # Check if process exists
+            if not _pid_looks_like_daemon(existing_pid):
+                logger.info(
+                    f"PID {existing_pid} is not collector_daemon; "
+                    "cleaning up stale PID file"
+                )
+                state_manager.clear_pid()
+                try:
+                    state = state_manager.load_state()
+                    state["status"] = "idle"
+                    state_manager.save_state(state)
+                except Exception:
+                    logger.exception("Could not reset stale collector state")
+                return False
             logger.info(f"Collector already running with PID {existing_pid}")
             return True
         except ProcessLookupError:
@@ -417,6 +563,7 @@ def _read_startup_settings(state_manager):
 
 
 def main():
+    r"""Parse daemon options, run command loops, and handle stop requests."""
     import argparse
     configure_logging()
     
@@ -491,7 +638,11 @@ def main():
     # Optional boot auto-start from the UI startup settings.
     startup = _read_startup_settings(state_manager)
     if startup.get("auto_start_recording"):
-        delay = max(0, int(startup.get("delay_seconds", 0) or 0))
+        try:
+            delay = max(0.0, float(startup.get("delay_seconds", 0) or 0))
+        except (TypeError, ValueError):
+            logger.warning("Invalid startup delay; using 0 seconds")
+            delay = 0.0
         if _shutdown_event.wait(delay):
             with file_lock(state_manager.pid_file):
                 if state_manager.load_pid() == os.getpid():
@@ -519,17 +670,18 @@ def main():
                         collector = PersistentCollector(
                             shutdown_event=_shutdown_event
                         )
-                        collector.start_with_config(cmd['params'])
+                        collector.start_with_config(
+                            cmd['params'], command_id=cmd.get('id')
+                        )
                     elif cmd['type'] == 'stop':
                         logger.info("Stop command received but no collector running")
                         
-                time.sleep(1)
+                _shutdown_event.wait(1)
             except KeyboardInterrupt:
                 raise
             except Exception as e:
                 logger.info(f"Daemon error: {e}")
-                #asyncio.sleep(1)
-                time.sleep(1)
+                _shutdown_event.wait(1)
     except KeyboardInterrupt:
         logger.info("Daemon shutting down...")
     finally:

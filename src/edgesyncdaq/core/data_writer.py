@@ -6,30 +6,45 @@ nanoseconds (``ts_ns``) on the session clock in every CSV file.
 """
 from __future__ import annotations
 
-#data_writer.py (The Persistence Layer)
-import os
 import contextlib
+
+#data_writer.py (The Persistence Layer)
+import logging
+import os
 import queue
 import threading
 import time
-import logging
 from collections import deque
+
 try:
     import cv2
 except Exception:  # pragma: no cover - optional dependency
     cv2 = None
-import numpy as np
-import json
+from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
+
 #from .diagnostics import DiagnosticsManager
 from ..utils.common import set_current_thread_affinity
-from ..utils.file_lock import write_json_file
+from ..utils.structured_log import log_event
 from .diagnostics import ERROR_LOG_MAXLEN
-from pathlib import Path
+from .frame_storage import (
+    BlobFrameStore,
+    DirectoryFrameStore,
+    FrameEncoder,
+    FrameStore,
+    McapFrameStore,
+    ShmFramePipeline,
+    TarFrameStore,
+    open_frame_store,
+)
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["DataWriter"]
+__all__ = [
+    "DataWriter", "FrameStore", "FrameEncoder", "ShmFramePipeline",
+    "DirectoryFrameStore", "BlobFrameStore", "TarFrameStore",
+    "McapFrameStore", "open_frame_store",
+]
 '''
 
 queue.qsize() is notoriously unreliable and inefficient.
@@ -45,9 +60,9 @@ _SENSOR_FILES: Dict[str, Tuple[str, str]] = {
     'imu':     ('imu.csv',     'ts_ns,ax,ay,az,gx,gy,gz,latency_s\n'),
     'mag':     ('mag.csv',     'ts_ns,mx_uT,my_uT,mz_uT,latency_s\n'),
     'bmp':     ('bmp.csv',     'ts_ns,temp,pressure,latency_s\n'),
-    'gps':     ('gps.csv',     'ts_ns,latitude,longitude,altitude,altitude_units,num_sats,gps_qual,horizontal_dil,rx_ts_ns\n'),
+    'gps':     ('gps.csv',     'ts_ns,latitude,longitude,altitude,altitude_units,num_sats,gps_qual,horizontal_dil,rx_ts_ns,utc_ns,t_acc_ns,h_acc_mm,v_acc_mm,pdop,vel_n_mps,vel_e_mps,vel_d_mps\n'),
     'board':   ('board.csv',   'ts_ns,temp,cpu_util,cpu_per_core,cpu_freq_mhz,throttled,iowait,dirty_kb,writeback_kb\n'),
-    'camera':  ('camera.csv',  'cam_id,ts_ns,delta,is_outlier\n'),
+    'camera':  ('camera.csv',  'cam_id,ts_ns,delta,is_outlier,delivery_ns\n'),
 }
 
 class DataWriter:
@@ -70,9 +85,28 @@ class DataWriter:
     batches of ``frame_writer_batch_size``.
 
     All CSV timestamp columns are named ``ts_ns`` and hold int64
-    nanoseconds on the session clock.     ``camera.csv`` uses this same unit.
+    nanoseconds on the session clock. ``camera.csv`` uses this same unit.
 
     Args:
+        max_flush_interval (float | None, optional): Max CSV flush interval in
+            seconds. Default: ``None``.
+        frame_saver_cores (tuple[int, ...] | None, optional): CPU cores for
+            saver threads. Default: ``(2, 3)``.
+        pin_threads (bool, optional): Apply thread CPU affinity.
+            Default: ``True``.
+        frame_storage (str, optional): ``directory``, ``blob``, ``tar``, or
+            ``mcap``. Default: ``"directory"``.
+        storage_buffer_bytes (int, optional): Stream buffer size in bytes.
+            Default: ``4 MiB``.
+        fsync_mode (str, optional): ``none``, ``end``, or ``periodic``.
+            Default: ``"end"``.
+        frame_worker_backend (str, optional): ``sync``, ``thread``, or
+            ``shm_process``. Default: ``"thread"``.
+        jpeg_encoder (str, optional): ``opencv``, ``turbojpeg``, or ``raw_npy``.
+            Default: ``"opencv"``.
+        shm_ring_slots (int, optional): Shared-memory ring slots. Default: ``32``.
+        num_frame_saver_threads (int, optional): Frame saver thread count.
+            Default: ``2``.
         data_dir (str | os.PathLike): Output folder of the session.
         sensor_q (queue.Queue | None): Sensor queue, or ``None`` for the
             synchronous path.
@@ -115,6 +149,13 @@ class DataWriter:
         max_flush_interval: Optional[float] = None,
         frame_saver_cores: Optional[Tuple[int, ...]] = (2, 3),
         pin_threads: bool = True,
+        frame_storage: str = "directory",
+        storage_buffer_bytes: int = 4 * 1024 * 1024,
+        fsync_mode: str = "end",
+        frame_worker_backend: str = "thread",
+        jpeg_encoder: str = "opencv",
+        shm_ring_slots: int = 32,
+        num_frame_saver_threads: int = 2,
     ) -> None:
         
         self.data_dir = data_dir
@@ -132,11 +173,33 @@ class DataWriter:
         self.max_flush_interval = max_flush_interval
         self.frame_saver_cores = frame_saver_cores
         self.pin_threads = bool(pin_threads)
+        self.frame_storage = str(frame_storage or "directory").lower()
+        self.storage_buffer_bytes = int(storage_buffer_bytes)
+        self.fsync_mode = str(fsync_mode or "end").lower()
+        self.frame_worker_backend = str(
+            frame_worker_backend or "thread"
+        ).lower()
+        self.jpeg_encoder = str(jpeg_encoder or "opencv").lower()
+        self.shm_ring_slots = max(1, int(shm_ring_slots))
+        self.num_frame_saver_threads = max(1, int(num_frame_saver_threads))
+        self.encoder = FrameEncoder(
+            self.compress_frames, self.compression_quality,
+            self.jpeg_encoder,
+        )
+        self.store = open_frame_store(
+            self.frame_storage, self.data_dir,
+            self.storage_buffer_bytes, self.fsync_mode,
+        )
+        self._pipeline = None
+        self._pipeline_lock = threading.Lock()
+        self._store_closed = False
         self.ext = ".jpg" if self.compress_frames else ".npy"
-        # Set after all producer threads have stopped. Saver loops may exit
-        # when this is set and their queue is empty, even if a sentinel was
-        # lost because the queue was full.
+        # Separate end-of-stream flags. Frame savers push camera.csv rows
+        # into the sensor queue, so the sensor saver must stay alive until
+        # every frame saver has finished.
         self.producers_done = threading.Event()
+        self.frame_producers_done = threading.Event()
+        self.sensor_producers_done = threading.Event()
 
     @staticmethod
     def _to_ts_ns(ts):
@@ -153,28 +216,31 @@ class DataWriter:
         Returns:
             int: Time in nanoseconds.
         """
-        if (
-            isinstance(ts, int)
-            and not isinstance(ts, bool)
-            and abs(ts) > 1_000_000_000_000
-        ):
-            return ts
+        if hasattr(ts, "item") and not isinstance(ts, (int, float)):
+            try:
+                ts = ts.item()
+            except (TypeError, ValueError):
+                pass
+        if isinstance(ts, int) and abs(ts) > 1_000_000_000_000:
+            return int(ts)
         return int(round(float(ts) * 1_000_000_000))
 
     @classmethod
     def _gps_ts_ns(cls, data):
-        r"""Choose the GPS row timestamp in nanoseconds.
+        r"""Return the GPS row timestamp in session-clock nanoseconds.
+
+        The row timestamp is always the session receive time, so GPS rows
+        share one time base with every other sensor CSV. The NMEA UTC fix
+        time is written in its own ``utc_ns`` column.
 
         Args:
             data (dict): GPS fix dictionary.
 
         Returns:
-            int: NMEA UTC fix time in nanoseconds when present, else the
-            receive time in nanoseconds.
+            int: Receive time in nanoseconds on the session clock.
         """
-        utc_ts = data.get('utc_timestamp')
-        if utc_ts is not None:
-            return cls._to_ts_ns(utc_ts)
+        if data.get('rx_ts_ns') is not None:
+            return int(data['rx_ts_ns'])
         return cls._to_ts_ns(data['sys_timestamp'])
 
     def open_sync_files(self):
@@ -185,14 +251,26 @@ class DataWriter:
         """
         self.sync_files = {}
         try:
-            for typ, (filename, header) in _SENSOR_FILES.items():
-                handle = open(os.path.join(self.data_dir, filename), 'w')
+            for typ, (filename, _header) in _SENSOR_FILES.items():
+                handle = open(
+                    os.path.join(self.data_dir, filename),
+                    'w', encoding='utf-8', newline=''
+                )
                 self.sync_files[typ] = handle
-                handle.write(header)
+                handle.write(self._sensor_header(typ))
         except Exception:
             self.close_sync_files()
             raise
         
+    def _sensor_header(self, typ):
+        filename, header = _SENSOR_FILES[typ]
+        if typ == "camera" and getattr(self.store, "has_offsets", False):
+            header = (
+                "cam_id,ts_ns,delta,is_outlier,delivery_ns,"
+                "byte_offset,byte_length\n"
+            )
+        return header
+
     @staticmethod
     def _csv_text(value):
         r"""Return a CSV cell with ``None`` written as an empty string."""
@@ -261,13 +339,40 @@ class DataWriter:
             gps_qual = cls._csv_text(data.get('gps_qual', ''))
             h_dil = cls._csv_text(data.get('horizontal_dil', ''))
             ts_ns = cls._gps_ts_ns(data)
-            rx_ts_ns = cls._to_ts_ns(data['sys_timestamp'])
-            rows.append(('gps', f"{ts_ns},{lat},{lon},{alt},{alt_units},{num_sats},{gps_qual},{h_dil},{rx_ts_ns}\n"))
+            rx_ts_ns = (
+                int(data['rx_ts_ns'])
+                if data.get('rx_ts_ns') is not None
+                else cls._to_ts_ns(data['sys_timestamp'])
+            )
+            utc_ts = data.get('utc_timestamp')
+            utc_ns = (
+                int(data['utc_ns'])
+                if data.get('utc_ns') is not None
+                else (cls._to_ts_ns(utc_ts) if utc_ts is not None else '')
+            )
+            extras = ",".join(
+                str(cls._csv_text(data.get(key, '')))
+                for key in (
+                    't_acc_ns', 'h_acc_mm', 'v_acc_mm', 'pdop',
+                    'vel_n_mps', 'vel_e_mps', 'vel_d_mps',
+                )
+            )
+            rows.append(('gps', f"{ts_ns},{lat},{lon},{alt},{alt_units},{num_sats},{gps_qual},{h_dil},{rx_ts_ns},{utc_ns},{extras}\n"))
         elif typ == 'board':
             rows.append(('board', cls._board_line(data) + "\n"))
         elif typ == 'camera':
-            cam_id, cam_ts, delta, is_outlier = data
-            rows.append(('camera', f"{cam_id},{int(cam_ts)},{delta},{int(is_outlier)}\n"))
+            cam_id, cam_ts, delta, is_outlier = data[:4]
+            delivery = data[4] if len(data) > 4 and data[4] is not None else ''
+            if len(data) >= 7:
+                byte_offset = data[5]
+                byte_length = data[6]
+                rows.append((
+                    'camera',
+                    f"{cam_id},{int(cam_ts)},{delta},{int(is_outlier)},"
+                    f"{delivery},{byte_offset},{byte_length}\n",
+                ))
+            else:
+                rows.append(('camera', f"{cam_id},{int(cam_ts)},{delta},{int(is_outlier)},{delivery}\n"))
         else:
             raise ValueError(f"Unknown sensor type: {typ}")
         return rows
@@ -284,9 +389,8 @@ class DataWriter:
 
         Args:
             typ (str): Sensor type: ``"imu"``, ``"imu_batch"``, ``"mag"``,
-                ``"bmp"``, ``"gps"``, ``"board"``, ``"camera"``, or
-                ``"latency"``. ``"imu_batch"`` data is a list of IMU sample
-                tuples.
+                ``"bmp"``, ``"gps"``, ``"board"``, or ``"camera"``.
+                ``"imu_batch"`` data is a list of IMU sample tuples.
             data: Sensor payload. The shape depends on ``typ``.
 
         Returns:
@@ -299,30 +403,56 @@ class DataWriter:
             return True
         except Exception as e:
             error_msg = f"[DataWriter] Synchronous sensor save error: {str(e)}"
-            logger.warning(error_msg)
-            self._record_error(error_msg)
             dropped = 1
             if typ == 'imu_batch' and isinstance(data, (list, tuple)):
                 dropped = len(data)
+            log_event(
+                logger, logging.WARNING, "csv_write_failed", error_msg,
+                sensor=typ, rows=dropped, error=str(e),
+            )
+            self._record_error(error_msg)
             self._inc_diag('sensors_dropped', dropped)
+            self._inc_diag('csv_write_failures', 1)
+            self._inc_diag('csv_rows_dropped', dropped)
             return False
 
-    def save_frame_synchronously(self, typ, data, ts):
+    def extend_camera_row(self, camera_row, storage_info):
+        r"""Append byte offset and length for container-backed stores."""
+        if camera_row is None:
+            return None
+        if not getattr(self.store, "has_offsets", False):
+            return camera_row
+        base = list(camera_row[:5])
+        while len(base) < 5:
+            base.append("")
+        if storage_info is None:
+            offset, length = "", ""
+        else:
+            offset, length = int(storage_info[0]), int(storage_info[1])
+        return tuple(base) + (offset, length)
+
+    def save_frame_synchronously(self, typ, data, ts, camera_row=None):
         r"""Save one frame directly to disk without a queue.
 
         This method is used for benchmarking and ablation studies.
-
-        Args:
-            typ (str): Frame folder, ``"frame_m"`` or ``"frame_t"``.
-            data (numpy.ndarray): Frame image data.
-            ts (int): Frame timestamp in nanoseconds, used in the filename.
         """
         try:
-            self._save_frame(typ, data, ts)
+            storage_info = self._save_frame(typ, data, ts)
+            if camera_row is not None:
+                extended = self.extend_camera_row(camera_row, storage_info)
+                if self.sensor_q is not None:
+                    self.write_camera_payload(extended)
+                else:
+                    self.save_sensor_synchronously('camera', extended)
             return True
         except Exception as save_err:
-            self._log_error(f"[DataWriter] Failed to save frame {ts}: {save_err}",
-                            drop_key='frames_dropped')
+            self._log_error(
+                f"[DataWriter] Failed to save frame {ts}: {save_err}",
+                drop_key='frames_dropped',
+                event_type='frame_write_failed',
+                imtype=typ, ts=ts, error=str(save_err),
+            )
+            self._inc_diag(f'{typ}_write_failures')
             return False
                 
 
@@ -366,7 +496,7 @@ class DataWriter:
                             'w', encoding='utf-8',
                         )
                     )
-                    _handle.write(_header)
+                    _handle.write(self._sensor_header(_typ))
                     _files[_typ] = _handle
                 f_imu = _files['imu']
                 f_mag = _files['mag']
@@ -392,6 +522,8 @@ class DataWriter:
                         # queued before it are written.
                         eos_received = True
                         return
+                    typ = None
+                    data = None
                     try:
                         typ, data = item
 
@@ -403,8 +535,6 @@ class DataWriter:
                             buffered_count += 1
                     except Exception as e:
                         error_msg = f"[DataWriter] Sensor sample error: {str(e)}"
-                        logger.warning(error_msg)
-                        self._record_error(error_msg)
                         dropped = 1
                         try:
                             if typ == 'imu_batch' and isinstance(
@@ -413,10 +543,19 @@ class DataWriter:
                                 dropped = len(data)
                         except Exception:
                             dropped = 1
+                        log_event(
+                            logger, logging.WARNING,
+                            "sensor_sample_failed", error_msg,
+                            sensor=typ, rows=dropped, error=str(e),
+                        )
+                        self._record_error(error_msg)
                         self._inc_diag('sensors_dropped', dropped)
 
                 while True:
-                    producers_finished = self.producers_done.is_set()
+                    producers_finished = (
+                        self.sensor_producers_done.is_set()
+                        or self.producers_done.is_set()
+                    )
                     queue_empty = self.sensor_q.empty()
                     drained = (
                         (eos_received or producers_finished) and queue_empty
@@ -486,9 +625,19 @@ class DataWriter:
                                     f_camera.write(''.join(buffer))
                             except Exception as e:
                                 error_msg = f"[DataWriter] {sensor_type} save error: {str(e)}"
-                                logger.warning(error_msg)
+                                dropped = len(buffer)
+                                log_event(
+                                    logger, logging.WARNING,
+                                    "csv_write_failed", error_msg,
+                                    sensor=sensor_type, rows=dropped,
+                                    error=str(e),
+                                )
                                 self._record_error(error_msg)
-                                self._inc_diag('sensors_dropped', len(buffer))
+                                self._inc_diag('sensors_dropped', dropped)
+                                self._inc_diag('csv_write_failures', 1)
+                                self._inc_diag(
+                                    'csv_rows_dropped', dropped
+                                )
                     last_flush = time.monotonic()
 
                     # Clear sensor buffers after write
@@ -496,11 +645,33 @@ class DataWriter:
                         buffer.clear()
                     buffered_count = 0
 
+                # Durable close: push buffered data to the device once at
+                # shutdown (not per batch). Page Cache coalescing stays on
+                # during the recording.
+                for _handle in _files.values():
+                    try:
+                        _handle.flush()
+                        os.fsync(_handle.fileno())
+                    except (OSError, ValueError):
+                        logger.debug(
+                            "[DataWriter] fsync failed at saver shutdown",
+                            exc_info=True,
+                        )
+
         except Exception as e:
             error_msg = f"[DataWriter] Sensor saver loop error: {str(e)}"
-            logger.warning(error_msg)
+            log_event(
+                logger, logging.WARNING, "sensor_saver_failed",
+                error_msg, error=str(e),
+            )
             self._record_error(error_msg)
-            pass
+            # Rows already framed in memory will never reach disk after this
+            # fatal loop error, so count them as dropped.
+            remaining = sum(
+                len(buffer) for buffer in sensor_buffers.values()
+            )
+            if remaining:
+                self._inc_diag('sensors_dropped', remaining)
 
     def frame_saver_loop(self, stop_event):
         r"""Consume frame queue items and save each frame to disk.
@@ -521,6 +692,12 @@ class DataWriter:
         if getattr(self, "pin_threads", True) and self.frame_saver_cores:
             set_current_thread_affinity(self.frame_saver_cores)
 
+        if self.frame_worker_backend == "shm_process":
+            pipeline = self._pipeline
+            if pipeline is not None:
+                self._pipeline_saver_loop(stop_event, pipeline)
+                return
+
         try:
             while True:
                 timeout = 0.05 if stop_event.is_set() else 0.1
@@ -528,7 +705,10 @@ class DataWriter:
                     first = self.frame_q.get(timeout=timeout)
                 except queue.Empty:
                     if (
-                        self.producers_done.is_set()
+                        (
+                            self.frame_producers_done.is_set()
+                            or self.producers_done.is_set()
+                        )
                         and self.frame_q.empty()
                     ):
                         break
@@ -549,72 +729,151 @@ class DataWriter:
                         break
                     batch.append(extra)
 
-                for typ, data, ts in batch:
+                for item in batch:
+                    if len(item) == 4:
+                        typ, data, ts, camera_row = item
+                    else:
+                        typ, data, ts = item
+                        camera_row = None
                     try:
-                        self._save_frame(typ, data, ts)
+                        storage_info = self._save_frame(typ, data, ts)
                     except Exception as save_err:
                         self._log_error(
                             f"[DataWriter] Failed to save frame {ts}: {save_err}",
                             drop_key='frames_dropped',
+                            event_type='frame_write_failed',
+                            imtype=typ, ts=ts, error=str(save_err),
                         )
+                        self._inc_diag(f'{typ}_write_failures')
+                    else:
+                        if camera_row is not None:
+                            self.write_camera_payload(
+                                self.extend_camera_row(
+                                    camera_row, storage_info
+                                )
+                            )
                 if eos:
                     break
         except Exception as e:
-            self._log_error(f"[DataWriter] Frame saver loop error: {e}")
+            self._log_error(
+                f"[DataWriter] Frame saver loop error: {e}",
+                event_type='frame_saver_failed', error=str(e),
+            )
 
-    def _save_frame(self, typ, data, ts):
-        r"""Save one frame in the selected format.
+    def _pipeline_saver_loop(self, stop_event, pipeline):
+        """Consume encoded results from shared-memory worker processes."""
+        try:
+            while True:
+                item = pipeline.get_result(timeout=0.05)
+                if item is None:
+                    done = (
+                        self.frame_producers_done.is_set()
+                        or self.producers_done.is_set()
+                    )
+                    if done and not pipeline.has_pending():
+                        item = pipeline.get_result(timeout=0.01)
+                        if item is None:
+                            break
+                    else:
+                        continue
+                (
+                    cam_key, _slot_idx, typ, ts, camera_row, payload, ext,
+                ) = item
+                if cam_key is None or ext is None or isinstance(payload, str):
+                    self._log_error(
+                        f"[DataWriter] Shared-memory worker error: {payload}",
+                        drop_key='frames_dropped',
+                        event_type='frame_worker_failed',
+                        imtype=typ, ts=ts, error=str(payload),
+                    )
+                    self._inc_diag(f'{typ}_write_failures')
+                    continue
+                try:
+                    storage_info = self._save_encoded_frame(
+                        typ, int(ts), payload, ext or self.ext
+                    )
+                except Exception as save_err:
+                    self._log_error(
+                        f"[DataWriter] Failed to save frame {ts}: {save_err}",
+                        drop_key='frames_dropped',
+                        event_type='frame_write_failed',
+                        imtype=typ, ts=ts, error=str(save_err),
+                    )
+                    self._inc_diag(f'{typ}_write_failures')
+                else:
+                    if camera_row is not None:
+                        self.write_camera_payload(
+                            self.extend_camera_row(camera_row, storage_info)
+                        )
+        except Exception as exc:
+            self._log_error(
+                f"[DataWriter] Frame saver loop error: {exc}",
+                event_type='frame_saver_failed', error=str(exc),
+            )
 
-        16-bit unsigned frames are always saved as lossless 16-bit PNG.
-        Other frames are encoded as JPEG by OpenCV (``cv2.imencode``), which
-        accepts the OpenCV BGR layout directly without a channel swap.
-        When ``compress_frames`` is ``False``, the raw array is saved with
-        ``numpy.save``.
+    def start_frame_pipeline(self):
+        r"""Start shared-memory encoder workers for the ``shm_process`` backend."""
+        if self.frame_worker_backend != "shm_process":
+            return
+        with self._pipeline_lock:
+            if self._store_closed or self._pipeline is not None:
+                return
+            self._pipeline = ShmFramePipeline(
+                self.data_dir,
+                slots=self.shm_ring_slots,
+                workers=max(1, int(getattr(self, "num_frame_saver_threads", 2) or 2)),
+                jpeg_encoder=self.jpeg_encoder,
+                compress_frames=self.compress_frames,
+                compression_quality=self.compression_quality,
+                worker_cores=self.frame_saver_cores,
+            )
+            self._pipeline.start()
+
+    def submit_frame(self, typ, data, ts, camera_row=None):
+        """Submit one raw frame to the shared-memory process pipeline."""
+        self.start_frame_pipeline()
+        pipeline = self._pipeline
+        if pipeline is None:
+            return False
+        return pipeline.submit(typ, data, ts, camera_row)
+
+    def write_camera_payload(self, payload):
+        r"""Log one camera.csv row after its frame file was written.
+
+        In queued mode the row goes through the sensor queue so the single
+        sensor saver owns the camera.csv handle. When the sensor queue is
+        disabled, the locked synchronous writer is used instead.
 
         Args:
-            typ (str): Frame folder, ``"frame_m"`` or ``"frame_t"``.
-            data (numpy.ndarray): Frame image data.
-            ts (int): Frame timestamp in nanoseconds, used in the filename.
-
-        Raises:
-            OSError: If the image cannot be written.
+            payload (tuple): ``(cam_id, ts_ns, delta, is_outlier, delivery)``.
         """
-        if cv2 is None:
-            raise ImportError("cv2 is required for frame encoding")
-        arr = np.asarray(data)
-        if not self.compress_frames:
-            fname = os.path.join(self.data_dir, typ, f"{ts}{self.ext}")
-            np.save(fname, arr)
-        elif arr.dtype == np.uint16:
-            # 16-bit thermal data: JPEG cannot store it. Encode with OpenCV
-            # for faster lossless PNG output on ARM.
-            fname = os.path.join(self.data_dir, typ, f"{ts}.png")
-            ok, buf = cv2.imencode(
-                ".png", arr, [int(cv2.IMWRITE_PNG_COMPRESSION), 1]
+        if payload is None:
+            return True
+        if self.sensor_q is None:
+            return self.save_sensor_synchronously('camera', payload)
+        try:
+            self.sensor_q.put_nowait(('camera', payload))
+            return True
+        except queue.Full:
+            self._log_error(
+                "[DataWriter] Sensor queue full; camera.csv row dropped",
+                drop_key='sensors_dropped',
+                event_type='queue_overflow',
+                source='sensor_queue', kind='camera_csv',
             )
-            if not ok:
-                raise OSError(f"PNG encoding failed for {fname}")
-            with open(fname, "wb") as f:
-                f.write(memoryview(buf))
-        else:
-            fname = os.path.join(self.data_dir, typ, f"{ts}{self.ext}")
-            # OpenCV frames are BGR; cv2.imencode expects that layout, so no
-            # channel copy is needed. It copies only if a view is not
-            # contiguous. Drop an alpha channel if one is present.
-            if arr.ndim == 3 and arr.shape[2] == 4:
-                arr = arr[..., :3]
-            arr = np.ascontiguousarray(arr)
-            quality = int(min(100, max(0, self.compression_quality)))
-            ok, buf = cv2.imencode(
-                ".jpg",
-                arr,
-                [int(cv2.IMWRITE_JPEG_QUALITY), quality],
-            )
-            if not ok:
-                raise OSError(f"JPEG encoding failed for {fname}")
-            with open(fname, "wb") as f:
-                f.write(memoryview(buf))
-        self._inc_diag("write_count") # for write FPS
+            self._inc_diag('sensor_queue_dropped', 1)
+            return False
+
+    def _save_encoded_frame(self, typ, ts, payload, ext):
+        offset, length = self.store.append(typ, int(ts), payload, ext)
+        self._inc_diag("write_count")
+        self._inc_diag(f"{typ}_written")
+        return offset, length
+
+    def _save_frame(self, typ, data, ts):
+        r"""Encode one frame and append its bytes to the frame store."""
+        payload, ext = self.encoder.encode(data, typ)
+        return self._save_encoded_frame(typ, ts, payload, ext)
     
     def _record_error(self, msg: str) -> None:
         r"""Append an error message to the bounded diagnostics error deque.
@@ -629,7 +888,13 @@ class DataWriter:
                 self.diag['errors'] = errors
             errors.append(msg)
 
-    def _log_error(self, msg: str, drop_key: Optional[str] = None) -> None:
+    def _log_error(
+        self,
+        msg: str,
+        drop_key: Optional[str] = None,
+        event_type: str = "writer_error",
+        **fields: Any,
+    ) -> None:
         r"""Log an error, store it in diagnostics, and count an optional drop.
 
         Args:
@@ -637,8 +902,11 @@ class DataWriter:
             drop_key (str | None, optional): Diagnostics counter to
                 increase, for example ``"frames_dropped"``.
                 Default: ``None``.
+            event_type (str, optional): Structured event type.
+                Default: ``"writer_error"``.
+            **fields: Extra values for the structured log line.
         """
-        logger.warning(msg)
+        log_event(logger, logging.WARNING, event_type, msg, **fields)
         self._record_error(msg)
         if drop_key:
             self._inc_diag(drop_key)
@@ -663,18 +931,112 @@ class DataWriter:
             for f in list(self.sync_files.values()):
                 try:
                     f.flush()
+                    try:
+                        os.fsync(f.fileno())
+                    except (OSError, ValueError):
+                        logger.debug(
+                            "[DataWriter] sync file fsync failed",
+                            exc_info=True,
+                        )
                     f.close()
                 except Exception:
                     logger.debug(
                         "[DataWriter] sync file close failed", exc_info=True
                     )
             self.sync_files = {}
+        if not getattr(self, "_store_closed", False):
+            try:
+                self.store.close()
+            except Exception:
+                logger.debug("Frame store close failed", exc_info=True)
+            self._store_closed = True
+
+    def _sort_camera_csv(self) -> None:
+        r"""Sort camera.csv by (cam_id, ts_ns) without loading rows in memory.
+
+        The method keeps only byte offsets and integer sort keys per row.
+        It then copies the original lines in sorted order to a temp file
+        and replaces the CSV atomically. Malformed rows are kept at the end
+        so no recorded line is lost.
+        """
+        path = Path(self.data_dir) / "camera.csv"
+        if not path.is_file():
+            return
+        tmp = path.with_suffix(".csv.tmp")
+        try:
+            order = []
+            with path.open("rb") as handle:
+                header = handle.readline()
+                if not header:
+                    return
+                fieldnames = [
+                    field.strip().strip('"')
+                    for field in header.decode(
+                        "utf-8", errors="replace"
+                    ).strip().split(",")
+                ]
+                if "ts_ns" not in fieldnames or "cam_id" not in fieldnames:
+                    return
+                cam_index = fieldnames.index("cam_id")
+                ts_index = fieldnames.index("ts_ns")
+                while True:
+                    offset = handle.tell()
+                    line = handle.readline()
+                    if not line:
+                        break
+                    if not line.strip():
+                        continue
+                    parts = line.decode(
+                        "utf-8", errors="replace"
+                    ).rstrip("\r\n").split(",")
+                    try:
+                        cam_id = int(parts[cam_index] or 0)
+                        ts_ns = int(parts[ts_index] or 0)
+                        key = (cam_id, ts_ns)
+                    except (IndexError, ValueError):
+                        key = (1 << 62, 0)
+                    order.append((key, offset))
+            if not order:
+                return
+            order.sort(key=lambda item: item[0])
+            with path.open("rb") as src, tmp.open("wb") as dst:
+                dst.write(header)
+                for _key, offset in order:
+                    src.seek(offset)
+                    line = src.readline()
+                    if not line:
+                        continue
+                    if not line.endswith(b"\n"):
+                        line += b"\n"
+                    dst.write(line)
+            os.replace(tmp, path)
+        except Exception as exc:
+            logger.warning(
+                "Could not sort camera CSV %s; keeping existing order: %s",
+                path,
+                exc,
+            )
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
     def close(self):
-        r"""Close the writer and its synchronous files.
-
-        Returns:
-            bool: Always ``True``.
-        """
+        r"""Close the writer, frame store, and worker processes."""
         self.close_sync_files()
+        self._sort_camera_csv()
+        with self._pipeline_lock:
+            pipeline = self._pipeline
+            self._pipeline = None
+        if pipeline is not None:
+            try:
+                pipeline.close()
+            except Exception:
+                logger.debug("Frame pipeline close failed", exc_info=True)
+        if not self._store_closed:
+            try:
+                self.store.close()
+            except Exception:
+                logger.debug("Frame store close failed", exc_info=True)
+            self._store_closed = True
         return True

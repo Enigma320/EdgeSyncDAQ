@@ -8,9 +8,7 @@ import threading
 import time
 from unittest import mock
 
-import pytest
-
-from edgesyncdaq.core.data_writer import DataWriter, _SENSOR_FILES
+from edgesyncdaq.core.data_writer import _SENSOR_FILES, DataWriter
 
 
 def make_writer(path, sensor_q=None, buffer_size=1000):
@@ -70,7 +68,7 @@ def test_bmp_line_has_four_fields_with_latency(tmp_path):
     assert read_lines(tmp_path / "bmp.csv")[1] == "30000000000,21.75,1008.5,0.125"
 
 
-def test_gps_line_has_nine_fields_in_order(tmp_path):
+def test_gps_line_has_seventeen_fields_in_order(tmp_path):
     writer = make_writer(tmp_path)
     writer.open_sync_files()
     writer.save_sensor_synchronously(
@@ -90,7 +88,8 @@ def test_gps_line_has_nine_fields_in_order(tmp_path):
     writer.close_sync_files()
 
     assert read_lines(tmp_path / "gps.csv")[1] == (
-        "100000000000,53.35,-6.26,20.0,M,9,1,0.9,100400000000"
+        "100400000000,53.35,-6.26,20.0,M,9,1,0.9,100400000000,100000000000"
+        ",,,,,,,"
     )
 
 
@@ -103,9 +102,10 @@ def test_gps_line_uses_receive_time_without_utc_stamp(tmp_path):
     writer.close_sync_files()
 
     fields = read_lines(tmp_path / "gps.csv")[1].split(",")
-    assert len(fields) == 9
+    assert len(fields) == 17
     assert fields[0] == "200500000000"
-    assert fields[-1] == "200500000000"
+    assert fields[8] == "200500000000"
+    assert fields[9] == ""
     # Missing fields are written as empty columns, not as "None".
     assert fields[3:8] == ["", "", "", "", ""]
 
@@ -129,8 +129,8 @@ def test_camera_line_writes_outlier_flag_as_int(tmp_path):
     writer.close_sync_files()
 
     lines = read_lines(tmp_path / "camera.csv")
-    assert lines[1] == "cam,50,0.002,1"
-    assert lines[2] == "cam,51,0.003,0"
+    assert lines[1] == "cam,50,0.002,1,"
+    assert lines[2] == "cam,51,0.003,0,"
 
 
 def test_bad_sample_is_logged_and_counted_as_dropped(tmp_path):
@@ -226,8 +226,11 @@ def test_queued_loop_writes_gps_and_camera_lines(tmp_path):
     stop_event = threading.Event()
     writer.sensor_saver_loop(stop_event)
 
-    assert read_lines(tmp_path / "gps.csv")[1] == "100000000000,1,2,3,M,4,1,0.5,100200000000"
-    assert read_lines(tmp_path / "camera.csv")[1] == "cam,50,0.002,1"
+    assert read_lines(tmp_path / "gps.csv")[1] == (
+        "100200000000,1,2,3,M,4,1,0.5,100200000000,100000000000"
+        ",,,,,,,"
+    )
+    assert read_lines(tmp_path / "camera.csv")[1] == "cam,50,0.002,1,"
     assert read_lines(tmp_path / "board.csv")[1] == (
         "40000000000,50.0,,,,,,,"
     )

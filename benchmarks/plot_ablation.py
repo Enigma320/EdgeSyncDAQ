@@ -10,11 +10,13 @@ These plots do not validate acquisition/drop accounting.
 """
 import argparse
 from pathlib import Path
+
+import matplotlib
 import numpy as np
 import pandas as pd
-import matplotlib
+
 matplotlib.use('Agg')  # Compatible with headless Raspberry Pi sessions.
-import matplotlib.pyplot as plt
+import matplotlib.pyplot as plt  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 RESULTS_DIR = HERE / 'results'

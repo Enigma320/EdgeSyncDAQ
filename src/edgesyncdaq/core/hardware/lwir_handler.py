@@ -1,8 +1,9 @@
 r"""LWIR thermal camera handler for the OpenCV/V4L2 backend."""
 from __future__ import annotations
 
-import time
 import logging
+import time
+
 try:
     import cv2
 except Exception:  # pragma: no cover - hardware dependency
@@ -36,6 +37,10 @@ class LwirCameraHandler:
             calibrate the offset at open. Default: ``10``.
         use_outlier_rejection (bool, optional): Enable outlier rejection in
             the offset filter. Default: ``True``.
+        camera_index (int, optional): OpenCV/V4L2 camera device number.
+            Default: ``0``.
+        use_lower_envelope (bool, optional): Use the sliding lower-envelope
+            linear estimator instead of the moving average. Default: ``False``.
 
     Attributes:
         camera (cv2.VideoCapture): Open OpenCV capture object.
@@ -51,10 +56,25 @@ class LwirCameraHandler:
 
     POS_MSEC_DOMAIN = "pos_msec"
     MONOTONIC_DOMAIN = "monotonic"
+    # Repeated non-advancing POS_MSEC samples needed before the domain
+    # switches permanently to monotonic arrival time.
+    POS_MSEC_STALE_LIMIT = 3
     # The camera timestamp needs the offset filter to reach the session clock.
     timestamps_pre_synced = False
 
     def __init__(self, max_fps_limit=None, offset_avg_size=200, calibration_frames=10, use_outlier_rejection=True, camera_index=0, use_lower_envelope=False):
+        if (
+            isinstance(offset_avg_size, bool)
+            or not isinstance(offset_avg_size, int)
+            or offset_avg_size < 1
+        ):
+            raise ValueError("offset_avg_size must be a positive integer")
+        if (
+            isinstance(calibration_frames, bool)
+            or not isinstance(calibration_frames, int)
+            or calibration_frames < 1
+        ):
+            raise ValueError("calibration_frames must be a positive integer")
         self.camera_index = camera_index
         self.use_lower_envelope = bool(use_lower_envelope)
         self.fps_limit = max_fps_limit
@@ -83,10 +103,10 @@ class LwirCameraHandler:
 
         # Timestamp state
         self.last_timestamp_ns = None
+        self.last_timestamp_domain = None
         self._last_ts_in_domain = None
         self._last_pos_ns = None
-        # Map camera timestamps to their clock domain.
-        self._cam_ns_domains = {}
+        self._pos_stale_count = 0
         # Monotonic reference taken at open, used for the monotonic domain.
         self._open_mono_ns = time.monotonic_ns()
         self._domain = None
@@ -107,6 +127,34 @@ class LwirCameraHandler:
 
         # Calibration runs at recording start, after the GPS wait and delay.
         self.calibration_frames = calibration_frames
+        self.device_info = {
+            "backend": "opencv",
+            "camera_index": camera_index,
+            "serial": None,
+            "model": None,
+            "firmware_version": None,
+            "timestamp_tick_frequency_hz": None,
+            "width": None,
+            "height": None,
+            "fps": None,
+        }
+        for key, prop in (
+            ("width", "CAP_PROP_FRAME_WIDTH"),
+            ("height", "CAP_PROP_FRAME_HEIGHT"),
+            ("fps", "CAP_PROP_FPS"),
+        ):
+            prop_id = getattr(cv2, prop, None)
+            if prop_id is not None:
+                try:
+                    value = self.camera.get(prop_id)
+                    if value is not None and float(value) > 0:
+                        self.device_info[key] = float(value)
+                except Exception:
+                    pass
+
+    def hardware_info(self):
+        r"""Return LWIR camera information for the run manifest."""
+        return dict(getattr(self, "device_info", {}) or {})
 
     @property
     def offset_avg(self):
@@ -191,19 +239,29 @@ class LwirCameraHandler:
         )
         if pos_valid:
             self._last_pos_ns = raw_pos_ns
+            self._pos_stale_count = 0
+        else:
+            self._pos_stale_count = getattr(self, "_pos_stale_count", 0) + 1
 
         domain_changed = False
         if self._domain is None:
             self._domain = self.POS_MSEC_DOMAIN if pos_valid else self.MONOTONIC_DOMAIN
             domain_changed = True
             logger.info(f"[LWIR] Timestamp domain: {self._domain}")
-        elif self._domain == self.POS_MSEC_DOMAIN and not pos_valid:
-            # POS_MSEC stopped advancing (or is not supported). Stay in the
-            # monotonic domain for the rest of the session.
-            previous_domain = self._domain
+        elif (
+            self._domain == self.POS_MSEC_DOMAIN
+            and not pos_valid
+            and self._pos_stale_count >= self.POS_MSEC_STALE_LIMIT
+        ):
+            # POS_MSEC stopped advancing for several frames (or was never
+            # valid). Switch to the monotonic domain once.
             self._domain = self.MONOTONIC_DOMAIN
             domain_changed = True
-            logger.warning("[LWIR] POS_MSEC is not usable; switching to monotonic timestamp domain")
+            logger.warning(
+                "[LWIR] POS_MSEC did not advance for %d frames; switching "
+                "to monotonic timestamp domain",
+                self._pos_stale_count,
+            )
             # Seed the monotonic filter so get_synced_ts() does not use an
             # empty filter after the domain switch.
             try:
@@ -216,11 +274,11 @@ class LwirCameraHandler:
                 pass
 
         if self._domain == self.POS_MSEC_DOMAIN:
-            cam_ns = raw_pos_ns
+            cam_ns = raw_pos_ns if raw_pos_ns > 0 else (self._last_pos_ns or 0)
         else:
             cam_ns = time.monotonic_ns() - self._open_mono_ns
 
-        self._cam_ns_domains[cam_ns] = self._domain
+        self.last_timestamp_domain = self._domain
 
         # Guarantee strictly increasing timestamps inside the active domain.
         if domain_changed:
@@ -259,7 +317,6 @@ class LwirCameraHandler:
                 delta = sys_ns - cam_ns
                 domain = self._domain or self.MONOTONIC_DOMAIN
                 self._offset_avgs[domain].update(delta, t_cam=cam_ns)
-                self._cam_ns_domains[cam_ns] = domain
                 counter += 1
 
             if period:
@@ -281,6 +338,16 @@ class LwirCameraHandler:
             )
         logger.info(f"[thermalCamera] Initial offset calibration finished; offset_avg={self.offset_avg.mean()}")
 
+    def reset_offset(self):
+        r"""Clear both clock-domain offset filters.
+
+        Call this at recording start after the session clock is anchored, so
+        deltas from a previous session or anchor cannot leak into the new
+        recording.
+        """
+        for offset_filter in self._offset_avgs.values():
+            offset_filter.reset()
+
     def get_synced_ts(self, cam_ns, domain=None):
         r"""Convert a camera timestamp to seconds on the session clock.
 
@@ -288,13 +355,13 @@ class LwirCameraHandler:
             cam_ns (int): Camera timestamp in nanoseconds in one timestamp
                 domain.
             domain (str | None, optional): Timestamp domain for ``cam_ns``.
-                When ``None``, the domain recorded for ``cam_ns`` is used.
+                When ``None``, the active domain is used.
 
         Returns:
             float: Session time in seconds.
         """
         if domain is None:
-            domain = self._cam_ns_domains.get(cam_ns, self._domain)
+            domain = self.last_timestamp_domain or self._domain
         if domain is None:
             domain = self.MONOTONIC_DOMAIN
         offset_filter = self._offset_avgs.get(

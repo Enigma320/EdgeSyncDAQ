@@ -6,6 +6,7 @@
 [![Platform](https://img.shields.io/badge/Platform-Raspberry%20Pi%205-C51A4A.svg)](https://www.raspberrypi.com/)
 [![UI](https://img.shields.io/badge/UI-Streamlit-FF4B4B.svg)](https://streamlit.io/)
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+[![Tests](https://github.com/Enigma320/EdgeSyncDAQ/actions/workflows/tests.yml/badge.svg)](https://github.com/Enigma320/EdgeSyncDAQ/actions/workflows/tests.yml)
 
 **EdgeSyncDAQ** is a decoupled, multi-threaded data acquisition (DAQ) software framework designed for reliable, high-throughput, temporally synchronized multimodal dataset collection on resource-constrained embedded Linux platforms. Running on a Raspberry Pi 5, it concurrently captures and aligns data from a thermal infrared camera, a high-speed monochrome industrial camera, a 1000 Hz inertial measurement unit (IMU), a magnetometer, a barometer, a GNSS receiver, and onboard system telemetry while mitigating SD card I/O and CPU bottlenecks.
 
@@ -99,10 +100,8 @@ EdgeSyncDAQ/
 │   └── Makefile
 ├── benchmarks/                          # Unified benchmarking suite
 │   ├── README.md                        # How to run the suite
-│   ├── run_ablation.py                  # Basic factorial ablation runner (threads × buffer size)
-│   ├── run_ablation.py  # Randomized, multi-trial ablation runner with disk verification
-│   ├── plot_ablation.py                 # Seaborn heatmap generator for basic ablation results
-│   ├── plot_ablation.py      # Headless Matplotlib heatmap & summary generator
+│   ├── run_ablation.py                  # Randomized, multi-trial ablation runner with disk verification
+│   ├── plot_ablation.py                 # Headless Matplotlib heatmap & summary generator
 │   ├── results/                         # Ablation CSV and JSONL results
 │   └── plots/                           # Generated heatmaps and summary statistics
 ├── scripts/                             # Helper tools
@@ -290,9 +289,9 @@ data/YYYY-MM-DD_HH-MM-SS/
 ├── imu.csv              # ts_ns,ax,ay,az,gx,gy,gz,latency_s
 ├── mag.csv              # ts_ns,mx_uT,my_uT,mz_uT,latency_s (µT, FUSE ROM sensitivity corrected)
 ├── bmp.csv              # ts_ns,temp,pressure,latency_s
-├── gps.csv              # ts_ns,latitude,longitude,altitude,altitude_units,num_sats,gps_qual,horizontal_dil,rx_ts_ns (ts_ns = NMEA UTC fix time; rx_ts_ns = receive time)
-├── board.csv            # ts_ns,temp,cpu_util (Raspberry Pi 5 SoC °C & CPU %)
-├── camera.csv           # cam_id,ts_ns,delta,is_outlier (0=Basler, 1=LWIR; delta is delivery latency in ns)
+├── gps.csv              # ts_ns,latitude,longitude,altitude,altitude_units,num_sats,gps_qual,horizontal_dil,rx_ts_ns,utc_ns (ts_ns = session receive time; utc_ns = NMEA UTC fix time)
+├── board.csv            # ts_ns,temp,cpu_util,cpu_per_core,cpu_freq_mhz,throttled,iowait,dirty_kb,writeback_kb
+├── camera.csv           # cam_id,ts_ns,delta,is_outlier,delivery_ns (0=Basler, 1=LWIR; delta meaning depends on timestamp mode)
 └── record_summary.json  # Post-processed session metadata, FPS, thermal & clock-delta stats
 ```
 

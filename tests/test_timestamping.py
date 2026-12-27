@@ -11,15 +11,14 @@ import numpy as np
 import pytest
 
 from edgesyncdaq.core.data_collector import DataCollector
-from edgesyncdaq.core.hardware.lwir_handler_v4l2 import LwirCameraHandler
 from edgesyncdaq.core.diagnostics import DiagnosticsManager
 from edgesyncdaq.core.hardware import sensor_handler
+from edgesyncdaq.core.hardware.lwir_handler_v4l2 import LwirCameraHandler
 from edgesyncdaq.core.hardware.sensor_handler import SensorHandler
 from edgesyncdaq.utils.common import (
     MovingAverageWithOutlierRejection,
     TimeKeeper,
 )
-
 
 # ----------------------------------------------------------------- IMU FIFO
 
@@ -100,6 +99,39 @@ def test_fifo_bursts_follow_a_faster_imu_clock_without_forward_ratchet():
     # drift ahead of the Pi clock.
     age_ns = fake_now_ns[0] - newest[-1]
     assert 0 <= age_ns <= 2.0 * dt_nominal * 1e9
+
+
+def test_imu_clock_skew_lower_envelope_rejects_spi_spikes():
+    dt_nominal = 0.001
+    expected_skew_ppm = 800.0
+    real_dt = dt_nominal * (1.0 + expected_skew_ppm * 1e-6)
+    sens = make_fifo_sensor(dt_nominal)
+    start_ns = 1_000 * 1_000_000_000
+    fake_now_ns = [start_ns]
+
+    with mock.patch.object(
+        sensor_handler.TimeKeeper,
+        "get_time_ns",
+        side_effect=lambda: fake_now_ns[0],
+    ):
+        for i in range(400):
+            # Transient 20 ms SPI preemption spike on every sixth burst.
+            spike_ns = 20_000_000 if i % 6 == 5 else 0
+            fake_now_ns[0] = (
+                start_ns + int(round((i + 1) * 10 * real_dt * 1e9))
+                + spike_ns
+            )
+            sens.spi.set_samples(10)
+            samples = sens.read_fifo()
+            assert len(samples) == 10
+
+    metadata = sens.get_imu_clock_metadata()
+    assert metadata["locked"] is True
+    assert metadata["estimated_period_ns"] == pytest.approx(
+        real_dt * 1e9, abs=200.0
+    )
+    assert metadata["skew_ppm"] == pytest.approx(expected_skew_ppm, abs=20.0)
+    assert metadata["skew_ppm_history"]
 
 
 def test_grey16_frame_uses_the_16_bit_path():
@@ -247,8 +279,10 @@ def make_lwir_collector(cam, stop_event):
     collector._save_sensor_procedure = (
         lambda name, data, count=True: calls.append((name, data))
     )
-    def _save_frame(typ, img, ts):
+    def _save_frame(typ, img, ts, camera_row=None):
         calls.append((typ, img, ts))
+        if camera_row is not None:
+            calls.append(("camera", camera_row))
         return True
 
     collector._save_frame_procedure = _save_frame
@@ -281,8 +315,9 @@ def test_v4l2_lwir_loop_keeps_capture_time_and_logs_delivery_latency():
     assert camera[1] == cam_ns
     assert frame[2] == cam_ns
     assert not any(c[0] == "latency" for c in calls)
-    # LWIR delivery latency is already in camera.csv (delta).
+    # LWIR delivery latency is already in camera.csv (delta and delivery).
     assert camera[2] == delivery
+    assert camera[4] == delivery
     # The loop no longer closes the camera; close_hardware owns teardown.
     assert not cam.closed
 

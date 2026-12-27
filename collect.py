@@ -1,26 +1,30 @@
-from edgesyncdaq import DataCollector, StateManager
-import sys
-import logging
-import inspect
+r"""CLI wrapper that starts collection directly or through the daemon."""
 import json
-import tempfile
+import logging
 import os
-import subprocess
 import signal
+import subprocess
+import sys
+import tempfile
 import time
 from pathlib import Path
 
+from edgesyncdaq import DataCollector, StateManager
+from edgesyncdaq.utils.process_check import pid_looks_like_daemon
+from edgesyncdaq.utils.structured_log import configure_json_logging
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)s: %(message)s",
-    handlers=[logging.StreamHandler(sys.stdout)]
-)
+if not logging.getLogger().handlers:
+    configure_json_logging()
 
 logger = logging.getLogger(__name__)
 
 def run_standalone(duration=5.0, **kwargs):
-    """Run data collection in blocking mode (legacy compatibility)"""
+    r"""Run collection in blocking mode until ``duration`` seconds pass.
+
+    Args:
+        duration (float, optional): Recording length in seconds.
+        **kwargs: Extra :class:`DataCollector` settings.
+    """
     collector = DataCollector(duration=duration, **kwargs)
 
     def _handle_signal(signum, frame):
@@ -32,7 +36,12 @@ def run_standalone(duration=5.0, **kwargs):
     collector.start()
 
 def run_daemon(duration=5.0, **kwargs):
-    """Run data collection using the daemon process."""
+    r"""Start collection through the daemon, or queue a command to a live one.
+
+    Args:
+        duration (float, optional): Recording length in seconds.
+        **kwargs: Configuration fields that override CollectorConfig defaults.
+    """
 
     # Build a complete configuration from CollectorConfig, then apply any
     # explicit overrides supplied by the caller.
@@ -51,7 +60,22 @@ def run_daemon(duration=5.0, **kwargs):
     if existing_pid:
         try:
             os.kill(existing_pid, 0)
-            daemon_running = True
+            daemon_running = pid_looks_like_daemon(existing_pid)
+            if not daemon_running:
+                # PID reuse: the stored PID belongs to another process.
+                state_manager.clear_pid()
+                try:
+                    state = state_manager.load_state()
+                    if isinstance(state, dict) and state.get("status") in (
+                        "starting", "running"
+                    ):
+                        state["status"] = "idle"
+                        state_manager.save_state(state)
+                except Exception:
+                    logger.debug(
+                        "Could not reset stale collector state",
+                        exc_info=True,
+                    )
         except ProcessLookupError:
             daemon_running = False
             # Remove the stale PID so the startup poll does not match it.
@@ -62,9 +86,31 @@ def run_daemon(duration=5.0, **kwargs):
             daemon_running = False
 
     if daemon_running:
-        # A daemon is already alive: queue a start command for it.
-        state_manager.save_command('start', config)
-        print("Collector started successfully")
+        # A daemon is already alive: queue a start command and wait for the
+        # daemon acknowledgement in collector_state.json.
+        command = state_manager.save_command('start', config)
+        command_id = command.get('id') if command else None
+        print("Start command sent; waiting for daemon acknowledgement...")
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            state = state_manager.load_state()
+            if (
+                isinstance(state, dict)
+                and command_id is not None
+                and state.get('command_id') == command_id
+            ):
+                result = state.get('command_result')
+                if result in ('started', 'running'):
+                    print("Collector started successfully")
+                    return
+                if result in ('failed', 'cancelled'):
+                    print(
+                        "Error starting collector: "
+                        f"daemon reported {result}"
+                    )
+                    return
+            time.sleep(0.1)
+        print("Error starting collector: no acknowledgement from daemon")
         return
 
     with tempfile.NamedTemporaryFile(
@@ -146,7 +192,8 @@ if __name__ == "__main__":
             target_imu_rate=1000,
             target_mag_rate=100,
             target_bmp_rate=10,
-            target_gps_rate=1
+            target_gps_rate=1,
+            gps_rate_hz=1,
         )
     else:
         print(f"Starting collector for {args.duration} seconds...")
@@ -156,5 +203,6 @@ if __name__ == "__main__":
             target_imu_rate=1000,
             target_mag_rate=100,
             target_bmp_rate=10,
-            target_gps_rate=1
+            target_gps_rate=1,
+            gps_rate_hz=1,
         )

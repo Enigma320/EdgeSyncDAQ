@@ -6,11 +6,12 @@ helpers, and the tail reader for live CSV files.
 """
 from __future__ import annotations
 
-import time
-import os
-import logging
+import bisect
 import collections
+import logging
+import os
 import threading
+import time
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +29,7 @@ class SessionClock:
         self._perf_anchor_ns = time.perf_counter_ns()
 
     def reset_anchor(self):
+        r"""Anchor the clock to the current wall time with a short span."""
         best = None
         for _ in range(7):
             perf_before = time.perf_counter_ns()
@@ -41,12 +43,14 @@ class SessionClock:
             self._perf_anchor_ns = best[2]
 
     def get_time_ns(self):
+        r"""Return anchored time in integer nanoseconds since the Unix epoch."""
         with self._lock:
             wall_anchor = self._wall_anchor_ns
             perf_anchor = self._perf_anchor_ns
         return wall_anchor + (time.perf_counter_ns() - perf_anchor)
 
     def get_time(self):
+        r"""Return anchored time in seconds since the Unix epoch."""
         return self.get_time_ns() / 1e9
 
 
@@ -173,6 +177,8 @@ class MovingAverage:
     """
 
     def __init__(self, size=100):
+        if isinstance(size, bool) or not isinstance(size, int) or size < 1:
+            raise ValueError("size must be a positive integer")
         self.size = size
         self.buf = []
         self.sum = 0
@@ -218,6 +224,11 @@ class MovingAverageWithOutlierRejection:
     ``max_consecutive_rejections`` samples, the filter re-anchors to that
     level. This handles a real clock step without losing data.
 
+    Cost: the accepted values are kept in a sorted list, so each update
+    costs O(log n) for the insert and O(n) to build the MAD deviations.
+    This is not an O(1) filter; it is cheap at camera frame rates for the
+    default window size of 200 samples.
+
     The accepted window also keeps a running sum for :meth:`mean`. Values
     are shifted by the first window value before summation. This keeps
     float64 precision when the deltas are near ``1.7e18`` ns.
@@ -232,9 +243,10 @@ class MovingAverageWithOutlierRejection:
         max_consecutive_rejections (int, optional): Number of rejected
             values in a row that triggers a re-anchor. Set to ``0`` to
             disable re-anchoring. Default: ``10``.
-        reanchor_tolerance_sigma (float, optional): A new rejected value
-            must stay within this many standard deviations of the previous
-            rejected value to extend the rejection run. Default: ``4.0``.
+        reanchor_tolerance_sigma (float, optional): Kept for API
+            compatibility. The current re-anchor rule counts every
+            consecutive rejected value, so OS jitter cannot break a real
+            clock-step run. Default: ``4.0``.
 
     Attributes:
         data (collections.deque): Current window of accepted values.
@@ -251,9 +263,13 @@ class MovingAverageWithOutlierRejection:
                  max_consecutive_rejections=10, reanchor_tolerance_sigma=4.0,
                  min_std_ns=1e5, use_lower_envelope=False,
                  min_envelope_points=3, min_skew_span_s=0.5,
-                 max_skew_ppm=5000.0):
+                 max_skew_ppm=5000.0,
+                 max_negative_residual_ns=1_000_000_000.0):
+        if isinstance(size, bool) or not isinstance(size, int) or size < 1:
+            raise ValueError("size must be a positive integer")
         self.size = size
         self.data = collections.deque(maxlen=size)
+        self._sorted = []
         self.outlier_threshold = outlier_threshold
         self.use_outlier_rejection = use_outlier_rejection
         # Minimum standard deviation floor in nanoseconds. Without it, a
@@ -272,6 +288,9 @@ class MovingAverageWithOutlierRejection:
         self._since_rebuild = 0
         self._reject_run = 0
         self._reject_ref = None
+        self._reject_values = collections.deque(
+            maxlen=max(1, int(max_consecutive_rejections or 1))
+        )
         self.reanchor_count = 0
 
         # Optional sliding lower-envelope linear skew estimator:
@@ -283,7 +302,7 @@ class MovingAverageWithOutlierRejection:
         self.max_skew_ppm = float(max_skew_ppm)
         self._envelope_points = collections.deque(maxlen=size)
         self._env_t_ref = None
-        self._env_y_ref = 0.0
+        self._env_y_ref = 0  # exact int; never cast epoch ns through float
         self._env_intercept = 0.0
         self._env_slope_ns_per_s = 0.0
         self._env_last_t = None
@@ -292,6 +311,30 @@ class MovingAverageWithOutlierRejection:
         self.last_residual_ns = 0.0
         self._env_reject_run = 0
         self._env_reject_ref = None
+        self._env_reject_values = collections.deque(
+            maxlen=max(1, int(max_consecutive_rejections or 1))
+        )
+        self._env_accept_residuals = collections.deque(maxlen=size)
+        # Negative residuals (clock level moves down) are accepted up to
+        # this limit. Upward jitter is gated from observed residual spread.
+        self.max_negative_residual_ns = float(max_negative_residual_ns)
+
+    @staticmethod
+    def _median_mad(values):
+        ordered = sorted(values)
+        n = len(ordered)
+        if n == 0:
+            return 0.0, 0.0
+        if n % 2:
+            med = ordered[n // 2]
+        else:
+            med = 0.5 * (ordered[n // 2 - 1] + ordered[n // 2])
+        deviations = sorted(abs(v - med) for v in ordered)
+        if n % 2:
+            mad = deviations[n // 2]
+        else:
+            mad = 0.5 * (deviations[n // 2 - 1] + deviations[n // 2])
+        return med, mad
 
     @property
     def skew(self):
@@ -307,17 +350,33 @@ class MovingAverageWithOutlierRejection:
             return 0.0
         return self._env_slope_ns_per_s / 1e3
 
+    @property
+    def slope_ns_per_s(self):
+        r"""Return the lower-envelope slope in ns per second of x."""
+        if not self.use_lower_envelope:
+            return 0.0
+        return self._env_slope_ns_per_s
+
+    def _envelope_value_ns(self, t_cam):
+        r"""Return the integer envelope estimate at camera time ``t_cam``."""
+        if not self.use_lower_envelope or self._env_t_ref is None:
+            return 0
+        x_s = (t_cam - self._env_t_ref) / 1e9
+        residual = self._env_intercept + self._env_slope_ns_per_s * x_s
+        # Keep the epoch-scale part as an exact int. Casting it through
+        # float64 quantizes non-round epoch timestamps by up to 256 ns.
+        return int(self._env_y_ref) + int(round(residual))
+
     def estimate_ns(self, t_cam=None):
-        r"""Return the estimated offset in ns at camera time ``t_cam``."""
+        r"""Return the estimated offset in ns at camera time ``t_cam``.
+
+        The estimate is formed as an exact integer part plus a small
+        residual. This avoids float64 rounding of epoch-scale values.
+        """
         if not self.use_lower_envelope or self._env_t_ref is None:
             return 0.0
         query_t = self._env_last_t if t_cam is None else t_cam
-        x_s = (query_t - self._env_t_ref) / 1e9
-        return (
-            self._env_y_ref
-            + self._env_intercept
-            + self._env_slope_ns_per_s * x_s
-        )
+        return float(self._envelope_value_ns(query_t))
 
     def _fit_lower_envelope(self):
         r"""Build the lower convex hull and fit a line to its vertices."""
@@ -349,7 +408,7 @@ class MovingAverageWithOutlierRejection:
         t_last = hull[-1][0]
         span_s = (t_last - t_ref) / 1e9
         self._env_t_ref = t_ref
-        self._env_y_ref = y_ref
+        self._env_y_ref = int(y_ref) if int(y_ref) == y_ref else y_ref
 
         if (
             len(pts) < self.min_envelope_points
@@ -399,41 +458,64 @@ class MovingAverageWithOutlierRejection:
                 t_cam = self._env_seq
                 self._env_seq += 1
             self._env_last_t = t_cam
-            limit = self.outlier_threshold * self.min_std_ns
+            upper_gate = self.outlier_threshold * self.min_std_ns
+            if len(self._env_accept_residuals) >= 2:
+                _, mad = self._median_mad(self._env_accept_residuals)
+                upper_gate = max(
+                    upper_gate, self.outlier_threshold * 1.4826 * mad
+                )
             residual = None
             if self._env_t_ref is not None:
-                residual = float(value) - self.estimate_ns(t_cam)
+                x_s = (t_cam - self._env_t_ref) / 1e9
+                fitted = self._env_intercept + self._env_slope_ns_per_s * x_s
+                # Subtract epoch-scale values before the float cast so the
+                # residual keeps sub-microsecond precision.
+                residual = float(value - self._env_y_ref) - fitted
             if not self.use_outlier_rejection:
                 self._envelope_points.append((t_cam, value))
                 self._fit_lower_envelope()
                 self.last_residual_ns = residual if residual is not None else 0.0
                 return True
-            if residual is None or (-limit <= residual <= limit):
+            accepted = residual is None or (
+                -self.max_negative_residual_ns <= residual <= upper_gate
+            )
+            if accepted:
                 self._envelope_points.append((t_cam, value))
                 self._fit_lower_envelope()
                 self.last_residual_ns = residual if residual is not None else 0.0
+                if residual is not None:
+                    self._env_accept_residuals.append(residual)
                 self._env_reject_run = 0
                 self._env_reject_ref = None
+                self._env_reject_values.clear()
                 return True
 
-            # A stable run of large residuals means the clock level moved.
-            # Re-anchor in either direction instead of letting one outlier
-            # pull the lower hull down.
+            # A stable cluster of rejected values means the clock level
+            # moved. Jitter with a wide internal spread must not trigger a
+            # false re-anchor; re-anchor to the cluster median when the
+            # internal MAD is low compared with the step size.
             if self.max_consecutive_rejections and self.max_consecutive_rejections > 0:
-                tolerance = max(
-                    self.reanchor_tolerance_sigma * self.min_std_ns, 1.0
-                )
-                if (
-                    self._env_reject_ref is None
-                    or abs(residual - self._env_reject_ref) > tolerance
-                ):
+                if self._env_reject_ref is None:
                     self._env_reject_ref = residual
-                    self._env_reject_run = 0
                 self._env_reject_run += 1
+                self._env_reject_values.append(float(residual))
                 if self._env_reject_run >= self.max_consecutive_rejections:
-                    self.reset(value, t_cam=t_cam)
-                    self.reanchor_count += 1
-                    return True
+                    med_res, mad_res = self._median_mad(
+                        self._env_reject_values
+                    )
+                    stable = mad_res == 0.0 or (
+                        1.4826 * mad_res
+                        <= max(0.5 * abs(med_res), 3.0 * self.min_std_ns)
+                    )
+                    if stable:
+                        # Convert the residual median back to a raw value
+                        # near this sample's envelope line. Keep the epoch
+                        # nanosecond integer exact; float64 cannot represent
+                        # every integer near 1.7e18.
+                        target = int(value) + int(round(med_res - residual))
+                        self.reset(target, t_cam=t_cam)
+                        self.reanchor_count += 1
+                        return True
             self.last_residual_ns = residual
             return False
 
@@ -447,9 +529,11 @@ class MovingAverageWithOutlierRejection:
             self._append_value(value)
             return True
 
-        # Rolling median and MAD over the accepted window. A sorted list of
-        # up to `size` values costs microseconds at camera frame rates.
-        window = sorted(self.data)
+        # Median from the incrementally sorted accepted window. The MAD is
+        # computed from the accepted window in O(n log n) time.
+        window = self._sorted
+        if len(window) != n:
+            window = sorted(self.data)
         if n % 2:
             median = window[n // 2]
         else:
@@ -463,25 +547,30 @@ class MovingAverageWithOutlierRejection:
         effective_sigma = max(1.4826 * mad, self.min_std_ns)
         if abs(value - median) > self.outlier_threshold * effective_sigma:
             if self.max_consecutive_rejections and self.max_consecutive_rejections > 0:
-                tolerance = max(
-                    self.reanchor_tolerance_sigma * effective_sigma, 1.0
-                )
-                if self._reject_ref is None or abs(value - self._reject_ref) > tolerance:
-                    # This is a different value, start a new run.
+                # Count every consecutive rejected value. Re-anchor only
+                # when their internal MAD is low compared with the step, so
+                # wide OS jitter cannot move the filter to a false level.
+                if self._reject_ref is None:
                     self._reject_ref = value
-                    self._reject_run = 0
                 self._reject_run += 1
+                self._reject_values.append(value)
                 if self._reject_run >= self.max_consecutive_rejections:
-                    # A stable run of rejected values: the level has moved.
-                    # Re-anchor the filter to the new level and accept it.
-                    self.reset(value)
-                    self.reanchor_count += 1
-                    return True
+                    med_rej, mad_rej = self._median_mad(self._reject_values)
+                    step = abs(med_rej - median)
+                    stable = mad_rej == 0.0 or (
+                        1.4826 * mad_rej
+                        <= max(0.5 * step, 3.0 * self.min_std_ns)
+                    )
+                    if stable:
+                        self.reset(med_rej)
+                        self.reanchor_count += 1
+                        return True
             # Outlier detected! Reject it and return False
             return False
 
         self._reject_run = 0
         self._reject_ref = None
+        self._reject_values.clear()
         self._append_value(value)
         return True
 
@@ -500,19 +589,24 @@ class MovingAverageWithOutlierRejection:
                 nanoseconds for lower-envelope mode. Default: ``None``.
         """
         self.data.clear()
+        self._sorted = []
         self._baseline = None
         self.sum = 0.0
         self._since_rebuild = 0
         self._reject_run = 0
         self._reject_ref = None
+        self._reject_values.clear()
         self._envelope_points.clear()
         self._env_t_ref = None
+        self._env_y_ref = 0
         self._env_intercept = 0.0
         self._env_slope_ns_per_s = 0.0
         self._env_last_t = None
         self.last_residual_ns = 0.0
         self._env_reject_run = 0
         self._env_reject_ref = None
+        self._env_reject_values.clear()
+        self._env_accept_residuals.clear()
         if value is not None:
             if self.use_lower_envelope:
                 if t_cam is None:
@@ -525,7 +619,8 @@ class MovingAverageWithOutlierRejection:
                 self._append_value(value)
 
     def _rebuild(self):
-        r"""Rebuild the running sums from the current window."""
+        r"""Rebuild the sorted window and running sums."""
+        self._sorted = sorted(self.data)
         self._baseline = self.data[0] if self.data else None
         if self._baseline is None:
             self.sum = 0.0
@@ -548,8 +643,12 @@ class MovingAverageWithOutlierRejection:
         if len(self.data) == self.size:
             oldest = self.data[0] - self._baseline
             self.sum -= oldest
+            remove_index = bisect.bisect_left(self._sorted, self.data[0])
+            if remove_index < len(self._sorted):
+                del self._sorted[remove_index]
 
         self.data.append(value)
+        bisect.insort(self._sorted, value)
         shifted = value - self._baseline
         self.sum += shifted
         self._since_rebuild += 1
@@ -595,7 +694,8 @@ class MovingAverageWithOutlierRejection:
         if self.use_lower_envelope:
             if self._env_last_t is None:
                 return 0
-            return round(self.estimate_ns(t_cam))
+            query_t = self._env_last_t if t_cam is None else t_cam
+            return self._envelope_value_ns(query_t)
         if not self.data:
             return 0
         return self._baseline + round(self.sum / len(self.data))
@@ -632,12 +732,19 @@ def read_last_line_from(f, block_size=8192):
         str: The last complete line, without the newline.
 
     Raises:
+        ValueError: If ``block_size`` is not a positive integer.
         IndexError: The file is empty or has no complete line.
 
     Example:
         >>> with open("data/session/imu.csv", "rb") as f:
         ...     line = read_last_line_from(f)
     """
+    if (
+        isinstance(block_size, bool)
+        or not isinstance(block_size, int)
+        or block_size < 1
+    ):
+        raise ValueError("block_size must be a positive integer")
     f.seek(0, 2)  # 2 is SEEK_END
     pos = f.tell()
     if pos == 0:

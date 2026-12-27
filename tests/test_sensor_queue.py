@@ -8,8 +8,6 @@ import queue
 import time
 from unittest import mock
 
-import pytest
-
 from edgesyncdaq.core.data_collector import DataCollector
 from edgesyncdaq.core.diagnostics import DiagnosticsManager
 

@@ -2,13 +2,13 @@ r"""File-based IPC state store shared by the daemon and the Streamlit UI."""
 from __future__ import annotations
 
 # state_manager.py
-import json
 import logging
 import os
 import time
 import uuid
 from pathlib import Path
-from ..utils.file_lock import write_json_file, read_json_file, file_lock
+
+from ..utils.file_lock import file_lock, read_json_file, write_json_file
 
 logger = logging.getLogger(__name__)
 
@@ -80,7 +80,9 @@ class StateManager:
         state_copy = dict(state_data)
         state_copy['last_update'] = time.time()
 
-        return write_json_file(self.state_file, state_copy)
+        # The state file is written at 1 Hz; fsync on every write causes
+        # periodic ext4 journal commits during recording.
+        return write_json_file(self.state_file, state_copy, fsync=False)
 
     def load_state(self):
         r"""Load the daemon state.
@@ -90,7 +92,8 @@ class StateManager:
             file exists.
         """
         default = self._get_default_state()
-        return read_json_file(self.state_file, default)
+        data = read_json_file(self.state_file, default)
+        return data if isinstance(data, dict) else default
 
     # ============ PID ============
     def save_pid(self, pid):
@@ -108,7 +111,10 @@ class StateManager:
             int | None: Saved process ID, or ``None``.
         """
         data = read_json_file(self.pid_file)
-        return data.get("pid") if data else None
+        if not isinstance(data, dict):
+            return None
+        pid = data.get("pid")
+        return pid if isinstance(pid, int) and not isinstance(pid, bool) else None
 
     def clear_pid(self):
         r"""Delete the PID file when it exists."""
@@ -133,7 +139,8 @@ class StateManager:
         Returns:
             dict | None: Saved settings, or ``None``.
         """
-        return read_json_file(self.config_file)
+        data = read_json_file(self.config_file)
+        return data if isinstance(data, dict) else None
 
     # ============ HISTORY ============
     def add_to_history(self, run_record):
@@ -155,7 +162,8 @@ class StateManager:
         Returns:
             list[dict]: Saved run records, or an empty list.
         """
-        return read_json_file(self.history_file, [])
+        data = read_json_file(self.history_file, [])
+        return data if isinstance(data, list) else []
 
     # ============ COMMANDS ============
     def save_command(self, command_type, params=None):
@@ -166,16 +174,19 @@ class StateManager:
                 ``"stop"``.
             params (dict, optional): Command arguments. Default: ``None``.
         """
+        command_id = uuid.uuid4().hex[:8]
         cmd_file = (
             self.commands_dir
-            / f"cmd_{time.time_ns()}_{uuid.uuid4().hex[:8]}.json"
+            / f"cmd_{time.time_ns()}_{command_id}.json"
         )
         cmd_data = {
+            'id': command_id,
             'type': command_type,
             'params': params or {},
             'timestamp': time.time()
         }
         write_json_file(cmd_file, cmd_data)
+        return cmd_data
 
     def get_pending_commands(self, limit=None):
         r"""Return queued commands and delete their files.
@@ -205,14 +216,31 @@ class StateManager:
             except OSError:
                 return (2, 0, path.name)
 
-        def _remove_command_file(path):
-            for target in (path, Path(f"{path}.lock")):
+        processed_dir = self.commands_dir / "processed"
+        try:
+            processed_dir.mkdir(exist_ok=True)
+        except OSError:
+            processed_dir = None
+
+        def _archive_command_file(path):
+            # Keep a copy of each processed command for crash auditing.
+            archived = False
+            if processed_dir is not None:
                 try:
-                    target.unlink()
+                    os.replace(path, processed_dir / path.name)
+                    archived = True
+                except OSError as e:
+                    logger.warning("Could not archive %s: %s", path, e)
+            if not archived:
+                try:
+                    path.unlink()
                 except FileNotFoundError:
                     pass
                 except OSError as e:
-                    logger.warning("Error removing %s: %s", target, e)
+                    logger.warning("Error removing %s: %s", path, e)
+            # Keep the sidecar lock file. Deleting it while another process
+            # holds the lock lets a new writer create a second lock file for
+            # the same path.
 
         cmd_files = sorted(
             self.commands_dir.glob("cmd_*.json"), key=_order
@@ -223,13 +251,29 @@ class StateManager:
 
         for cmd_file in cmd_files:
             try:
-                data = read_json_file(cmd_file)
-                if data:
-                    commands.append(data)
-                _remove_command_file(cmd_file)
+                # Hold the command lock across read and archive, so a UI
+                # writer cannot race the archive step.
+                with file_lock(cmd_file):
+                    data = read_json_file(cmd_file)
+                    if data:
+                        commands.append(data)
+                    _archive_command_file(cmd_file)
             except Exception as e:
+                # Keep the command file when locking or archiving fails so
+                # the next poll can retry it instead of losing the command.
                 logger.warning("Error processing %s: %s", cmd_file, e)
-                _remove_command_file(cmd_file)
+
+        # Bound the processed folder so command history cannot grow forever.
+        if processed_dir is not None:
+            try:
+                archived = sorted(
+                    processed_dir.glob("cmd_*.json"),
+                    key=lambda p: p.stat().st_mtime_ns,
+                )
+                for old in archived[:-200]:
+                    old.unlink(missing_ok=True)
+            except OSError:
+                logger.debug("Could not prune processed commands", exc_info=True)
         return commands
 
     def _get_default_state(self):

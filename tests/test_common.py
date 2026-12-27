@@ -12,7 +12,6 @@ from edgesyncdaq.utils.common import (
     to_int16,
 )
 
-
 # ---------------------------------------------------------------- tail reader
 
 def _write_lines(path, lines):

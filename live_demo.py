@@ -492,9 +492,7 @@ class FrameStream:
                         latest_key = key
                         latest = entry.name
         except OSError:
-            self.count = 0
             return None
-        self.count = 0
         return latest
 
     def latest(self):

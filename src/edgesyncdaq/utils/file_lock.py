@@ -6,10 +6,10 @@ background daemon read and write.
 
 from __future__ import annotations
 
-import os
-import tempfile
 import json
 import logging
+import os
+import tempfile
 import threading
 from contextlib import contextmanager
 from pathlib import Path
@@ -108,17 +108,19 @@ def file_lock(filepath):
             os.close(fd)
 
 
-def atomic_write(filename, data):
+def atomic_write(filename, data, fsync=True):
     r"""Write text to a file atomically.
 
     The function writes a temporary file in the same folder, then renames it
     over the target. A reader sees either the old file or the new file, not
-    a partial file. No ``fsync`` is used: these are low-rate UI/IPC state
-    files.
+    a partial file.
 
     Args:
         filename (str | os.PathLike): Target file path.
         data (str): Text to write.
+        fsync (bool, optional): Call ``os.fsync`` before the rename. Set to
+            ``False`` for frequent state files to avoid ext4 journal commits
+            on every 1 Hz write. Default: ``True``.
     """
     dir_name = os.path.dirname(filename) or '.'
     Path(dir_name).mkdir(parents=True, exist_ok=True)
@@ -130,6 +132,14 @@ def atomic_write(filename, data):
         ) as tmp_file:
             temp_name = tmp_file.name
             tmp_file.write(data)
+            tmp_file.flush()
+            if fsync:
+                # Push the new content to the device before the rename, so
+                # a crash cannot leave a renamed but empty summary file.
+                try:
+                    os.fsync(tmp_file.fileno())
+                except OSError:
+                    logger.debug("Could not fsync %s", temp_name, exc_info=True)
         os.replace(temp_name, filename)
         temp_name = None
     finally:
@@ -171,12 +181,13 @@ def read_json_file(filepath, default=None):
         return default
 
 
-def write_json_file(filepath, data):
+def write_json_file(filepath, data, fsync=True):
     r"""Serialize an object to JSON and write it atomically.
 
     Args:
         filepath (str | os.PathLike): Target file path.
         data: JSON-serializable object.
+        fsync (bool, optional): Passed to :func:`atomic_write`. Default: ``True``.
 
     Returns:
         bool: ``True`` if the write succeeded, else ``False``.
@@ -186,7 +197,7 @@ def write_json_file(filepath, data):
     try:
         json_str = json.dumps(data, indent=2, ensure_ascii=False)
         with file_lock(filepath):
-            atomic_write(filepath, json_str)
+            atomic_write(filepath, json_str, fsync=fsync)
         return True
     except Exception as e:
         logger.error("Failed to write JSON file %s: %s", filepath, e)

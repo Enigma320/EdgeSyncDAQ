@@ -5,14 +5,16 @@ try:
     from pypylon import pylon
 except Exception:  # pragma: no cover - hardware dependency
     pylon = None
-import math
-import time
 import logging
+import math
 import queue
 import threading
+from fractions import Fraction
+
+import numpy as np
+
 from ...utils.common import MovingAverageWithOutlierRejection, TimeKeeper
 from ...utils.sensory import set_exposure, set_gain
-import numpy as np
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +48,9 @@ class CameraHandler:
         max_exposure_change (float, optional): Maximum exposure change
             factor for one update. Must be at least ``1.0``.
             Default: ``2.0``.
+        use_lower_envelope (bool, optional): Use the sliding lower-envelope
+            linear clock-offset estimator instead of the moving average.
+            Default: ``False``.
         enable_auto_exposure (bool, optional): Request auto exposure.
             At open, the handler first tries to set Basler hardware
             ``ExposureAuto`` to ``Continuous``. If that fails, software ROI
@@ -61,9 +66,10 @@ class CameraHandler:
             clock offset filter in nanoseconds.
         fps_limit (float | None): Configured frame rate limit.
 
-    Raises:
-        ValueError: If ``exposure_interval`` is not a positive integer or
-            ``max_exposure_change`` is below ``1.0``.
+            Raises:
+        ValueError: If ``exposure_interval`` or ``offset_avg_size`` is not a
+            positive integer, ``calibration_frames`` is less than 1, or
+            ``max_exposure_change`` is not finite or is below ``1.0``.
 
     Example:
         >>> cam = CameraHandler(exposure_interval=10, calibration_frames=2)
@@ -97,6 +103,18 @@ class CameraHandler:
 
         if not math.isfinite(max_exposure_change) or max_exposure_change < 1.0:
             raise ValueError("max_exposure_change must be >= 1.0")
+        if (
+            isinstance(offset_avg_size, bool)
+            or not isinstance(offset_avg_size, int)
+            or offset_avg_size <= 0
+        ):
+            raise ValueError("offset_avg_size must be a positive integer")
+        if (
+            isinstance(calibration_frames, bool)
+            or not isinstance(calibration_frames, int)
+            or calibration_frames < 1
+        ):
+            raise ValueError("calibration_frames must be at least 1")
 
         self.exposure_interval = exposure_interval
         self.target_brightness = target_brightness
@@ -118,6 +136,8 @@ class CameraHandler:
 
         if pylon is None or not hasattr(pylon, "TlFactory"):
             raise ImportError("pypylon is required for Basler camera support")
+        self.device_info = {}
+        self.timestamp_tick_hz = None
         tl_factory = pylon.TlFactory.GetInstance()
         self.camera = pylon.InstantCamera(
             tl_factory.CreateFirstDevice()
@@ -137,11 +157,138 @@ class CameraHandler:
                     enable_software_auto_exposure
                 ),
             )
+            self.device_info = self._collect_device_info()
+            self.timestamp_tick_hz = self.device_info.get(
+                "timestamp_tick_frequency_hz"
+            )
             if self.software_auto_exposure_active:
                 self._start_exposure_worker()
         except Exception:
             self.close()
             raise
+
+    @staticmethod
+    def _read_node(container, names):
+        r"""Read the first available pylon node value from a list of names."""
+        for name in names:
+            node = getattr(container, name, None)
+            if node is None:
+                continue
+            try:
+                if hasattr(node, "GetValue"):
+                    return node.GetValue()
+                if hasattr(node, "Value"):
+                    return node.Value
+                return node
+            except Exception:
+                continue
+        return None
+
+    def _collect_device_info(self):
+        r"""Capture camera identity, firmware, and timestamp tick frequency."""
+        info = {
+            "model": None,
+            "serial": None,
+            "vendor": None,
+            "device_version": None,
+            "firmware_version": None,
+            "timestamp_tick_frequency_hz": None,
+            "pixel_format": None,
+            "exposure_us": None,
+            "width": None,
+            "height": None,
+        }
+        cam = getattr(self, "camera", None)
+        if cam is None:
+            return info
+        try:
+            dev_info = cam.GetDeviceInfo()
+            for key, getter in (
+                ("model", "GetModelName"),
+                ("serial", "GetSerialNumber"),
+                ("vendor", "GetVendorName"),
+                ("device_version", "GetDeviceVersion"),
+                ("device_class", "GetDeviceClass"),
+            ):
+                fn = getattr(dev_info, getter, None)
+                if callable(fn):
+                    try:
+                        info[key] = fn()
+                    except Exception:
+                        pass
+        except Exception:
+            logger.debug("[Camera] DeviceInfo read failed", exc_info=True)
+        for key, names in (
+            (
+                "firmware_version",
+                ("DeviceFirmwareVersion", "FirmwareVersion", "DeviceVersion"),
+            ),
+            (
+                "timestamp_tick_frequency_hz",
+                (
+                    "GevTimestampTickFrequency",
+                    "TimestampTickFrequency",
+                    "GevTimestampTickFrequencyAbs",
+                ),
+            ),
+            ("pixel_format", ("PixelFormat",)),
+            ("exposure_us", ("ExposureTime",)),
+            ("width", ("Width",)),
+            ("height", ("Height",)),
+        ):
+            value = self._read_node(cam, names)
+            if value is not None:
+                try:
+                    info[key] = value.item() if hasattr(value, "item") else value
+                except Exception:
+                    info[key] = str(value)
+        return info
+
+    def hardware_info(self):
+        r"""Return Basler camera identity for the run manifest."""
+        return dict(getattr(self, "device_info", {}) or {})
+
+    def timestamp_to_ns(self, cam_ts):
+        r"""Convert a Pylon camera timestamp tick value to nanoseconds.
+
+        Pylon reports ``TimeStamp`` in ticks of the camera tick frequency
+        (``GevTimestampTickFrequency``), which is 1 GHz on most cameras.
+        This method scales ticks to integer nanoseconds and fails back to
+        treating the value as nanoseconds when no tick frequency is known.
+
+        Args:
+            cam_ts (int | float): Raw Pylon ``TimeStamp`` value.
+
+        Returns:
+            int: Timestamp in nanoseconds.
+        """
+        hz = getattr(self, "timestamp_tick_hz", None)
+        if hz:
+            try:
+                hz = float(hz)
+            except (TypeError, ValueError):
+                hz = 0.0
+        else:
+            hz = 0.0
+        # Integer ticks near 2**53 must stay exact; float64 would quantize
+        # epoch-scale ticks by up to a few hundred nanoseconds.
+        if isinstance(cam_ts, (int, np.integer)) and not isinstance(cam_ts, bool):
+            ticks = int(cam_ts)
+            if hz > 0 and abs(hz - 1e9) > 1.0:
+                # Exact rational scaling avoids float64 quantization.
+                return int(round(
+                    Fraction(ticks * 1_000_000_000) / Fraction(hz)
+                ))
+            return ticks
+        try:
+            value = float(cam_ts)
+        except (TypeError, ValueError):
+            return int(cam_ts)
+        if hz > 0 and abs(hz - 1e9) > 1.0:
+            return int(round(value * 1e9 / hz))
+        if value.is_integer():
+            return int(value)
+        return int(round(value))
 
     def _configure_after_open(
         self,
@@ -255,7 +402,7 @@ class CameraHandler:
 
                 try:
                     grab = self.camera.RetrieveResult(
-                        2000,
+                        200,
                         pylon.TimeoutHandling_ThrowException,
                     )
                 except pylon.TimeoutException:
@@ -268,7 +415,7 @@ class CameraHandler:
                     if grab.GrabSucceeded():
 
                         sys_ns = TimeKeeper.get_time_ns()
-                        cam_ns = grab.TimeStamp
+                        cam_ns = self.timestamp_to_ns(grab.TimeStamp)
 
                         delta = sys_ns - cam_ns
 
@@ -536,6 +683,14 @@ class CameraHandler:
     # Timestamp synchronization
     # ---------------------------------------------------------
 
+    def reset_offset(self):
+        r"""Clear the camera-to-session offset filter.
+
+        Call this at recording start after the session clock is anchored, so
+        deltas from an old anchor or a previous session cannot leak in.
+        """
+        self.offset_avg.reset()
+
     def get_synced_ts(self, cam_ns):
         r"""Convert a camera timestamp to seconds on the session clock.
 
@@ -560,6 +715,15 @@ class CameraHandler:
         worker = getattr(self, "_exposure_worker", None)
         if worker is not None and worker.is_alive():
             worker.join(timeout=1.0)
+        if worker is not None and worker.is_alive():
+            # A live worker may still use the GenICam handle. Do not close
+            # the camera under it; the worker is a daemon thread.
+            logger.warning(
+                "[Camera] Exposure worker did not stop; skipping camera "
+                "close"
+            )
+            self._exposure_worker = None
+            return
         self._exposure_worker = None
         try:
             # Stop acquisition only after the exposure worker has stopped,

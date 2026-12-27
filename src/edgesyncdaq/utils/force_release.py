@@ -9,8 +9,8 @@ from __future__ import annotations
 import glob
 import json
 import os
-import time
 import subprocess
+import time
 from pathlib import Path
 
 # Command-line patterns that identify recorder processes only.
@@ -56,13 +56,25 @@ def _find_basler_usb_devices(sysfs_root="/sys/bus/usb/devices"):
 
 
 def _kill_recorded_daemon():
-    r"""Kill the daemon PID saved in state/collector_pid.txt, if it is alive."""
+    r"""Kill the daemon PID saved in state/collector_pid.txt, if it is alive.
+
+    The saved PID is killed only when it still looks like the collector
+    daemon, so a reused PID cannot kill an unrelated process. The check is
+    conservative when procfs is unavailable.
+    """
+    try:
+        from .process_check import pid_looks_like_daemon
+    except ImportError:
+        from process_check import pid_looks_like_daemon
     pid_path = Path(__file__).resolve().parents[3] / "state" / "collector_pid.txt"
     try:
         with open(pid_path, "r", encoding="utf-8") as f:
             pid = int(json.load(f).get("pid"))
         os.kill(pid, 0)
     except (OSError, ValueError, TypeError, AttributeError):
+        return
+    if not pid_looks_like_daemon(pid):
+        print(f"PID {pid} is not the recorder daemon; skipping kill")
         return
     try:
         subprocess.run(["sudo", "kill", "-9", str(pid)], check=False)

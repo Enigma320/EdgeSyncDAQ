@@ -17,16 +17,16 @@ Example::
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict, dataclass, field
-from enum import Enum
 import json
 import logging
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
 import time
+from dataclasses import asdict, dataclass, field
+from enum import Enum
+from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 __all__ = [
@@ -183,7 +183,9 @@ def _resolve_config_dict(config: Optional[Any] = None) -> Dict[str, Any]:
         config: Optional ``CollectorConfig`` instance, mapping, or ``None``.
 
     Returns:
-        A shallow dictionary of hardware settings with EdgeSyncDAQ v2.5.0 defaults.
+        A shallow dictionary of hardware settings. ``CollectorConfig`` defaults
+        are the base for ``None``, dict, and object inputs, so overrides do
+        not change unrelated defaults such as the LWIR backend.
     """
     defaults: Dict[str, Any] = {
         "enable_basler": True,
@@ -193,8 +195,8 @@ def _resolve_config_dict(config: Optional[Any] = None) -> Dict[str, Any]:
         "enable_bmp": True,
         "enable_gps": True,
         "enable_board": True,
-        "lwir_backend": "v4l2",
-        "lwir_device": "/dev/video0",
+        "lwir_backend": "opencv",
+        "lwir_device": None,
         "lwir_camera_index": 0,
         "spi_bus": 0,
         "imu_spi_device": 0,
@@ -209,15 +211,19 @@ def _resolve_config_dict(config: Optional[Any] = None) -> Dict[str, Any]:
         "min_free_disk_gb": 2.0,
     }
 
-    if config is None:
-        try:
-            from edgesyncdaq.core.config import CollectorConfig  # type: ignore
+    # Use CollectorConfig as the shared base for every input form, so a
+    # dict override cannot silently switch an unrelated default (for example
+    # lwir_backend from opencv to v4l2).
+    try:
+        from edgesyncdaq.core.config import CollectorConfig  # type: ignore
 
-            cfg_obj = CollectorConfig()
-            if hasattr(cfg_obj, "to_dict"):
-                defaults.update(cfg_obj.to_dict())
-        except Exception:
-            pass
+        cfg_obj = CollectorConfig()
+        if hasattr(cfg_obj, "to_dict"):
+            defaults.update(cfg_obj.to_dict())
+    except Exception:
+        pass
+
+    if config is None:
         return defaults
 
     if isinstance(config, dict):
@@ -273,49 +279,68 @@ def check_daemon_idle(state_dir: Optional[Path] = None) -> Tuple[bool, str]:
     """
     resolved_dir = _resolve_state_dir(state_dir)
 
-    # Prefer EdgeSyncDAQ's StateManager when the package is installed
+    # Prefer EdgeSyncDAQ's StateManager when the package is installed.
+    state: Optional[Dict[str, Any]] = None
+    source_label = "collector_state.json"
     try:
         from edgesyncdaq.core.state_manager import StateManager  # type: ignore
 
         manager = StateManager(state_dir=str(resolved_dir))
-        status = manager.get_status() if hasattr(manager, "get_status") else {}
-        if isinstance(status, dict):
-            state_name = str(status.get("status", "")).lower()
-            is_recording = bool(status.get("is_recording", False)) or state_name in {
-                "recording",
-                "running",
-                "starting",
-            }
-            if is_recording:
-                pid = status.get("pid")
-                if pid is None or _pid_is_alive(int(pid)):
-                    return (
-                        False,
-                        f"EdgeSyncDAQ daemon is currently recording (status={state_name!r}, pid={pid}). "
-                        "Stop the active session before running hardware checks, or pass --force.",
-                    )
+        loaded = manager.load_state()
+        if isinstance(loaded, dict):
+            state = loaded
+            source_label = "StateManager.load_state()"
+            if state.get("pid") is None:
+                try:
+                    pid = manager.load_pid()
+                    if pid is not None:
+                        state = dict(state)
+                        state["pid"] = pid
+                except Exception:
+                    pass
     except Exception as exc:
         logger.debug("StateManager check skipped (%s); falling back to state files.", exc)
 
-    # Lightweight fallback inspecting state/status.json and state/daemon.pid
-    status_file = resolved_dir / "status.json"
-    if status_file.is_file():
-        try:
-            payload = json.loads(status_file.read_text(encoding="utf-8"))
-            state_name = str(payload.get("status", "")).lower()
-            is_recording = bool(payload.get("is_recording", False)) or state_name in {
-                "recording",
-                "running",
-                "starting",
-            }
-            pid = payload.get("pid")
-            if is_recording and (pid is None or _pid_is_alive(int(pid))):
-                return (
-                    False,
-                    f"Active recording detected in {status_file} (status={state_name!r}, pid={pid}).",
-                )
-        except Exception as exc:
-            logger.debug("Could not parse %s: %s", status_file, exc)
+    # Lightweight fallback inspecting collector_state.json and daemon.pid
+    if state is None:
+        state_file = resolved_dir / "collector_state.json"
+        if state_file.is_file():
+            try:
+                payload = json.loads(state_file.read_text(encoding="utf-8"))
+                if isinstance(payload, dict):
+                    state = payload
+                    source_label = str(state_file)
+            except Exception as exc:
+                logger.debug("Could not parse %s: %s", state_file, exc)
+        if state is not None and state.get("pid") is None:
+            pid_file = resolved_dir / "collector_pid.txt"
+            if pid_file.is_file():
+                try:
+                    pid_payload = json.loads(
+                        pid_file.read_text(encoding="utf-8")
+                    )
+                    if isinstance(pid_payload, dict) and pid_payload.get("pid") is not None:
+                        state = dict(state)
+                        state["pid"] = pid_payload.get("pid")
+                except Exception:
+                    pass
+
+    if isinstance(state, dict):
+        state_name = str(state.get("status", "")).lower()
+        is_recording = bool(state.get("is_recording", False)) or state_name in {
+            "recording",
+            "running",
+            "starting",
+        }
+        pid = state.get("pid")
+        if is_recording and (pid is None or _pid_is_alive(int(pid))):
+            return (
+                False,
+                f"EdgeSyncDAQ daemon is currently recording "
+                f"(status={state_name!r}, pid={pid}, source={source_label}). "
+                "Stop the active session before running hardware checks, "
+                "or pass --force.",
+            )
 
     return True, "No active recording session detected."
 
@@ -388,8 +413,16 @@ def check_board(config: Optional[Dict[str, Any]] = None) -> DeviceCheckResult:
         except ImportError:
             warnings.append("psutil not installed")
 
-        # 3. SD-card free disk space
-        disk_usage = shutil.disk_usage(Path.cwd())
+        # 3. SD-card free disk space. The preflight check runs before the
+        # session folder is created, so walk up to the nearest existing path.
+        disk_path = Path(cfg.get("data_dir") or Path.cwd())
+        try:
+            while not disk_path.exists() and disk_path != disk_path.parent:
+                disk_path = disk_path.parent
+            disk_usage = shutil.disk_usage(disk_path)
+        except OSError as exc:
+            disk_usage = shutil.disk_usage(Path.cwd())
+            warnings.append(f"disk check fallback: {exc}")
         free_gb = disk_usage.free / (1024**3)
         metrics["disk_free_gb"] = round(free_gb, 2)
         if free_gb < min_free_gb:
@@ -560,8 +593,12 @@ def check_lwir(config: Optional[Dict[str, Any]] = None) -> DeviceCheckResult:
     """
     cfg = _resolve_config_dict(config)
     backend = str(cfg.get("lwir_backend", "v4l2")).lower().strip()
-    dev_path = str(cfg.get("lwir_device", "/dev/video0"))
     cam_index = int(cfg.get("lwir_camera_index", 0))
+    raw_dev = cfg.get("lwir_device", None)
+    if raw_dev is None:
+        dev_path = f"/dev/video{cam_index}"
+    else:
+        dev_path = str(raw_dev)
     timeout_s = float(cfg.get("lwir_timeout_s", 4.0))
 
     def _probe_v4l2() -> Tuple[CheckStatus, str, Dict[str, Any]]:
@@ -588,8 +625,33 @@ def check_lwir(config: Optional[Dict[str, Any]] = None) -> DeviceCheckResult:
             card = getattr(getattr(dev, "info", None), "card", "V4L2")
             deadline = time.monotonic() + timeout_s
             frame_obj = None
-            for frame_obj in dev:
-                break
+            import select
+
+            fd = None
+            try:
+                if hasattr(dev, "fileno"):
+                    fd = dev.fileno()
+                else:
+                    fd = getattr(dev, "fd", None)
+            except Exception:
+                fd = getattr(dev, "fd", None)
+            frame_iter = iter(dev)
+            while time.monotonic() < deadline:
+                remaining = max(0.0, deadline - time.monotonic())
+                if fd is not None:
+                    try:
+                        ready, _, _ = select.select([fd], [], [], remaining)
+                    except (OSError, ValueError):
+                        ready = [fd]
+                    if not ready:
+                        break
+                try:
+                    frame_obj = next(frame_iter)
+                    break
+                except StopIteration:
+                    break
+                except BlockingIOError:
+                    time.sleep(0.01)
             if frame_obj is None or time.monotonic() > deadline:
                 return (
                     CheckStatus.FAIL,
@@ -794,8 +856,15 @@ def _mpu_i2c_master_read(spi: Any, reg: int, length: int = 1) -> List[int]:
     _spi_write_reg(spi, _MPU_REG_I2C_SLV0_ADDR, _AK8963_I2C_ADDR | _SPI_READ_BIT)
     _spi_write_reg(spi, _MPU_REG_I2C_SLV0_REG, reg)
     _spi_write_reg(spi, _MPU_REG_I2C_SLV0_CTRL, 0x80 | (length & 0x0F))
-    time.sleep(0.02)
-    return _spi_read_reg(spi, _MPU_REG_EXT_SENS_DATA_00, length)
+    try:
+        time.sleep(0.02)
+        return _spi_read_reg(spi, _MPU_REG_EXT_SENS_DATA_00, length)
+    finally:
+        # Leave SLV0 disabled so a later sensor init starts clean.
+        try:
+            _spi_write_reg(spi, _MPU_REG_I2C_SLV0_CTRL, 0x00)
+        except Exception:
+            pass
 
 
 def _mpu_i2c_master_write(spi: Any, reg: int, value: int) -> None:
@@ -805,6 +874,10 @@ def _mpu_i2c_master_write(spi: Any, reg: int, value: int) -> None:
     _spi_write_reg(spi, _MPU_REG_I2C_SLV0_DO, value & 0xFF)
     _spi_write_reg(spi, _MPU_REG_I2C_SLV0_CTRL, 0x81)
     time.sleep(0.02)
+    try:
+        _spi_write_reg(spi, _MPU_REG_I2C_SLV0_CTRL, 0x00)
+    except Exception:
+        pass
 
 
 def check_magnetometer(config: Optional[Dict[str, Any]] = None) -> DeviceCheckResult:
@@ -1128,6 +1201,33 @@ def check_gps(config: Optional[Dict[str, Any]] = None) -> DeviceCheckResult:
                 "num_sats": num_sats,
             }
             if valid_sentences == 0:
+                # The receiver may be in UBX binary mode from a prior session.
+                # Probe common baud rates for the UBX sync word (0xB5 0x62).
+                for try_baud in (115200, 38400, 9600):
+                    if try_baud == baudrate:
+                        continue
+                    ser2 = None
+                    try:
+                        ser2 = serial.Serial(
+                            port=port, baudrate=try_baud, timeout=0.5
+                        )
+                        data = ser2.read(64)
+                    except Exception:
+                        continue
+                    finally:
+                        if ser2 is not None:
+                            try:
+                                ser2.close()
+                            except Exception:
+                                pass
+                    if b"\xb5\x62" in (data or b""):
+                        metrics["ubx_baudrate"] = try_baud
+                        return (
+                            CheckStatus.WARN,
+                            f"GPS on {port} appears to be in UBX mode at "
+                            f"{try_baud} baud (no NMEA at {baudrate}).",
+                            metrics,
+                        )
                 return (
                     CheckStatus.FAIL,
                     f"No valid NMEA sentences on {port}@{baudrate} within {timeout_s:.1f}s "
@@ -1223,10 +1323,42 @@ def run_connectivity_checks(
                 daemon_busy=True,
             )
 
+    enable_key_map = {
+        "basler": ("enable_basler_cam", "enable_basler"),
+        "lwir": ("enable_thermal_cam", "enable_lwir"),
+        "board": (
+            "enable_board_temperature",
+            "enable_cpu_monitor",
+            "enable_board",
+        ),
+    }
+
+    def _device_enabled(dev_key: str) -> Tuple[bool, str]:
+        keys = enable_key_map.get(dev_key, (f"enable_{dev_key}",))
+        if dev_key == "board":
+            # Board check is enabled when either temperature or CPU monitor
+            # is enabled; fall back to the legacy enable_board key.
+            if "enable_board_temperature" in cfg:
+                return (
+                    bool(cfg.get("enable_board_temperature"))
+                    or bool(cfg.get("enable_cpu_monitor", cfg.get("enable_board_temperature"))),
+                    "enable_board_temperature or enable_cpu_monitor",
+                )
+            if "enable_cpu_monitor" in cfg:
+                return (
+                    bool(cfg.get("enable_cpu_monitor")),
+                    "enable_cpu_monitor",
+                )
+            return bool(cfg.get("enable_board", True)), "enable_board"
+        for key in keys:
+            if key in cfg:
+                return bool(cfg.get(key)), key
+        return True, keys[0]
+
     results: List[DeviceCheckResult] = []
     for dev_key in selected:
-        enable_key = f"enable_{dev_key}"
-        if respect_enabled_flags and not bool(cfg.get(enable_key, True)):
+        enabled, enable_key = _device_enabled(dev_key)
+        if respect_enabled_flags and not enabled:
             results.append(
                 DeviceCheckResult(
                     device=dev_key,
@@ -1326,7 +1458,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--lwir-backend",
         choices=("v4l2", "opencv"),
         default=None,
-        help="Override LWIR backend (default: CollectorConfig or v4l2).",
+        help="Override LWIR backend (default: CollectorConfig, opencv).",
     )
     parser.add_argument(
         "--lwir-device",

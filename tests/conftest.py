@@ -11,7 +11,6 @@ import sys
 import types
 from pathlib import Path
 
-
 _ROOT = Path(__file__).resolve().parents[1]
 for _path in (_ROOT, _ROOT / "src", _ROOT / "scripts"):
     if str(_path) not in sys.path:
@@ -38,6 +37,7 @@ for _name in ("cv2", "spidev", "serial", "pynmea2", "linuxpy"):
 _cv2 = sys.modules["cv2"]
 if not hasattr(_cv2, "imencode"):
     import io as _io
+
     import numpy as _np
     from PIL import Image as _Image
 
