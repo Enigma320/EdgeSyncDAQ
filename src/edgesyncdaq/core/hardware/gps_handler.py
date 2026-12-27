@@ -2,8 +2,14 @@ r"""Serial UART NMEA reader for the U-blox NEO-M8N GPS receiver."""
 from __future__ import annotations
 
 # ---------------------------
-import serial
-import pynmea2 # Library for parsing NMEA sentences
+try:
+    import serial
+except Exception:  # pragma: no cover - hardware dependency
+    serial = None
+try:
+    import pynmea2
+except Exception:  # pragma: no cover - hardware dependency
+    pynmea2 = None
 import datetime
 import calendar
 import time
@@ -61,6 +67,8 @@ class GPSHandler:
         self.baudrate = baudrate
         self.timeout = timeout
         self.nmea_latency_offset_s = float(nmea_latency_offset_s)
+        if serial is None or pynmea2 is None:
+            raise ImportError("serial and pynmea2 are required for GPS support")
         self.serial_conn = None
         self._last_utc_date = None
         self._skew_warned = False
@@ -202,9 +210,8 @@ class GPSHandler:
                 wait_until = rmc_deadline if rmc_deadline is not None else deadline
                 if now >= wait_until:
                     break
-                if gga is not None and not self.serial_conn.in_waiting:
-                    time.sleep(0.005)
-                    continue
+                # Use a bounded blocking readline() instead of polling
+                # in_waiting, so the RMC wait does not spin the CPU.
                 # Bound readline() to the remaining deadline and to 0.1 s,
                 # so shutdown and RMC waits cannot block for the full timeout.
                 prev_timeout = self.serial_conn.timeout
@@ -319,3 +326,10 @@ class GPSHandler:
         if self.serial_conn and self.serial_conn.is_open:
             self.serial_conn.close()
             logger.info("[GPSHandler] GPS serial connection closed.")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False

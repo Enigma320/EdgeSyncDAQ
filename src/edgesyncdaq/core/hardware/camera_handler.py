@@ -1,7 +1,10 @@
 r"""Basler monochrome camera driver, clock sync, and auto exposure."""
 from __future__ import annotations
 
-from pypylon import pylon
+try:
+    from pypylon import pylon
+except Exception:  # pragma: no cover - hardware dependency
+    pylon = None
 import math
 import time
 import logging
@@ -113,12 +116,14 @@ class CameraHandler:
         self._exposure_stop = threading.Event()
         self._exposure_worker = None
 
+        if pylon is None or not hasattr(pylon, "TlFactory"):
+            raise ImportError("pypylon is required for Basler camera support")
         tl_factory = pylon.TlFactory.GetInstance()
         self.camera = pylon.InstantCamera(
             tl_factory.CreateFirstDevice()
         )
-        self.camera.Open()
         try:
+            self.camera.Open()
             self._configure_after_open(
                 max_fps_limit=max_fps_limit,
                 exposure_us=exposure_us,
@@ -248,10 +253,16 @@ class CameraHandler:
                 if stop_event is not None and stop_event.is_set():
                     break
 
-                grab = self.camera.RetrieveResult(
-                    2000,
-                    pylon.TimeoutHandling_ThrowException
-                )
+                try:
+                    grab = self.camera.RetrieveResult(
+                        2000,
+                        pylon.TimeoutHandling_ThrowException,
+                    )
+                except pylon.TimeoutException:
+                    logger.warning(
+                        "[Camera] RetrieveResult timed out during calibration"
+                    )
+                    continue
 
                 try:
                     if grab.GrabSucceeded():
@@ -285,6 +296,17 @@ class CameraHandler:
         software ROI controller becomes active when requested and allowed.
         """
         if not self.enable_auto_exposure:
+            # Registers persist across sessions. Explicitly turn off a
+            # previous run's hardware auto exposure before manual control.
+            try:
+                self.camera.ExposureAuto.SetValue("Off")
+                logger.info("[Camera] Basler hardware auto exposure disabled")
+            except Exception as e:
+                logger.warning(
+                    "[Camera] Could not disable hardware auto exposure: %s",
+                    e,
+                )
+            self.hardware_auto_exposure = False
             self.software_auto_exposure_active = False
             return
 
@@ -363,6 +385,8 @@ class CameraHandler:
         This method runs in the exposure worker thread, so slow USB control
         transfers do not block frame retrieval.
         """
+        if self._exposure_stop.is_set():
+            return
         try:
             # Automatic exposure must be off before ExposureTime can be set.
             try:
@@ -538,9 +562,22 @@ class CameraHandler:
             worker.join(timeout=1.0)
         self._exposure_worker = None
         try:
+            # Stop acquisition only after the exposure worker has stopped,
+            # so no GenICam control transfer races with teardown.
+            try:
+                self.camera.StopGrabbing()
+            except Exception as e:
+                logger.warning("[Camera] StopGrabbing failed: %s", e)
             self.camera.Close()
 
         except Exception as e:
             logger.exception(
                 f"[Camera] Error closing camera: {e}"
             )
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False

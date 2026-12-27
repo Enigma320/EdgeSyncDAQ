@@ -13,18 +13,38 @@ from pathlib import Path
 import logging
 import json
 
-STARTUP_SETTINGS_FILE = Path("state/startup_settings.json")
+HOME_DIR = Path(
+    os.environ.get("EDGESYNCDAQ_HOME", Path(__file__).resolve().parent)
+).expanduser()
+STATE_DIR = HOME_DIR / "state"
+DATA_DIR = str(HOME_DIR / "data")
+STARTUP_SETTINGS_FILE = STATE_DIR / "startup_settings.json"
 
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-tmp = Path("state")
+tmp = STATE_DIR
 path = tmp / "collector_settings.json"
 
 # Complete configuration schema matching DataCollector.__init__.
-CONFIG_DEFAULTS = {
-    "duration": 60.0,
+from edgesyncdaq import CollectorConfig
+
+_CONFIG_DEFAULTS = CollectorConfig().to_dict()
+CONFIG_DEFAULTS = dict(_CONFIG_DEFAULTS)
+CONFIG_DEFAULTS["acquisition_cores"] = list(
+    CONFIG_DEFAULTS["acquisition_cores"]
+)
+CONFIG_DEFAULTS["frame_saver_cores"] = list(
+    CONFIG_DEFAULTS["frame_saver_cores"]
+)
+# Preserve the legacy UI-only defaults that CollectorConfig does not own.
+CONFIG_DEFAULTS.setdefault("duration", 60.0)
+
+# (old literal default block removed)
+if False:
+    _OLD_CONFIG_DEFAULTS_START = {
+        "duration": 60.0,
     "enable_basler_cam": True,
     "enable_thermal_cam": True,
     "enable_imu": True,
@@ -52,6 +72,7 @@ CONFIG_DEFAULTS = {
     "use_imu_FIFO": True,
     "fifo_max_samples": 40,
     "enable_sensor_queue": True,
+    "enable_frame_queue": True,
     "sensor_queue_maxsize": 10000,
     "frame_queue_maxsize": 100,
     "frame_writer_batch_size": 1,
@@ -71,10 +92,10 @@ CONFIG_DEFAULTS = {
     "max_flush_interval": None,
     "lwir_camera_index": 0,
     "pin_threads": True,
-    "acquisition_cores": [0, 1],
-    "frame_saver_cores": [2, 3],
     "elevate_imu_priority": True,
     "monitoring_deque_size": 600,
+    "acquisition_cores": [0, 1],
+    "frame_saver_cores": [2, 3],
 }
 
 cfg_loaded = read_json_file(path) or {}
@@ -174,7 +195,7 @@ def get_run_history():
         logger.error(f"Error loading run history: {e}")
         return []
 
-def _active_session_dir(data_dir="data", state=None):
+def _active_session_dir(data_dir=DATA_DIR, state=None):
     """Return the active session folder, or the newest session folder."""
     base_path = Path(data_dir)
     if not base_path.exists():
@@ -211,7 +232,7 @@ def send_stop_command():
     except Exception as e:
         st.error(f"❌ Failed to send stop: {e}")
 
-def get_latest_imu_data(data_dir="data", state=None):
+def get_latest_imu_data(data_dir=DATA_DIR, state=None):
     """Read the latest IMU data from the most recent session's imu.csv"""
     latest_dir = _active_session_dir(data_dir, state=state)
     if latest_dir is None: return None
@@ -237,7 +258,7 @@ def get_latest_imu_data(data_dir="data", state=None):
         logger.error(f"Error reading imu.csv: {e}")
     return None
 
-def get_latest_bmp_data(data_dir="data", state=None):
+def get_latest_bmp_data(data_dir=DATA_DIR, state=None):
     """Efficiently grabs the last line of the most recent bmp.csv for Streamlit UI"""
     latest_dir = _active_session_dir(data_dir, state=state)
     if latest_dir is None: return None
@@ -265,7 +286,7 @@ def get_latest_bmp_data(data_dir="data", state=None):
         
     return None
 
-def get_latest_gps_data(data_dir="data", state=None):
+def get_latest_gps_data(data_dir=DATA_DIR, state=None):
     """Read the latest GPS data from the most recent session's gps.csv"""
     latest_dir = _active_session_dir(data_dir, state=state)
     if latest_dir is None: return None
@@ -294,7 +315,7 @@ def get_latest_gps_data(data_dir="data", state=None):
         logger.error(f"Error reading gps.csv: {e}")
     return None
 
-def get_latest_mag_data(data_dir="data", state=None):
+def get_latest_mag_data(data_dir=DATA_DIR, state=None):
     """Read the latest Magnetometer data from the most recent session's mag.csv"""
     latest_dir = _active_session_dir(data_dir, state=state)
     if latest_dir is None: return None
@@ -800,7 +821,7 @@ with tab1:
         min_value=0,
         max_value=3600,
         step=1,
-        value=0,
+        value=min(3600, max(0, int(cfg_default.get("starting_delay", 0)))),
         key="manual_starting_delay",
         help="Wait this many seconds before this recording starts."
     )
@@ -1206,7 +1227,11 @@ with tab2:
                     hovermode="x unified"
                 )
 
-                st.plotly_chart(fig, use_container_width=True)
+                st.plotly_chart(
+                    fig,
+                    use_container_width=True,
+                    key="chart_camera_fps",
+                )
 
             else:
                 st.info("Collecting camera performance data...")
@@ -1248,7 +1273,8 @@ with tab2:
 
                 st.plotly_chart(
                     fig,
-                    use_container_width=True
+                    use_container_width=True,
+                    key="chart_imu_accel",
                 )
 
 
@@ -1282,7 +1308,8 @@ with tab2:
 
                 st.plotly_chart(
                     fig,
-                    use_container_width=True
+                    use_container_width=True,
+                    key="chart_imu_gyro",
                 )
 
             if len(st.session_state.sensor_data_history['mag']) > 2:
@@ -1307,7 +1334,8 @@ with tab2:
 
                 st.plotly_chart(
                     fig,
-                    use_container_width=True
+                    use_container_width=True,
+                    key="chart_magnetometer",
                 )
 
             st.subheader("🖥️ Raspberry Pi CPU Usage")
@@ -1334,7 +1362,11 @@ with tab2:
                     yaxis=dict(range=[0, 100])
                 )
 
-                st.plotly_chart(fig, use_container_width=True)
+                st.plotly_chart(
+                    fig,
+                    use_container_width=True,
+                    key="chart_cpu",
+                )
 
             else:
                 st.info("Collecting CPU usage data...")
@@ -1361,7 +1393,11 @@ with tab2:
                 )
             
                 # Streamlit 1.41.1 has no width argument, so use use_container_width.
-                st.plotly_chart(fig, use_container_width=True)
+                st.plotly_chart(
+                    fig,
+                    use_container_width=True,
+                    key="chart_board_temp",
+                )
             else:
                 st.info("Collecting board temperature data...")
             
@@ -1395,7 +1431,11 @@ with tab2:
                     plot_bgcolor='rgba(0,0,0,0)',
                     paper_bgcolor='rgba(0,0,0,0)'
                 )
-                st.plotly_chart(fig, use_container_width=True)
+                st.plotly_chart(
+                    fig,
+                    use_container_width=True,
+                    key="chart_queue",
+                )
             else:
                 st.info("Collecting queue data...")
 
@@ -1545,7 +1585,7 @@ with tab4:
         st.metric("Process ID", str(pid) if pid else "—")
 
     st.subheader("Storage Usage")
-    data_dir = Path("data")
+    data_dir = Path(DATA_DIR)
     if data_dir.exists():
         try:
             file_count, total_size = get_storage_usage(str(data_dir))
@@ -1569,25 +1609,46 @@ with tab4:
         st.warning("📁 Data directory not found. Recordings will create it automatically.")
 
     st.subheader("Hardware Status")
+    collector_state = get_current_state()
+    threads = collector_state.get("thread_status", {}) or {}
+    collector_errors = collector_state.get("errors", []) or []
+
+    def _thread_label(*names):
+        alive = any(
+            threads.get(name, {}).get("is_alive", False)
+            for name in names
+        )
+        if alive:
+            return "🟢 Active"
+        if collector_errors:
+            return "🔴 Error"
+        return "⚪ Idle"
+
     hw_col1, hw_col2 = st.columns(2)
 
     with hw_col1:
         st.markdown("### Sensors")
-        st.markdown("""
-        - 📸 **Camera**: Ready
-        - 📱 **IMU**: Ready
-        - 🧭 **Magnetometer**: Ready
-        - 🌡️ **Barometer**: Ready
-        """)
+        st.markdown(
+            "\n".join([
+                f"- 📸 **Camera**: {_thread_label('basler_loop', 'lwir_loop')}",
+                f"- 📱 **IMU**: {_thread_label('imu_fifo')}",
+                f"- 🧭 **Magnetometer**: {_thread_label('mag_loop')}",
+                f"- 🌡️ **Barometer**: {_thread_label('bmp_loop')}",
+            ])
+        )
 
     with hw_col2:
         st.markdown("### GPS")
-        st.markdown("""
-        - 📍 **Module**: Ready
-        - 🔌 **Serial**: Active
-        - 📶 **Fix**: Checking...
-        """)
-        # In future: add real GPS fix status from state
+        gps_count = collector_state.get("gps_count", 0) or 0
+        st.markdown(
+            "\n".join([
+                f"- 📍 **Module**: {_thread_label('gps_loop')}",
+                f"- 📶 **Fixes**: {gps_count:,}",
+                f"- ⚠️ **Errors**: {len(collector_errors)}",
+            ])
+        )
+        if collector_errors:
+            st.caption(str(collector_errors[-1]))
 
 # ============ FOOTER ============
 st.markdown("---")

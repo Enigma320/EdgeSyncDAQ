@@ -30,7 +30,7 @@ def _install_stub(name):
     sys.modules[name] = module
 
 
-for _name in ("cv2", "spidev", "serial", "pynmea2"):
+for _name in ("cv2", "spidev", "serial", "pynmea2", "linuxpy"):
     _install_stub(_name)
 
 
@@ -42,9 +42,14 @@ if not hasattr(_cv2, "imencode"):
     from PIL import Image as _Image
 
     _cv2.IMWRITE_JPEG_QUALITY = 1
+    _cv2.IMWRITE_PNG_COMPRESSION = 16
 
     def _imencode(ext, img, params=None):
         arr = _np.asarray(img)
+        if str(ext).lower().endswith(".png"):
+            buf = _io.BytesIO()
+            _Image.fromarray(arr).save(buf, format="PNG")
+            return True, _np.frombuffer(buf.getvalue(), dtype=_np.uint8)
         if arr.ndim == 3 and arr.shape[2] == 3:
             arr = arr[..., ::-1]
         quality = 95
@@ -55,6 +60,27 @@ if not hasattr(_cv2, "imencode"):
         return True, _np.frombuffer(buf.getvalue(), dtype=_np.uint8)
 
     _cv2.imencode = _imencode
+
+# linuxpy.video.device is imported by the optional V4L2 thermal backend.
+# The frame decoder tests do not open a device, so empty stand-ins are enough.
+try:
+    importlib.import_module("linuxpy.video.device")
+except Exception:
+    _linuxpy = types.ModuleType("linuxpy")
+    _linuxpy_video = types.ModuleType("linuxpy.video")
+    _linuxpy_device = types.ModuleType("linuxpy.video.device")
+
+    class _Placeholder:
+        pass
+
+    _linuxpy_device.Device = _Placeholder
+    _linuxpy_device.VideoCapture = _Placeholder
+    _linuxpy_device.BufferType = _Placeholder
+    _linuxpy_video.device = _linuxpy_device
+    _linuxpy.video = _linuxpy_video
+    sys.modules["linuxpy"] = _linuxpy
+    sys.modules["linuxpy.video"] = _linuxpy_video
+    sys.modules["linuxpy.video.device"] = _linuxpy_device
 
 # "from pypylon import pylon" needs a module attribute, not only a module name.
 if "pypylon" not in sys.modules:

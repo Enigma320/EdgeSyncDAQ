@@ -7,7 +7,10 @@ default. Direct register polling is available for ablation studies.
 """
 from __future__ import annotations
 
-import spidev
+try:
+    import spidev
+except Exception:  # pragma: no cover - hardware dependency
+    spidev = None
 from ...utils.common import to_int16, TimeKeeper
 import time
 import logging
@@ -107,6 +110,8 @@ class SensorHandler:
     # Target IMU rate is needed here because of FIFO burst-polling method
     # Mag and BMP are polled sequentially - Rate is controlled by the collector
     def __init__(self, imu_rate, use_fifo=True, fifo_max_samples=DEFAULT_FIFO_MAX_SAMPLES):
+        if spidev is None or not hasattr(spidev, "SpiDev"):
+            raise ImportError("spidev is required for sensor hardware support")
         self.imu_rate = imu_rate
         self.use_fifo = use_fifo
         requested = max(1, int(fifo_max_samples))
@@ -245,13 +250,25 @@ class SensorHandler:
             wait (float, optional): Delay after the transfer in seconds.
                 Default: ``0.01``.
         """
-        self.write_reg(self.spi, 0x25, 0x0C)   # SLV0_ADDR write (0x0C)
-        self.write_reg(self.spi, 0x26, reg)    # SLV0_REG
-        self.write_reg(self.spi, 0x63, value)  # SLV0_DO
-        self.write_reg(self.spi, 0x27, 0x81)   # SLV0_CTRL en + 1 byte
-        time.sleep(wait)
-        # disable SLV0 afterwards so it doesn't interfere with FIFO
-        self.write_reg(self.spi, 0x27, 0x00)
+        mag_lock = getattr(self, '_mag_lock', None)
+        if mag_lock is None:
+            mag_lock = threading.Lock()
+            self._mag_lock = mag_lock
+        lock = getattr(self, '_lock', None)
+        if lock is None:
+            lock = threading.Lock()
+            self._lock = lock
+        # Keep the SLV0 transfer exclusive with FIFO resets.
+        with mag_lock:
+            with lock:
+                self.write_reg(self.spi, 0x25, 0x0C)   # SLV0_ADDR write (0x0C)
+                self.write_reg(self.spi, 0x26, reg)    # SLV0_REG
+                self.write_reg(self.spi, 0x63, value)  # SLV0_DO
+                self.write_reg(self.spi, 0x27, 0x81)   # SLV0_CTRL en + 1 byte
+            time.sleep(wait)
+            with lock:
+                # disable SLV0 afterwards so it doesn't interfere with FIFO
+                self.write_reg(self.spi, 0x27, 0x00)
 
     def _read_ak8963_regs(self, reg, length, wait=0.01):
         r"""Read AK8963 registers through the MPU-9250 I2C master.
@@ -265,12 +282,23 @@ class SensorHandler:
         Returns:
             list[int]: Read bytes.
         """
-        self.write_reg(self.spi, 0x25, 0x0C | 0x80)  # SLV0_ADDR read
-        self.write_reg(self.spi, 0x26, reg)          # SLV0_REG
-        self.write_reg(self.spi, 0x27, 0x80 | length)  # SLV0_CTRL en + length bytes
-        time.sleep(wait)
-        data = self.read_regs(self.spi, 0x49, length)  # EXT_SENS_DATA_00
-        self.write_reg(self.spi, 0x27, 0x00)
+        mag_lock = getattr(self, '_mag_lock', None)
+        if mag_lock is None:
+            mag_lock = threading.Lock()
+            self._mag_lock = mag_lock
+        lock = getattr(self, '_lock', None)
+        if lock is None:
+            lock = threading.Lock()
+            self._lock = lock
+        with mag_lock:
+            with lock:
+                self.write_reg(self.spi, 0x25, 0x0C | 0x80)  # SLV0_ADDR read
+                self.write_reg(self.spi, 0x26, reg)          # SLV0_REG
+                self.write_reg(self.spi, 0x27, 0x80 | length)  # SLV0_CTRL en + length bytes
+            time.sleep(wait)
+            with lock:
+                data = self.read_regs(self.spi, 0x49, length)  # EXT_SENS_DATA_00
+                self.write_reg(self.spi, 0x27, 0x00)
         return data
 
     def _init_mag(self):
@@ -505,8 +533,10 @@ class SensorHandler:
         # Newer samples still in the FIFO after a partial drain. The newest
         # sample of this burst is that many periods older than the FIFO head.
         remaining_samples = max(0, total_samples - n_samples)
-        # Latest allowed time for the newest sample of this burst.
-        obs_newest_ns = ts_now_ns - (remaining_samples + 1) * dt_ns
+        # Latest allowed time for the newest sample of this burst. Samples
+        # still in the FIFO are older than this burst, so only they take
+        # time away from the read instant. A full drain ends at the read.
+        obs_newest_ns = ts_now_ns - remaining_samples * dt_ns
 
         # Phase-locked grid anchoring. The grid advances only by integer
         # period steps. The offset between the observed (minimum-delay)
@@ -546,25 +576,37 @@ class SensorHandler:
             # samples evenly in integer nanoseconds so timestamps move
             # forward, never overlap, and never pass the read time. Leave
             # room for samples that are still in the FIFO.
-            target_end = ts_now_ns - remaining_samples * dt_ns
-            if target_end <= self._last_sample_ts:
-                target_end = ts_now_ns
-            span = target_end - self._last_sample_ts
+            floor_ns = self._last_sample_ts
+            ceiling_ns = ts_now_ns
+            target_end = ceiling_ns - remaining_samples * dt_ns
+            if target_end <= floor_ns:
+                target_end = ceiling_ns
+            span = target_end - floor_ns
             if span > 0:
                 spacing_ns = max(1, span // (n_samples + 1))
-                oldest_ts_ns = self._last_sample_ts + spacing_ns
+                oldest_ts_ns = floor_ns + spacing_ns
                 newest_ts_ns = (
                     oldest_ts_ns + (n_samples - 1) * spacing_ns
                 )
-                if newest_ts_ns > ts_now_ns:
-                    newest_ts_ns = ts_now_ns
-                    oldest_ts_ns = (
-                        newest_ts_ns - (n_samples - 1) * spacing_ns
+                if newest_ts_ns > ceiling_ns:
+                    # Fall back to 1 ns steps, but keep every stamp above
+                    # the previous sample and at or below the read time.
+                    spacing_ns = 1
+                    newest_ts_ns = ceiling_ns
+                    oldest_ts_ns = max(
+                        floor_ns + 1,
+                        ceiling_ns - (n_samples - 1),
                     )
+                    if oldest_ts_ns > newest_ts_ns:
+                        # Not enough room for distinct timestamps. Keep the
+                        # data without stamping it in the future.
+                        oldest_ts_ns = newest_ts_ns
             else:
+                # The clock did not advance. Keep data at the read time and
+                # never move a stamp past it.
                 spacing_ns = 1
-                oldest_ts_ns = ts_now_ns
-                newest_ts_ns = ts_now_ns
+                newest_ts_ns = ceiling_ns
+                oldest_ts_ns = min(ceiling_ns, floor_ns + 1)
         newest_ts_ns = min(newest_ts_ns, ts_now_ns)
         self._last_sample_ts = newest_ts_ns
 
@@ -613,20 +655,24 @@ class SensorHandler:
             if mag_lock is None:
                 mag_lock = threading.Lock()
                 self._mag_lock = mag_lock
-            # Do not clear SLV0_CTRL while a magnetometer read is in flight.
+            lock = getattr(self, '_lock', None)
+            if lock is None:
+                lock = threading.Lock()
+                self._lock = lock
+            # Hold both locks across the whole reset sequence, so a FIFO
+            # reset cannot interleave with a magnetometer SLV0 transfer.
             with mag_lock:
-                with self._lock:
+                with lock:
                     self.write_reg(self.spi, REG_USER_CTRL, 0x04)  # FIFO reset
-                time.sleep(0.005)
-                with self._lock:
+                    time.sleep(0.005)
                     self.write_reg(self.spi, REG_USER_CTRL, 0x60)  # FIFO_EN + I2C_MST_EN
                     self.write_reg(self.spi, 0x27, 0x00)  # disable SLV0
-            self._last_sample_ts = None
-            self._last_burst_ts = None
-            self._prev_burst_emptied = False
-            self._fifo_grid_last_ns = None
-            self._fifo_phase_ns = 0
-            self._fifo_phase_obs.clear()
+                    self._last_sample_ts = None
+                    self._last_burst_ts = None
+                    self._prev_burst_emptied = False
+                    self._fifo_grid_last_ns = None
+                    self._fifo_phase_ns = 0
+                    self._fifo_phase_obs.clear()
         except Exception as e:
             logger.exception(f"[IMU] FIFO reset error: {e}")
 
@@ -809,3 +855,10 @@ class SensorHandler:
             self.spi_bmp.close()
         except Exception:
             pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False

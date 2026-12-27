@@ -66,6 +66,10 @@ class FakeCamera:
         self.ExposureAuto = FakeAutoNode(fail_set=fail_auto)
         self.ExposureTime = FakeExposureNode(delay=set_delay)
         self.closed = False
+        self.grabbing_stopped = False
+
+    def StopGrabbing(self):
+        self.grabbing_stopped = True
 
     def Close(self):
         self.closed = True
@@ -98,6 +102,21 @@ def test_hardware_auto_exposure_failure_uses_software_fallback():
 
     assert h.hardware_auto_exposure is False
     assert h.software_auto_exposure_active is True
+
+
+def test_disabled_auto_exposure_turns_persisted_register_off():
+    h = make_exposure_handler(fail_auto=False)
+    h.enable_auto_exposure = False
+    # Simulate a register left on by a previous session.
+    h.camera.ExposureAuto.value = "Continuous"
+    h.camera.ExposureAuto.get_value = "Continuous"
+
+    h._configure_auto_exposure()
+
+    assert h.camera.ExposureAuto.set_values == ["Off"]
+    assert h.camera.ExposureAuto.GetValue() == "Off"
+    assert h.hardware_auto_exposure is False
+    assert h.software_auto_exposure_active is False
 
 
 def test_hardware_auto_exposure_success_skips_software():

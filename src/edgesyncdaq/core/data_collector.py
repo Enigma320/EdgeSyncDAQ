@@ -11,11 +11,13 @@ import warnings
 import queue
 import os
 import threading
-from pypylon import pylon
+try:
+    from pypylon import pylon
+except Exception:  # pragma: no cover - hardware dependency
+    pylon = None
 import time
 import logging
 import datetime
-import cv2
 from .hardware import SensorHandler, CameraHandler, LwirCameraHandler, GPSHandler, BoardHandler
 from .hardware.sensor_handler import (
     DEFAULT_FIFO_MAX_SAMPLES,
@@ -31,7 +33,14 @@ from .data_writer import DataWriter
 from .post_processor import PostProcessor
 logger = logging.getLogger(__name__)
 
-DATA_DIR = "data"
+from pathlib import Path
+
+
+_PROJECT_ROOT = Path(__file__).resolve().parents[3]
+_HOME_DIR = Path(
+    os.environ.get("EDGESYNCDAQ_HOME", _PROJECT_ROOT)
+).expanduser()
+DATA_DIR = str(_HOME_DIR / "data")
 
 __all__ = ["DataCollector"]
 
@@ -170,7 +179,7 @@ class DataCollector:
         >>> # ... wait for the duration or call stop_async() ...
         >>> collector.stop_async()
     """ 
-    def __init__( 
+    def __init__(
             self,
             duration=60.0,
             enable_basler_cam=True,
@@ -228,7 +237,32 @@ class DataCollector:
             elevate_imu_priority = True,
             pin_threads = True,
             monitoring_deque_size = 600,
+            *,
+            config=None,
             ):
+        if config is not None:
+            from .config import CollectorConfig
+            if isinstance(config, dict):
+                config = CollectorConfig.from_dict(config)
+            kwargs = dict(config.to_dict())
+            import inspect
+
+            params = inspect.signature(
+                DataCollector.__init__
+            ).parameters
+            defaults = {
+                name: param.default
+                for name, param in params.items()
+                if name not in ("self", "config")
+                and param.default is not inspect.Parameter.empty
+            }
+            for name, default in defaults.items():
+                value = locals().get(name, default)
+                if value != default:
+                    kwargs[name] = value
+            self.__init__(**kwargs)
+            return
+
         self.exposure_interval = exposure_interval
         # 2. Add a lock for thread-safe UI access
         self.duration = duration
@@ -404,7 +438,7 @@ class DataCollector:
             
             self.sens = SensorHandler(
                 imu_rate=target_imu_rate,
-                use_fifo=use_imu_FIFO,
+                use_fifo=(use_imu_FIFO and enable_imu),
                 fifo_max_samples=fifo_max_samples
             ) if (enable_imu or enable_mag or enable_bmp) else None
             
@@ -427,6 +461,7 @@ class DataCollector:
         self.sensor_q = queue.Queue(maxsize=sensor_queue_maxsize) if self.use_sensor_queue else None
         self.frame_q = queue.Queue(maxsize=frame_queue_maxsize) if self.use_frame_queue else None
         self.stop_event = threading.Event()
+        self._stop_lock = threading.Lock()
         self.threads = []
         self._alive_threads = set()
         self.is_running = False
@@ -544,6 +579,7 @@ class DataCollector:
             
         try:
             self.stop_event.clear()
+            self.writer.producers_done.clear()
             if not self._prepare_start():
                 self.close_hardware()
                 return False
@@ -585,33 +621,34 @@ class DataCollector:
         """
         # Set the event first so a stop during starting_delay cancels startup.
         self.stop_event.set()
-        if not self.is_running:
-            logger.info("Data collector is not running")
-            return
+        with self._stop_lock:
+            if not self.is_running:
+                logger.info("Data collector is not running")
+                return
 
-        logger.info("Stopping data collection")
-        try:
-            self._join_threads()
-            self.close_hardware()
+            logger.info("Stopping data collection")
+            try:
+                self._join_threads()
+                self.close_hardware()
 
-            elapsed_time = (
-                self.completion_time - self.start_time
-                if self.start_time is not None else 0.0
-            )
-            with self.diag.lock:
-                self.diag.data['elapsed_time'] = elapsed_time
-                self.diag.data['lwir_timestamp'] = self._lwir_timestamp_metadata()
-                self.diag.data['camera_sync'] = self._camera_sync_metadata()
-                self.diag.data['cpu_scheduling'] = (
-                    self._cpu_scheduling_metadata()
+                elapsed_time = (
+                    self.completion_time - self.start_time
+                    if self.start_time is not None else 0.0
                 )
-            summary = self.diag.build_record_summary(
-                end_timestamp=self.completion_time,
-                elapsed_time=elapsed_time
-            )
-            self.post_processor.write_record_summary(summary)
-        finally:
-            self.is_running = False
+                with self.diag.lock:
+                    self.diag.data['elapsed_time'] = elapsed_time
+                    self.diag.data['lwir_timestamp'] = self._lwir_timestamp_metadata()
+                    self.diag.data['camera_sync'] = self._camera_sync_metadata()
+                    self.diag.data['cpu_scheduling'] = (
+                        self._cpu_scheduling_metadata()
+                    )
+                summary = self.diag.build_record_summary(
+                    end_timestamp=self.completion_time,
+                    elapsed_time=elapsed_time
+                )
+                self.post_processor.write_record_summary(summary)
+            finally:
+                self.is_running = False
     
     def signal_handler(self, sig, frame):
             r"""Handle a stop signal by setting the stop event only.
@@ -660,13 +697,8 @@ class DataCollector:
                     )
                 else:
                     try:
-                        # Stop camera grabbing if active
-                        if hasattr(self.cam, 'camera') and self.cam.camera:
-                            try:
-                                self.cam.camera.StopGrabbing()
-                                logger.info("basler camera grabbing stopped")
-                            except:
-                                pass
+                        # StopGrabbing runs inside CameraHandler.close(),
+                        # after the exposure worker has stopped.
                         self.cam.close()
                         logger.info('basler camera closed')
                     except Exception as e:
@@ -689,8 +721,11 @@ class DataCollector:
                             try:
                                 self.cam2.camera.release()
                                 logger.info('lwir camera closed')
-                            except:
-                                pass
+                            except Exception:
+                                logger.debug(
+                                    "[DataCollector] LWIR release failed",
+                                    exc_info=True,
+                                )
                     except Exception as e:
                         logger.warning(f"Error closing lwir camera: {e}")
         except Exception as e:
@@ -865,12 +900,7 @@ class DataCollector:
                 if frame_saved:
                     # Log latency and the camera row for saved frames only,
                     # after ts_ns has been clamped for strict monotonicity.
-                    if timestamps_pre_synced:
-                        self._save_sensor_procedure(
-                            'latency',
-                            (ts_ns, 'lwir', delta / 1e9),
-                            count=False,
-                        )
+                    # LWIR delivery latency is already in camera.csv (delta).
                     #,camId,ts,delta
                     payload_data = (1, ts_ns, delta, ts_is_outlier)
                     self._save_sensor_procedure('camera',
@@ -969,7 +999,7 @@ class DataCollector:
             note = (
                 "V4L2 kernel capture timestamp in epoch ns. delta is delivery "
                 "latency (kernel capture to userspace) and is recorded in "
-                "jitter.csv."
+                "camera.csv."
             )
         else:
             note = (
@@ -1003,6 +1033,10 @@ class DataCollector:
         try:
             # OneByOne returns every frame in order. LatestImageOnly lets the
             # driver drop frames without any count.
+            if pylon is None:
+                raise ImportError(
+                    "pypylon is required for Basler camera support"
+                )
             cam.StartGrabbing(pylon.GrabStrategy_OneByOne)
         except Exception as e:
             error_msg = f"[DataCollector] Failed to start camera grabbing: {str(e)}"
@@ -1381,7 +1415,10 @@ class DataCollector:
             if item is None:
                 # EOS sentinel is not data.
                 continue
-            missing += 1
+            if isinstance(item, (tuple, list)) and item and item[0] == 'imu_batch' and isinstance(item[1], (list, tuple)):
+                missing += len(item[1])
+            else:
+                missing += 1
         if missing:
             diag.increment(drop_key, missing)
             msg = (
@@ -1422,6 +1459,9 @@ class DataCollector:
         # Record completion before the saver-thread drain, so a slow flush
         # does not inflate the recorded duration.
         self.completion_time = TimeKeeper.get_time()
+        # Producers have stopped. Saver threads may now exit after draining
+        # their queue, even if a sentinel cannot be enqueued.
+        self.writer.producers_done.set()
         # 2. Send one EOS sentinel to each live saver thread. Each sentinel
         # is consumed by one worker and ends it after earlier items.
         if self.sensor_q is not None and any(

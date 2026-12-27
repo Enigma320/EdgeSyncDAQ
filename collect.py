@@ -34,19 +34,11 @@ def run_standalone(duration=5.0, **kwargs):
 def run_daemon(duration=5.0, **kwargs):
     """Run data collection using the daemon process."""
 
-    # Build a complete configuration from DataCollector's constructor
-    # defaults, then apply any explicit overrides supplied by the caller.
-    parameters = inspect.signature(DataCollector.__init__).parameters
-    config = {
-        name: parameter.default
-        for name, parameter in parameters.items()
-        if name != "self"
-        and parameter.kind in (
-            inspect.Parameter.POSITIONAL_OR_KEYWORD,
-            inspect.Parameter.KEYWORD_ONLY,
-        )
-        and parameter.default is not inspect.Parameter.empty
-    }
+    # Build a complete configuration from CollectorConfig, then apply any
+    # explicit overrides supplied by the caller.
+    from edgesyncdaq.core.config import CollectorConfig
+
+    config = CollectorConfig().to_dict()
 
     config.update(kwargs)
     config["duration"] = duration

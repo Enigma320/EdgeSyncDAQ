@@ -8,13 +8,16 @@ from __future__ import annotations
 
 #data_writer.py (The Persistence Layer)
 import os
+import contextlib
 import queue
 import threading
 import time
 import logging
 from collections import deque
-import cv2
-from PIL import Image
+try:
+    import cv2
+except Exception:  # pragma: no cover - optional dependency
+    cv2 = None
 import numpy as np
 import json
 from typing import Any, Dict, Optional, Tuple
@@ -39,13 +42,12 @@ It is much faster to simply try to pull items from the queue using
 
 
 _SENSOR_FILES: Dict[str, Tuple[str, str]] = {
-    'imu':     ('imu.csv',     'ts_ns,ax,ay,az,gx,gy,gz\n'),
-    'mag':     ('mag.csv',     'ts_ns,mx_uT,my_uT,mz_uT\n'),
-    'bmp':     ('bmp.csv',     'ts_ns,temp,pressure\n'),
+    'imu':     ('imu.csv',     'ts_ns,ax,ay,az,gx,gy,gz,latency_s\n'),
+    'mag':     ('mag.csv',     'ts_ns,mx_uT,my_uT,mz_uT,latency_s\n'),
+    'bmp':     ('bmp.csv',     'ts_ns,temp,pressure,latency_s\n'),
     'gps':     ('gps.csv',     'ts_ns,latitude,longitude,altitude,altitude_units,num_sats,gps_qual,horizontal_dil,rx_ts_ns\n'),
     'board':   ('board.csv',   'ts_ns,temp,cpu_util,cpu_per_core,cpu_freq_mhz,throttled,iowait,dirty_kb,writeback_kb\n'),
     'camera':  ('camera.csv',  'cam_id,ts_ns,delta,is_outlier\n'),
-    'latency': ('jitter.csv',  'ts_ns,sensor_type,latency\n'),
 }
 
 class DataWriter:
@@ -68,8 +70,7 @@ class DataWriter:
     batches of ``frame_writer_batch_size``.
 
     All CSV timestamp columns are named ``ts_ns`` and hold int64
-    nanoseconds on the session clock. ``camera.csv`` and ``jitter.csv``
-    use this same unit.
+    nanoseconds on the session clock.     ``camera.csv`` uses this same unit.
 
     Args:
         data_dir (str | os.PathLike): Output folder of the session.
@@ -132,6 +133,10 @@ class DataWriter:
         self.frame_saver_cores = frame_saver_cores
         self.pin_threads = bool(pin_threads)
         self.ext = ".jpg" if self.compress_frames else ".npy"
+        # Set after all producer threads have stopped. Saver loops may exit
+        # when this is set and their queue is empty, even if a sentinel was
+        # lost because the queue was full.
+        self.producers_done = threading.Event()
 
     @staticmethod
     def _to_ts_ns(ts):
@@ -188,6 +193,11 @@ class DataWriter:
             self.close_sync_files()
             raise
         
+    @staticmethod
+    def _csv_text(value):
+        r"""Return a CSV cell with ``None`` written as an empty string."""
+        return "" if value is None else value
+
     @classmethod
     def _board_line(cls, data):
         r"""Format one board.csv row from a board telemetry tuple.
@@ -221,12 +231,54 @@ class DataWriter:
         ]
         return ",".join([str(ts_ns)] + fields)
 
+    @classmethod
+    def _format_sensor_rows(cls, typ, data):
+        r"""Format one sensor payload into ``(target, csv_line)`` rows.
+
+        This is the single source of truth for both the synchronous and the
+        queued CSV writers. ``target`` is a key in ``_SENSOR_FILES``.
+        """
+        rows = []
+        if typ == 'imu':
+            ts_ns = cls._to_ts_ns(data[0])
+            rows.append(('imu', f"{ts_ns},{data[1]},{data[2]},{data[3]},{data[4]},{data[5]},{data[6]},{data[7]}\n"))
+        elif typ == 'imu_batch':
+            for sample in data:
+                ts_ns = cls._to_ts_ns(sample[0])
+                rows.append(('imu', f"{ts_ns},{sample[1]},{sample[2]},{sample[3]},{sample[4]},{sample[5]},{sample[6]},{sample[7]}\n"))
+        elif typ == 'mag':
+            ts_ns = cls._to_ts_ns(data[0])
+            rows.append(('mag', f"{ts_ns},{data[1]},{data[2]},{data[3]},{data[4]}\n"))
+        elif typ == 'bmp':
+            ts_ns = cls._to_ts_ns(data[0])
+            rows.append(('bmp', f"{ts_ns},{data[1]},{data[2]},{data[3]}\n"))
+        elif typ == 'gps':
+            lat = cls._csv_text(data.get('latitude', ''))
+            lon = cls._csv_text(data.get('longitude', ''))
+            alt = cls._csv_text(data.get('altitude', ''))
+            alt_units = cls._csv_text(data.get('altitude_units', ''))
+            num_sats = cls._csv_text(data.get('num_sats', ''))
+            gps_qual = cls._csv_text(data.get('gps_qual', ''))
+            h_dil = cls._csv_text(data.get('horizontal_dil', ''))
+            ts_ns = cls._gps_ts_ns(data)
+            rx_ts_ns = cls._to_ts_ns(data['sys_timestamp'])
+            rows.append(('gps', f"{ts_ns},{lat},{lon},{alt},{alt_units},{num_sats},{gps_qual},{h_dil},{rx_ts_ns}\n"))
+        elif typ == 'board':
+            rows.append(('board', cls._board_line(data) + "\n"))
+        elif typ == 'camera':
+            cam_id, cam_ts, delta, is_outlier = data
+            rows.append(('camera', f"{cam_id},{int(cam_ts)},{delta},{int(is_outlier)}\n"))
+        else:
+            raise ValueError(f"Unknown sensor type: {typ}")
+        return rows
+
     def save_sensor_synchronously(self, typ, data):
         r"""Write one sensor sample directly to CSV without a queue.
 
         This method is used for ablation studies. Timestamps in seconds are
         converted to int64 nanoseconds. IMU, magnetometer, and barometer
-        rows also add a latency row to ``jitter.csv``. On error, the method
+        rows also store their per-sample latency in the trailing ``latency_s``
+        column. On error, the method
         logs the exception, records it in the diagnostics error deque, and
         counts the sample in ``sensors_dropped``.
 
@@ -242,70 +294,17 @@ class DataWriter:
         """
         try:
             with self.sync_write_lock:
-                if typ == 'imu':
-                    ts_ns = self._to_ts_ns(data[0])
-                    line = f"{ts_ns},{data[1]},{data[2]},{data[3]},{data[4]},{data[5]},{data[6]}\n"
-                    self.sync_files['imu'].write(line)
-                    self.sync_files['latency'].write(f"{ts_ns},imu,{data[7]}\n")
-                elif typ == 'imu_batch':
-                    imu_lines = []
-                    latency_lines = []
-                    for sample in data:
-                        ts_ns = self._to_ts_ns(sample[0])
-                        imu_lines.append(
-                            f"{ts_ns},{sample[1]},{sample[2]},{sample[3]},"
-                            f"{sample[4]},{sample[5]},{sample[6]}\n"
-                        )
-                        latency_lines.append(
-                            f"{ts_ns},imu,{sample[7]}\n"
-                        )
-                    if imu_lines:
-                        self.sync_files['imu'].write(''.join(imu_lines))
-                        self.sync_files['latency'].write(
-                            ''.join(latency_lines)
-                        )
-                elif typ == 'mag':
-                    ts_ns = self._to_ts_ns(data[0])
-                    line = f"{ts_ns},{data[1]},{data[2]},{data[3]}\n"
-                    self.sync_files['mag'].write(line)
-                    self.sync_files['latency'].write(f"{ts_ns},mag,{data[4]}\n")
-                elif typ == 'bmp':
-                    ts_ns = self._to_ts_ns(data[0])
-                    line = f"{ts_ns},{data[1]},{data[2]}\n"
-                    self.sync_files['bmp'].write(line)
-                    self.sync_files['latency'].write(f"{ts_ns},bmp,{data[3]}\n")
-                elif typ == 'gps':
-                    lat = data.get('latitude', '')
-                    lon = data.get('longitude', '')
-                    alt = data.get('altitude', '')
-                    alt_units = data.get('altitude_units', '')
-                    num_sats = data.get('num_sats', '')
-                    gps_qual = data.get('gps_qual', '')
-                    h_dil = data.get('horizontal_dil', '')
-                    ts_ns = self._gps_ts_ns(data)
-                    rx_ts_ns = self._to_ts_ns(data['sys_timestamp'])
-                    line = f"{ts_ns},{lat},{lon},{alt},{alt_units},{num_sats},{gps_qual},{h_dil},{rx_ts_ns}\n"
-                    self.sync_files['gps'].write(line)
-                    
-                elif typ == 'board':
-                    self.sync_files['board'].write(self._board_line(data) + "\n")
-                elif typ == 'camera':
-                    cam_id, cam_ts, delta, is_outlier = data
-                    self.sync_files['camera'].write(
-                        f"{cam_id},{int(cam_ts)},{delta},{int(is_outlier)}\n"
-                    )
-                elif typ == 'latency':
-                    # data is a tuple: (ts_ns, sensor_type, latency)
-                    self.sync_files['latency'].write(
-                        f"{int(data[0])},{data[1]},{data[2]}\n"
-                    )
-                    
+                for target, line in self._format_sensor_rows(typ, data):
+                    self.sync_files[target].write(line)
             return True
         except Exception as e:
             error_msg = f"[DataWriter] Synchronous sensor save error: {str(e)}"
             logger.warning(error_msg)
             self._record_error(error_msg)
-            self._inc_diag('sensors_dropped')
+            dropped = 1
+            if typ == 'imu_batch' and isinstance(data, (list, tuple)):
+                dropped = len(data)
+            self._inc_diag('sensors_dropped', dropped)
             return False
 
     def save_frame_synchronously(self, typ, data, ts):
@@ -336,10 +335,14 @@ class DataWriter:
         drained. Writes rely on the OS page cache without per-batch
         ``flush()``.
 
+        The loop also exits when ``producers_done`` is set and the queue is
+        empty. This covers a sentinel that could not be enqueued on a full
+        queue.
+
         Args:
             stop_event (threading.Event): Kept for compatibility. It only
-                shortens the queue wait; the loop exits only on the EOS
-                sentinel so trailing samples are not dropped.
+                shortens the queue wait; the loop exits only after the queue
+                is drained.
         """
         if self.sensor_q is None:
             return
@@ -351,27 +354,28 @@ class DataWriter:
             'gps': [],
             'board': [],
             'camera': [],
-            'latency': []
         }
 
         try:
-            with open(os.path.join(self.data_dir, "imu.csv"), 'w') as f_imu, \
-                open(os.path.join(self.data_dir, "mag.csv"), 'w') as f_mag, \
-                open(os.path.join(self.data_dir, "bmp.csv"), 'w') as f_bmp, \
-                open(os.path.join(self.data_dir, 'gps.csv'), 'w') as f_gps, \
-                open(os.path.join(self.data_dir, 'board.csv'), 'w') as f_board, \
-                open(os.path.join(self.data_dir, 'camera.csv'), 'w') as f_camera, \
-                open(os.path.join(self.data_dir, 'jitter.csv'), 'w') as f_jitter:
+            with contextlib.ExitStack() as stack:
+                _files = {}
+                for _typ, (_filename, _header) in _SENSOR_FILES.items():
+                    _handle = stack.enter_context(
+                        open(
+                            os.path.join(self.data_dir, _filename),
+                            'w', encoding='utf-8',
+                        )
+                    )
+                    _handle.write(_header)
+                    _files[_typ] = _handle
+                f_imu = _files['imu']
+                f_mag = _files['mag']
+                f_bmp = _files['bmp']
+                f_gps = _files['gps']
+                f_board = _files['board']
+                f_camera = _files['camera']
 
-                f_imu.write('ts_ns,ax,ay,az,gx,gy,gz\n')
-                f_mag.write('ts_ns,mx_uT,my_uT,mz_uT\n')
-                f_bmp.write('ts_ns,temp,pressure\n')
-                f_gps.write('ts_ns,latitude,longitude,altitude,altitude_units,num_sats,gps_qual,horizontal_dil,rx_ts_ns\n')
-                f_board.write(_SENSOR_FILES['board'][1])
-                f_camera.write('cam_id,ts_ns,delta,is_outlier\n')
-                f_jitter.write('ts_ns,sensor_type,latency\n')
-
-                f_imu.flush(); f_mag.flush(); f_bmp.flush(); f_gps.flush(); f_board.flush(); f_camera.flush(); f_jitter.flush()
+                f_imu.flush(); f_mag.flush(); f_bmp.flush(); f_gps.flush(); f_board.flush(); f_camera.flush()
 
                 buffered_count = 0
                 last_flush = time.monotonic()
@@ -391,56 +395,8 @@ class DataWriter:
                     try:
                         typ, data = item
 
-                        if typ == 'imu':
-                            ts_ns = self._to_ts_ns(data[0])
-                            sensor_buffers['imu'].append(f"{ts_ns},{data[1]},{data[2]},{data[3]},{data[4]},{data[5]},{data[6]}\n")
-                            sensor_buffers['latency'].append(f"{ts_ns},imu,{data[7]}\n")
-                        elif typ == 'imu_batch':
-                            imu_buf = sensor_buffers['imu']
-                            lat_buf = sensor_buffers['latency']
-                            for sample in data:
-                                ts_ns = self._to_ts_ns(sample[0])
-                                imu_buf.append(
-                                    f"{ts_ns},{sample[1]},{sample[2]},"
-                                    f"{sample[3]},{sample[4]},{sample[5]},"
-                                    f"{sample[6]}\n"
-                                )
-                                lat_buf.append(
-                                    f"{ts_ns},imu,{sample[7]}\n"
-                                )
-                        elif typ == 'mag':
-                            ts_ns = self._to_ts_ns(data[0])
-                            sensor_buffers['mag'].append(f"{ts_ns},{data[1]},{data[2]},{data[3]}\n")
-                            sensor_buffers['latency'].append(f"{ts_ns},mag,{data[4]}\n")
-                        elif typ == 'bmp':
-                            ts_ns = self._to_ts_ns(data[0])
-                            sensor_buffers['bmp'].append(f"{ts_ns},{data[1]},{data[2]}\n")
-                            sensor_buffers['latency'].append(f"{ts_ns},bmp,{data[3]}\n")
-                        elif typ == 'gps':
-                            lat = data.get('latitude', '')
-                            lon = data.get('longitude', '')
-                            alt = data.get('altitude', '')
-                            alt_units = data.get('altitude_units', '')
-                            num_sats = data.get('num_sats', '')
-                            gps_qual = data.get('gps_qual', '')
-                            h_dil = data.get('horizontal_dil', '')
-                            ts_ns = self._gps_ts_ns(data)
-                            rx_ts_ns = self._to_ts_ns(data['sys_timestamp'])
-                            sensor_buffers['gps'].append(f"{ts_ns},{lat},{lon},{alt},{alt_units},{num_sats},{gps_qual},{h_dil},{rx_ts_ns}\n")
-                        elif typ == 'board':
-                            sensor_buffers['board'].append(
-                                self._board_line(data) + "\n"
-                            )
-                        elif typ == 'camera':
-                            cam_id, cam_ts, delta, is_outlier = data
-                            sensor_buffers['camera'].append(
-                                f"{cam_id},{int(cam_ts)},{delta},{int(is_outlier)}\n"
-                            )
-                        elif typ == 'latency':
-                            # data is a tuple: (ts_ns, sensor_type, latency)
-                            sensor_buffers['latency'].append(
-                                f"{int(data[0])},{data[1]},{data[2]}\n"
-                            )
+                        for target, line in self._format_sensor_rows(typ, data):
+                            sensor_buffers.setdefault(target, []).append(line)
                         if typ == 'imu_batch':
                             buffered_count += len(data)
                         else:
@@ -449,14 +405,23 @@ class DataWriter:
                         error_msg = f"[DataWriter] Sensor sample error: {str(e)}"
                         logger.warning(error_msg)
                         self._record_error(error_msg)
-                        self._inc_diag('sensors_dropped')
+                        dropped = 1
+                        try:
+                            if typ == 'imu_batch' and isinstance(
+                                data, (list, tuple)
+                            ):
+                                dropped = len(data)
+                        except Exception:
+                            dropped = 1
+                        self._inc_diag('sensors_dropped', dropped)
 
                 while True:
-                    if (
-                        eos_received
-                        and self.sensor_q.empty()
-                        and buffered_count == 0
-                    ):
+                    producers_finished = self.producers_done.is_set()
+                    queue_empty = self.sensor_q.empty()
+                    drained = (
+                        (eos_received or producers_finished) and queue_empty
+                    )
+                    if drained and buffered_count == 0:
                         break
 
                     if buffered_count > 0 and time_flush_enabled:
@@ -492,10 +457,7 @@ class DataWriter:
                             and buffered_count > 0
                             and (now - last_flush) >= self.max_flush_interval
                         )
-                        or (
-                            eos_received
-                            and self.sensor_q.empty()
-                        )
+                        or drained
                     )
                     if not flush_due:
                         continue
@@ -522,9 +484,6 @@ class DataWriter:
                                     #f_board.flush()
                                 elif sensor_type == 'camera':
                                     f_camera.write(''.join(buffer))
-                                elif sensor_type == 'latency':
-                                    f_jitter.write(''.join(buffer))
-                                    #f_jitter.flush()
                             except Exception as e:
                                 error_msg = f"[DataWriter] {sensor_type} save error: {str(e)}"
                                 logger.warning(error_msg)
@@ -548,14 +507,13 @@ class DataWriter:
 
         Each worker waits on the frame queue, then greedily pulls one batch
         of already queued frames without sleeping or checking the queue
-        size. The loop exits only on the EOS sentinel (``None``) or when
-        ``stop_event`` is set after the queue is drained, so trailing frames
-        are not dropped.
+        size. The loop exits on the EOS sentinel (``None``), or when
+        ``producers_done`` is set and the queue is empty. The second case
+        covers a sentinel that could not be enqueued on a full queue.
 
         Args:
             stop_event (threading.Event): Kept for compatibility. It only
-                shortens the queue wait; the loop exits only on the EOS
-                sentinel.
+                shortens the queue wait.
         """
         if self.frame_q is None:
             return
@@ -569,6 +527,11 @@ class DataWriter:
                 try:
                     first = self.frame_q.get(timeout=timeout)
                 except queue.Empty:
+                    if (
+                        self.producers_done.is_set()
+                        and self.frame_q.empty()
+                    ):
+                        break
                     continue
                 if first is None:
                     # EOS sentinel: the producer threads have stopped.
@@ -616,15 +579,23 @@ class DataWriter:
         Raises:
             OSError: If the image cannot be written.
         """
+        if cv2 is None:
+            raise ImportError("cv2 is required for frame encoding")
         arr = np.asarray(data)
         if not self.compress_frames:
             fname = os.path.join(self.data_dir, typ, f"{ts}{self.ext}")
             np.save(fname, arr)
         elif arr.dtype == np.uint16:
-            # 16-bit thermal data: JPEG cannot store it and Pillow raises
-            # OSError for mode I;16. Save it as a lossless 16-bit PNG.
+            # 16-bit thermal data: JPEG cannot store it. Encode with OpenCV
+            # for faster lossless PNG output on ARM.
             fname = os.path.join(self.data_dir, typ, f"{ts}.png")
-            Image.fromarray(arr).save(fname)
+            ok, buf = cv2.imencode(
+                ".png", arr, [int(cv2.IMWRITE_PNG_COMPRESSION), 1]
+            )
+            if not ok:
+                raise OSError(f"PNG encoding failed for {fname}")
+            with open(fname, "wb") as f:
+                f.write(memoryview(buf))
         else:
             fname = os.path.join(self.data_dir, typ, f"{ts}{self.ext}")
             # OpenCV frames are BGR; cv2.imencode expects that layout, so no
@@ -642,7 +613,7 @@ class DataWriter:
             if not ok:
                 raise OSError(f"JPEG encoding failed for {fname}")
             with open(fname, "wb") as f:
-                f.write(buf.tobytes())
+                f.write(memoryview(buf))
         self._inc_diag("write_count") # for write FPS
     
     def _record_error(self, msg: str) -> None:
@@ -693,8 +664,10 @@ class DataWriter:
                 try:
                     f.flush()
                     f.close()
-                except:
-                    pass
+                except Exception:
+                    logger.debug(
+                        "[DataWriter] sync file close failed", exc_info=True
+                    )
             self.sync_files = {}
 
     def close(self):

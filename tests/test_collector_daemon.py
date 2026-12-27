@@ -78,6 +78,8 @@ def test_stop_keeps_pid_file_and_sets_idle_state(daemon_module):
 
     assert state_manager.load_pid() == 4242
     assert state_manager.load_state()["status"] == "idle"
+    # Manual stop must add one history record before the collector clears.
+    assert len(state_manager.history) == 1
 
 
 def test_completion_keeps_pid_file_and_sets_completed_state(daemon_module):

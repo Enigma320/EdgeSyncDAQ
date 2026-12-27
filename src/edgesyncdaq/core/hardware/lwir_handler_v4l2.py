@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import time
 import logging
-import cv2
+try:
+    import cv2
+except Exception:  # pragma: no cover - hardware dependency
+    cv2 = None
 import numpy as np
 
 from linuxpy.video.device import Device, VideoCapture, BufferType
@@ -51,6 +54,10 @@ class LwirCameraHandler:
     """
 
     V4L2_TIMESTAMP_MONOTONIC = 0x2000
+    # Some drivers (and vendor kernels) report a monotonic clock under a
+    # different timestamp-type value. Treat these as monotonic too.
+    V4L2_TIMESTAMP_MONOTONIC_RAW = 0x4000
+    MONOTONIC_TIMESTAMP_FLAGS = (0x2000, 0x4000)
     V4L2_TIMESTAMP_MASK = 0xE000
     V4L2_TSTAMP_SRC_MASK = 0x70000
     V4L2_TSTAMP_SRC_SOE = 0x10000
@@ -74,7 +81,7 @@ class LwirCameraHandler:
         self.fps_limit = max_fps_limit
 
         # Delivery-latency filter (userspace read time minus kernel capture
-        # time). It is used for jitter.csv only, never added to timestamps.
+        # time). It is delivery latency in camera.csv, never added to timestamps.
         self.offset_avg = MovingAverageWithOutlierRejection(
             size=offset_avg_size,
             use_outlier_rejection=use_outlier_rejection,
@@ -83,6 +90,7 @@ class LwirCameraHandler:
 
         # V4L2 timestamp -> Unix epoch conversion
         self._clock_offset_ns = None
+        self._clock_offset_anchor_ns = None
 
         # Last frame timestamp in Unix epoch nanoseconds
         self.last_timestamp_ns = None
@@ -190,11 +198,27 @@ class LwirCameraHandler:
         raw_ts = self._timeval_to_ns(buff.timestamp)
         flags = int(buff.flags)
 
-        if (flags & self.V4L2_TIMESTAMP_MASK) == self.V4L2_TIMESTAMP_MONOTONIC:
-            if self._clock_offset_ns is None:
-                self._clock_offset_ns = (
-                    TimeKeeper.get_time_ns() - time.monotonic_ns()
-                )
+        if (flags & self.V4L2_TIMESTAMP_MASK) in self.MONOTONIC_TIMESTAMP_FLAGS:
+            anchor_ns = TimeKeeper.anchor_id()
+            if (
+                self._clock_offset_ns is None
+                or self._clock_offset_anchor_ns != anchor_ns
+            ):
+                # Sample the wall/monotonic offset over several short spans.
+                # The midpoint brackets any OS preemption between calls.
+                best_span = None
+                best_offset = None
+                for _ in range(7):
+                    mono_before = time.monotonic_ns()
+                    wall_ns = TimeKeeper.get_time_ns()
+                    mono_after = time.monotonic_ns()
+                    span = mono_after - mono_before
+                    offset = wall_ns - (mono_before + mono_after) // 2
+                    if best_span is None or span < best_span:
+                        best_span = span
+                        best_offset = offset
+                self._clock_offset_ns = best_offset
+                self._clock_offset_anchor_ns = anchor_ns
 
             return raw_ts + self._clock_offset_ns
 
@@ -302,20 +326,7 @@ class LwirCameraHandler:
             )
 
         # --------------------------------------------------------------
-        # 8-bit grayscale
-        # --------------------------------------------------------------
-        if any(x in pixelformat for x in ("GREY", "GRAY", "Y8")):
-            # Copy: the V4L2 mmap buffer is reused by the driver.
-            row_bytes = bytes_per_line or width
-            raw = np.frombuffer(
-                data,
-                dtype=np.uint8,
-                count=height * row_bytes,
-            ).reshape(height, row_bytes)
-            return raw[:, :width].copy()
-
-        # --------------------------------------------------------------
-        # 16-bit grayscale
+        # 16-bit grayscale (must be checked before 8-bit "GREY")
         # --------------------------------------------------------------
         if any(x in pixelformat for x in ("Y16", "GREY16", "Y16_BE")):
             # Copy: the V4L2 mmap buffer is reused by the driver.
@@ -334,6 +345,19 @@ class LwirCameraHandler:
 
             return image
 
+        # --------------------------------------------------------------
+        # 8-bit grayscale
+        # --------------------------------------------------------------
+        if any(x in pixelformat for x in ("GREY", "GRAY", "Y8")):
+            # Copy: the V4L2 mmap buffer is reused by the driver.
+            row_bytes = bytes_per_line or width
+            raw = np.frombuffer(
+                data,
+                dtype=np.uint8,
+                count=height * row_bytes,
+            ).reshape(height, row_bytes)
+            return raw[:, :width].copy()
+
         raise RuntimeError(
             f"Unsupported LWIR V4L2 pixel format: {pixelformat}"
         )
@@ -346,7 +370,7 @@ class LwirCameraHandler:
         r"""Measure the delivery latency of frames at open.
 
         The measured delta is userspace read time minus kernel capture time.
-        It is used for ``jitter.csv`` only. Frames are drained until each
+        It is used for ``camera.csv`` only. Frames are drained until each
         pacing deadline, so old driver frames never bias the latency.
 
         Args:
@@ -447,3 +471,10 @@ class LwirCameraHandler:
             self.camera.close()
         except Exception:
             pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False

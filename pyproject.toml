@@ -32,14 +32,12 @@ Repository = "https://github.com/Enigma320/EdgeSyncDAQ"
 [project.optional-dependencies]
 plots = [
     "matplotlib==3.9.3",
-    "seaborn==0.13.2",
 ]
 v4l2 = [
     "linuxpy==0.13.0",
 ]
 all = [
     "matplotlib==3.9.3",
-    "seaborn==0.13.2",
     "linuxpy==0.13.0",
 ]
 test = [

@@ -14,6 +14,11 @@ logger = logging.getLogger(__name__)
 
 __all__ = ["StateManager"]
 
+_PROJECT_ROOT = Path(__file__).resolve().parents[3]
+_DEFAULT_STATE_DIR = Path(
+    os.environ.get("EDGESYNCDAQ_HOME", _PROJECT_ROOT)
+).expanduser() / "state"
+
 
 class StateManager:
     r"""Read and write daemon state, PID, config, history, and commands.
@@ -24,7 +29,8 @@ class StateManager:
 
     Args:
         state_dir (str | os.PathLike, optional): Folder for the IPC files.
-            Default: ``"state"``.
+            Default: ``$EDGESYNCDAQ_HOME/state``, or ``<project>/state``
+            when the variable is unset.
 
     Attributes:
         state_file (pathlib.Path): ``collector_state.json`` path.
@@ -38,8 +44,10 @@ class StateManager:
         >>> sm.save_state({"status": "idle"})
         True
     """
-    def __init__(self, state_dir="state"):
-        self.state_dir = Path(state_dir)
+    def __init__(self, state_dir=None):
+        self.state_dir = Path(
+            _DEFAULT_STATE_DIR if state_dir is None else state_dir
+        )
         self.state_dir.mkdir(exist_ok=True)
 
         self.state_file = self.state_dir / "collector_state.json"
@@ -169,12 +177,16 @@ class StateManager:
         }
         write_json_file(cmd_file, cmd_data)
 
-    def get_pending_commands(self):
-        r"""Return all queued commands and delete their files.
+    def get_pending_commands(self, limit=None):
+        r"""Return queued commands and delete their files.
 
         Commands are read in the nanosecond timestamp order stored in their
         file names, so the daemon handles them in the order the UI saved
         them even when the filesystem has coarse modification times.
+
+        Args:
+            limit (int | None, optional): Maximum number of commands to
+                return and remove. ``None`` returns all commands.
 
         Returns:
             list[dict]: Pending command dictionaries.
@@ -205,6 +217,9 @@ class StateManager:
         cmd_files = sorted(
             self.commands_dir.glob("cmd_*.json"), key=_order
         )
+
+        if limit is not None:
+            cmd_files = cmd_files[:max(0, int(limit))]
 
         for cmd_file in cmd_files:
             try:

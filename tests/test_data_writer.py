@@ -43,34 +43,31 @@ def test_headers_match_the_sensor_file_map(tmp_path):
 
 # --------------------------------------------------------- synchronous lines
 
-def test_imu_line_has_seven_fields_plus_jitter(tmp_path):
+def test_imu_line_has_eight_fields_with_latency(tmp_path):
     writer = make_writer(tmp_path)
     writer.open_sync_files()
     writer.save_sensor_synchronously("imu", (10, 1, 2, 3, 4, 5, 6, 0.25))
     writer.close_sync_files()
 
-    assert read_lines(tmp_path / "imu.csv")[1] == "10000000000,1,2,3,4,5,6"
-    assert read_lines(tmp_path / "jitter.csv")[1] == "10000000000,imu,0.25"
+    assert read_lines(tmp_path / "imu.csv")[1] == "10000000000,1,2,3,4,5,6,0.25"
 
 
-def test_mag_line_has_four_fields_plus_jitter(tmp_path):
+def test_mag_line_has_five_fields_with_latency(tmp_path):
     writer = make_writer(tmp_path)
     writer.open_sync_files()
     writer.save_sensor_synchronously("mag", (20, 11.5, -2.5, 33.0, 0.5))
     writer.close_sync_files()
 
-    assert read_lines(tmp_path / "mag.csv")[1] == "20000000000,11.5,-2.5,33.0"
-    assert read_lines(tmp_path / "jitter.csv")[1] == "20000000000,mag,0.5"
+    assert read_lines(tmp_path / "mag.csv")[1] == "20000000000,11.5,-2.5,33.0,0.5"
 
 
-def test_bmp_line_has_three_fields_plus_jitter(tmp_path):
+def test_bmp_line_has_four_fields_with_latency(tmp_path):
     writer = make_writer(tmp_path)
     writer.open_sync_files()
     writer.save_sensor_synchronously("bmp", (30, 21.75, 1008.5, 0.125))
     writer.close_sync_files()
 
-    assert read_lines(tmp_path / "bmp.csv")[1] == "30000000000,21.75,1008.5"
-    assert read_lines(tmp_path / "jitter.csv")[1] == "30000000000,bmp,0.125"
+    assert read_lines(tmp_path / "bmp.csv")[1] == "30000000000,21.75,1008.5,0.125"
 
 
 def test_gps_line_has_nine_fields_in_order(tmp_path):
@@ -160,14 +157,9 @@ def test_queued_loop_writes_the_same_line_format(tmp_path):
     stop_event = threading.Event()
     writer.sensor_saver_loop(stop_event)
 
-    assert read_lines(tmp_path / "imu.csv")[1] == "10000000000,1,2,3,4,5,6"
-    assert read_lines(tmp_path / "mag.csv")[1] == "20000000000,11.5,-2.5,33.0"
-    assert read_lines(tmp_path / "bmp.csv")[1] == "30000000000,21.75,1008.5"
-    assert read_lines(tmp_path / "jitter.csv")[1:] == [
-        "10000000000,imu,0.25",
-        "20000000000,mag,0.5",
-        "30000000000,bmp,0.125",
-    ]
+    assert read_lines(tmp_path / "imu.csv")[1] == "10000000000,1,2,3,4,5,6,0.25"
+    assert read_lines(tmp_path / "mag.csv")[1] == "20000000000,11.5,-2.5,33.0,0.5"
+    assert read_lines(tmp_path / "bmp.csv")[1] == "30000000000,21.75,1008.5,0.125"
 
 
 def test_queued_loop_formats_imu_batch(tmp_path):
@@ -184,12 +176,8 @@ def test_queued_loop_formats_imu_batch(tmp_path):
     writer.sensor_saver_loop(stop_event)
 
     assert read_lines(tmp_path / "imu.csv")[1:] == [
-        "10000000000,1,2,3,4,5,6",
-        "11000000000,7,8,9,10,11,12",
-    ]
-    assert read_lines(tmp_path / "jitter.csv")[1:] == [
-        "10000000000,imu,0.25",
-        "11000000000,imu,0.5",
+        "10000000000,1,2,3,4,5,6,0.25",
+        "11000000000,7,8,9,10,11,12,0.5",
     ]
 
 
@@ -206,12 +194,8 @@ def test_synchronous_imu_batch_writes_all_rows(tmp_path):
     writer.close_sync_files()
 
     assert read_lines(tmp_path / "imu.csv")[1:] == [
-        "10000000000,1,2,3,4,5,6",
-        "11000000000,7,8,9,10,11,12",
-    ]
-    assert read_lines(tmp_path / "jitter.csv")[1:] == [
-        "10000000000,imu,0.25",
-        "11000000000,imu,0.5",
+        "10000000000,1,2,3,4,5,6,0.25",
+        "11000000000,7,8,9,10,11,12,0.5",
     ]
 
 
@@ -249,15 +233,6 @@ def test_queued_loop_writes_gps_and_camera_lines(tmp_path):
     )
 
 
-def test_latency_row_is_written_synchronously(tmp_path):
-    writer = make_writer(tmp_path)
-    writer.open_sync_files()
-    writer.save_sensor_synchronously("latency", (50, "lwir", 0.02))
-    writer.close_sync_files()
-
-    assert read_lines(tmp_path / "jitter.csv")[1] == "50,lwir,0.02"
-
-
 def test_error_history_is_a_bounded_deque(tmp_path):
     writer = make_writer(tmp_path)
     for i in range(250):
@@ -266,18 +241,6 @@ def test_error_history_is_a_bounded_deque(tmp_path):
     assert len(writer.diag["errors"]) == 200
     assert list(writer.diag["errors"])[0] == "e50"
     assert list(writer.diag["errors"])[-1] == "e249"
-
-
-def test_latency_row_is_written_through_the_queue(tmp_path):
-    sensor_q = queue.Queue()
-    writer = make_writer(tmp_path, sensor_q=sensor_q)
-    sensor_q.put(("latency", (50, "lwir", 0.02)))
-    sensor_q.put(None)  # EOS sentinel
-
-    stop_event = threading.Event()
-    writer.sensor_saver_loop(stop_event)
-
-    assert read_lines(tmp_path / "jitter.csv")[1] == "50,lwir,0.02"
 
 
 def test_sensor_loop_flushes_on_max_flush_interval_below_buffer_size(tmp_path):
@@ -349,7 +312,7 @@ def test_sensor_loop_survives_malformed_sample(tmp_path):
 
     assert writer.diag["sensors_dropped"] == 1
     assert read_lines(tmp_path / "imu.csv")[1:] == [
-        "10000000000,1,2,3,4,5,6"
+        "10000000000,1,2,3,4,5,6,0.25"
     ]
 
 

@@ -33,6 +33,8 @@ import matplotlib.pyplot as plt
 from matplotlib.widgets import Button
 import numpy as np
 
+from edgesyncdaq.utils.common import read_last_line_from
+
 POLL_INTERVAL = 0.02
 FRAME_POLL_INTERVAL = 0.08
 PLOT_INTERVAL = 0.25
@@ -410,10 +412,11 @@ def read_image(path, thermal=False):
 class FrameStream:
     """Show the newest frame in one frame folder."""
 
-    def __init__(self, folder, name, thermal=False):
+    def __init__(self, folder, name, thermal=False, camera_id=0):
         self.folder = folder
         self.name = name
         self.thermal = thermal
+        self.camera_id = camera_id
         self.last_file = None
         self.count = 0
         self.window = None
@@ -422,25 +425,86 @@ class FrameStream:
         """Show the newest frame again."""
         self.last_file = None
 
-    def latest(self):
-        """Return ``(image, filename)`` for a new frame, or ``None``."""
+    def _frame_name_from_row(self, line):
+        """Return a frame filename for this camera from one camera.csv row."""
+        parts = line.strip().split(',')
+        if len(parts) < 2 or parts[0] == "cam_id":
+            return None
         try:
-            names = os.listdir(self.folder)
+            if int(parts[0]) != self.camera_id:
+                return None
+            ts_ns = int(parts[1])
+        except ValueError:
+            return None
+        for extension in IMAGE_EXTENSIONS:
+            name = f"{ts_ns}{extension}"
+            if os.path.exists(os.path.join(self.folder, name)):
+                return name
+        return None
+
+    def _latest_from_camera_csv(self):
+        """Read the newest own-camera frame name from camera.csv."""
+        csv_path = os.path.join(os.path.dirname(self.folder), "camera.csv")
+        if not os.path.exists(csv_path):
+            return None
+        try:
+            with open(csv_path, "rb") as file:
+                try:
+                    name = self._frame_name_from_row(
+                        read_last_line_from(file)
+                    )
+                    if name is not None:
+                        return name
+                except IndexError:
+                    return None
+
+                # Rows from both cameras interleave. Read the end of the
+                # file and scan backward for the newest own-camera row.
+                file.seek(0, os.SEEK_END)
+                size = file.tell()
+                file.seek(max(0, size - 65536))
+                lines = file.read().decode(
+                    "utf-8", errors="replace"
+                ).splitlines()
+            for line in reversed(lines):
+                name = self._frame_name_from_row(line)
+                if name is not None:
+                    return name
+        except OSError:
+            return None
+        return None
+
+    def _latest_from_scandir(self):
+        """Fallback scan used only when camera.csv is not present."""
+        latest = None
+        latest_key = None
+        count = 0
+        try:
+            with os.scandir(self.folder) as entries:
+                for entry in entries:
+                    if not entry.is_file():
+                        continue
+                    if not entry.name.lower().endswith(IMAGE_EXTENSIONS):
+                        continue
+                    count += 1
+                    key = frame_sort_key(entry.name)
+                    if latest_key is None or key > latest_key:
+                        latest_key = key
+                        latest = entry.name
         except OSError:
             self.count = 0
             return None
+        self.count = 0
+        return latest
 
-        files = [
-            name
-            for name in names
-            if name.lower().endswith(IMAGE_EXTENSIONS)
-        ]
-        self.count = len(files)
-        if not files:
-            return None
-
-        latest = max(files, key=frame_sort_key)
-        if latest == self.last_file:
+    def latest(self):
+        """Return ``(image, filename)`` for a new frame, or ``None``."""
+        csv_path = os.path.join(os.path.dirname(self.folder), "camera.csv")
+        if os.path.exists(csv_path):
+            latest = self._latest_from_camera_csv()
+        else:
+            latest = self._latest_from_scandir()
+        if latest is None or latest == self.last_file:
             return None
 
         image = read_image(os.path.join(self.folder, latest), self.thermal)
@@ -448,6 +512,7 @@ class FrameStream:
             return None
 
         self.last_file = latest
+        self.count += 1
         return image, latest
 
     def show(self, image):
@@ -868,12 +933,16 @@ def main(argv=None):
                 session = SessionData(folder)
                 session_label = os.path.basename(os.path.normpath(folder))
                 mono_stream = FrameStream(
-                    os.path.join(folder, MONO_FOLDER), "Mono Camera", False
+                    os.path.join(folder, MONO_FOLDER),
+                    "Mono Camera",
+                    False,
+                    camera_id=0,
                 )
                 thermal_stream = FrameStream(
                     os.path.join(folder, THERMAL_FOLDER),
                     "Thermal Camera",
                     True,
+                    camera_id=1,
                 )
                 clear_plots(dashboard)
                 fig.canvas.draw_idle()

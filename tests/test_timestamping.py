@@ -4,11 +4,14 @@ No hardware is used. SPI and camera handlers are small stand-ins.
 """
 
 import threading
+from types import SimpleNamespace
 from unittest import mock
 
+import numpy as np
 import pytest
 
 from edgesyncdaq.core.data_collector import DataCollector
+from edgesyncdaq.core.hardware.lwir_handler_v4l2 import LwirCameraHandler
 from edgesyncdaq.core.diagnostics import DiagnosticsManager
 from edgesyncdaq.core.hardware import sensor_handler
 from edgesyncdaq.core.hardware.sensor_handler import SensorHandler
@@ -97,6 +100,48 @@ def test_fifo_bursts_follow_a_faster_imu_clock_without_forward_ratchet():
     # drift ahead of the Pi clock.
     age_ns = fake_now_ns[0] - newest[-1]
     assert 0 <= age_ns <= 2.0 * dt_nominal * 1e9
+
+
+def test_grey16_frame_uses_the_16_bit_path():
+    handler = object.__new__(LwirCameraHandler)
+    handler._width = 2
+    handler._height = 2
+    handler._pixelformat = "GREY16"
+    handler._format = SimpleNamespace(bytesperline=4)
+    data = np.array(
+        [[0x34, 0x12, 0x78, 0x56], [0xBC, 0x9A, 0xF0, 0xDE]],
+        dtype=np.uint8,
+    ).tobytes()
+
+    image = handler._frame_to_numpy(SimpleNamespace(data=data))
+
+    assert image.shape == (2, 2)
+    assert image.dtype == np.uint16
+    assert image[0].tolist() == [0x1234, 0x5678]
+    assert image[1].tolist() == [0x9ABC, 0xDEF0]
+
+
+def test_fifo_overlap_keeps_timestamps_inside_read_window():
+    sens = make_fifo_sensor(0.003)
+    now_ns = 10_000_000_000
+    previous_ts = now_ns - 2_000_000
+    sens._last_sample_ts = previous_ts
+    sens._last_burst_ts = now_ns - 10_000_000
+    sens._fifo_grid_last_ns = previous_ts
+    sens.spi = FakeSpi()
+    sens.spi.set_samples(5)
+
+    with mock.patch.object(
+        sensor_handler.TimeKeeper,
+        "get_time_ns",
+        side_effect=lambda: now_ns,
+    ):
+        samples = sens.read_fifo()
+
+    timestamps = [sample[0] for sample in samples]
+    assert all(ts > previous_ts for ts in timestamps)
+    assert all(ts <= now_ns for ts in timestamps)
+    assert timestamps == sorted(timestamps)
 
 
 def test_first_burst_spacing_uses_actual_divider_rate():
@@ -233,10 +278,11 @@ def test_v4l2_lwir_loop_keeps_capture_time_and_logs_delivery_latency():
 
     camera = [c for c in calls if c[0] == "camera"][0][1]
     frame = [c for c in calls if c[0] == "frame_t"][0]
-    latency = [c for c in calls if c[0] == "latency"][0][1]
     assert camera[1] == cam_ns
     assert frame[2] == cam_ns
-    assert latency == (cam_ns, "lwir", delivery / 1e9)
+    assert not any(c[0] == "latency" for c in calls)
+    # LWIR delivery latency is already in camera.csv (delta).
+    assert camera[2] == delivery
     # The loop no longer closes the camera; close_hardware owns teardown.
     assert not cam.closed
 

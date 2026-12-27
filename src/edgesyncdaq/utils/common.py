@@ -15,6 +15,41 @@ import threading
 logger = logging.getLogger(__name__)
 
 
+class SessionClock:
+    r"""Lock-protected session clock state.
+
+    ``TimeKeeper`` keeps one shared instance of this class. Tests and
+    standalone code may create their own instance for isolated sessions.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._wall_anchor_ns = time.time_ns()
+        self._perf_anchor_ns = time.perf_counter_ns()
+
+    def reset_anchor(self):
+        best = None
+        for _ in range(7):
+            perf_before = time.perf_counter_ns()
+            wall = time.time_ns()
+            perf_after = time.perf_counter_ns()
+            span = perf_after - perf_before
+            if best is None or span < best[0]:
+                best = (span, wall, (perf_before + perf_after) // 2)
+        with self._lock:
+            self._wall_anchor_ns = best[1]
+            self._perf_anchor_ns = best[2]
+
+    def get_time_ns(self):
+        with self._lock:
+            wall_anchor = self._wall_anchor_ns
+            perf_anchor = self._perf_anchor_ns
+        return wall_anchor + (time.perf_counter_ns() - perf_anchor)
+
+    def get_time(self):
+        return self.get_time_ns() / 1e9
+
+
 class TimeKeeper:
     r"""Session clock that is safe against wall-clock steps.
 
@@ -35,38 +70,28 @@ class TimeKeeper:
         >>> ts_ns = TimeKeeper.get_time_ns()
         >>> ts_s = TimeKeeper.get_time()
     """
-    _wall_anchor_ns = time.time_ns()
-    _perf_anchor_ns = time.perf_counter_ns()
+    _clock = SessionClock()
 
     @classmethod
     def reset_anchor(cls):
-        r"""Anchor the session clock to the current wall time.
-
-        Sample ``time.time_ns()`` and ``time.perf_counter_ns()`` once. After
-        this call, :meth:`get_time` and :meth:`get_time_ns` stay consistent
-        with each other and ignore later wall-clock steps.
-        """
-        cls._wall_anchor_ns = time.time_ns()
-        cls._perf_anchor_ns = time.perf_counter_ns()
+        r"""Anchor the shared session clock to the current wall time."""
+        cls._clock.reset_anchor()
 
     @classmethod
     def get_time(cls):
-        r"""Return the anchored session time in seconds.
-
-        Returns:
-            float: Session time in Unix epoch seconds. This value is
-            always ``get_time_ns() / 1e9`` for the same instant.
-        """
-        return cls.get_time_ns() / 1e9
+        r"""Return the anchored session time in seconds."""
+        return cls._clock.get_time()
 
     @classmethod
     def get_time_ns(cls):
-        r"""Return the anchored session time in nanoseconds.
+        r"""Return the anchored session time in nanoseconds."""
+        return cls._clock.get_time_ns()
 
-        Returns:
-            int: Session time in Unix epoch nanoseconds.
-        """
-        return cls._wall_anchor_ns + (time.perf_counter_ns() - cls._perf_anchor_ns)
+    @classmethod
+    def anchor_id(cls):
+        r"""Return a stable id for the current time anchor."""
+        with cls._clock._lock:
+            return cls._clock._perf_anchor_ns
 
 
 def set_current_thread_affinity(cores):
@@ -263,6 +288,10 @@ class MovingAverageWithOutlierRejection:
         self._env_slope_ns_per_s = 0.0
         self._env_last_t = None
         self._env_seq = 0
+        # Residual of the last lower-envelope sample above the fitted line.
+        self.last_residual_ns = 0.0
+        self._env_reject_run = 0
+        self._env_reject_ref = None
 
     @property
     def skew(self):
@@ -369,10 +398,44 @@ class MovingAverageWithOutlierRejection:
             if t_cam is None:
                 t_cam = self._env_seq
                 self._env_seq += 1
-            self._envelope_points.append((t_cam, value))
             self._env_last_t = t_cam
-            self._fit_lower_envelope()
-            return True
+            limit = self.outlier_threshold * self.min_std_ns
+            residual = None
+            if self._env_t_ref is not None:
+                residual = float(value) - self.estimate_ns(t_cam)
+            if not self.use_outlier_rejection:
+                self._envelope_points.append((t_cam, value))
+                self._fit_lower_envelope()
+                self.last_residual_ns = residual if residual is not None else 0.0
+                return True
+            if residual is None or (-limit <= residual <= limit):
+                self._envelope_points.append((t_cam, value))
+                self._fit_lower_envelope()
+                self.last_residual_ns = residual if residual is not None else 0.0
+                self._env_reject_run = 0
+                self._env_reject_ref = None
+                return True
+
+            # A stable run of large residuals means the clock level moved.
+            # Re-anchor in either direction instead of letting one outlier
+            # pull the lower hull down.
+            if self.max_consecutive_rejections and self.max_consecutive_rejections > 0:
+                tolerance = max(
+                    self.reanchor_tolerance_sigma * self.min_std_ns, 1.0
+                )
+                if (
+                    self._env_reject_ref is None
+                    or abs(residual - self._env_reject_ref) > tolerance
+                ):
+                    self._env_reject_ref = residual
+                    self._env_reject_run = 0
+                self._env_reject_run += 1
+                if self._env_reject_run >= self.max_consecutive_rejections:
+                    self.reset(value, t_cam=t_cam)
+                    self.reanchor_count += 1
+                    return True
+            self.last_residual_ns = residual
+            return False
 
         # If we disabled rejection for ablation, just accept everything
         if not self.use_outlier_rejection:
@@ -447,6 +510,9 @@ class MovingAverageWithOutlierRejection:
         self._env_intercept = 0.0
         self._env_slope_ns_per_s = 0.0
         self._env_last_t = None
+        self.last_residual_ns = 0.0
+        self._env_reject_run = 0
+        self._env_reject_ref = None
         if value is not None:
             if self.use_lower_envelope:
                 if t_cam is None:

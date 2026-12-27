@@ -194,9 +194,13 @@ def test_lower_envelope_linear_recovers_skew_with_upward_jitter():
     for i in range(21):
         t_ns = i * 100_000_000  # 0.1 s steps
         offset = base + slope_ns_per_s * (i * 0.1)
-        # OS scheduling delay only adds positive jitter to delta.
+        # OS scheduling delay only adds positive jitter to delta. The
+        # envelope mode must flag it as an outlier, not accept it.
         jitter = 0.0 if i % 2 == 0 else 5_000_000.0
-        assert avg.update(offset + jitter, t_cam=2_000_000_000_000 + t_ns) is True
+        accepted = avg.update(
+            offset + jitter, t_cam=2_000_000_000_000 + t_ns
+        )
+        assert accepted is (jitter == 0.0)
 
     assert avg.skew_ppm == pytest.approx(100.0, abs=5.0)
     last_t = 2_000_000_000_000 + 2_000_000_000

@@ -15,11 +15,11 @@
 
 - **1000 Hz SPI Hardware FIFO IMU Acquisition:** Interfaces directly with MPU-9250 registers over 8 MHz SPI, exploiting the 512-byte hardware FIFO (42 samples of 12 bytes; default `fifo_max_samples` = 40) for configurable burst reads (`fifo_max_samples`) with a toggleable direct-register polling mode (`use_imu_FIFO=False`) for ablation benchmarking.
 - **Concurrent Dual-Camera Capture & Auto-Exposure:** Dedicated threads stream free-run frames from a Basler monochrome camera (via Pylon SDK with central-ROI proportional auto-exposure control) and a DatumVision Ivaster LWIR thermal camera (via OpenCV V4L2, plus an optional native `linuxpy` V4L2 buffer-timestamp backend).
-- **Robust Software-Defined Timestamp Synchronization:** Aligns heterogeneous streams to a single system clock using an $O(1)$ running-sum `MovingAverageWithOutlierRejection` filter for camera clock offsets (rejecting Linux OS scheduling jitter) and backward time interpolation for FIFO IMU bursts.
+- **Robust Software-Defined Timestamp Synchronization:** Aligns heterogeneous streams to a single system clock using an $O(N \log N)$ rolling-MAD `MovingAverageWithOutlierRejection` filter for camera clock offsets (rejecting Linux OS scheduling jitter) and backward time interpolation for FIFO IMU bursts.
 - **Decoupled Persistence Layer (`DataWriter`):** Mitigates Raspberry Pi SD card I/O limits through zero-flush memory-buffered batch writes (relying on the Linux Page Cache; default `sensor_write_buffer_size` = 1,000 samples per write) for scalar sensors and a configurable multi-threaded worker pool (`num_frame_saver_threads`, `frame_writer_batch_size`) for JPEG/NumPy frame persistence. Supports synchronous queue-bypass modes for controlled ablation studies.
 - **Real-Time Diagnostics & Automated Post-Processing:** `DiagnosticsManager` tracks per-second enqueue/write FPS, queue depths, CPU utilization, SoC temperature, and clock-offset outliers; `PostProcessor` automatically computes clock-delta statistics and writes an atomic `record_summary.json` upon completion.
 - **Decoupled Daemon, Systemd Auto-Start & Web Control UI:** Runs the acquisition pipeline in a persistent background daemon (`collector_daemon.py`) controlled remotely through a Streamlit web interface (`app.py`) via atomic, file-locked IPC (`StateManager`), with built-in `systemd` boot auto-start controls.
-- **Automated Factorial Ablation & Plotting Suite:** Includes randomized, multi-repetition ablation runners (`run_ablation_reviewed_with_bytes.py`) with disk-integrity verification and headless heatmap generators (`plot_ablation_with_bytes.py`).
+- **Automated Factorial Ablation & Plotting Suite:** Includes randomized, multi-repetition ablation runners (`run_ablation.py`) with disk-integrity verification and headless heatmap generators (`plot_ablation.py`).
 
 ---
 
@@ -100,9 +100,9 @@ EdgeSyncDAQ/
 ├── benchmarks/                          # Unified benchmarking suite
 │   ├── README.md                        # How to run the suite
 │   ├── run_ablation.py                  # Basic factorial ablation runner (threads × buffer size)
-│   ├── run_ablation_reviewed_with_bytes.py  # Randomized, multi-trial ablation runner with disk verification
+│   ├── run_ablation.py  # Randomized, multi-trial ablation runner with disk verification
 │   ├── plot_ablation.py                 # Seaborn heatmap generator for basic ablation results
-│   ├── plot_ablation_with_bytes.py      # Headless Matplotlib heatmap & summary generator
+│   ├── plot_ablation.py      # Headless Matplotlib heatmap & summary generator
 │   ├── results/                         # Ablation CSV and JSONL results
 │   └── plots/                           # Generated heatmaps and summary statistics
 ├── scripts/                             # Helper tools
@@ -287,13 +287,12 @@ Each recording session creates a timestamped directory under `data/`:
 data/YYYY-MM-DD_HH-MM-SS/
 ├── frame_m/             # Monochrome frames (<synced_ts_ns>.jpg or .npy)
 ├── frame_t/             # Thermal LWIR frames (<ts_ns>.jpg or .npy)
-├── imu.csv              # ts_ns,ax,ay,az,gx,gy,gz
-├── mag.csv              # ts_ns,mx_uT,my_uT,mz_uT (µT, FUSE ROM sensitivity corrected)
-├── bmp.csv              # ts_ns,temp,pressure
+├── imu.csv              # ts_ns,ax,ay,az,gx,gy,gz,latency_s
+├── mag.csv              # ts_ns,mx_uT,my_uT,mz_uT,latency_s (µT, FUSE ROM sensitivity corrected)
+├── bmp.csv              # ts_ns,temp,pressure,latency_s
 ├── gps.csv              # ts_ns,latitude,longitude,altitude,altitude_units,num_sats,gps_qual,horizontal_dil,rx_ts_ns (ts_ns = NMEA UTC fix time; rx_ts_ns = receive time)
 ├── board.csv            # ts_ns,temp,cpu_util (Raspberry Pi 5 SoC °C & CPU %)
-├── camera.csv           # cam_id,ts_ns,delta,is_outlier (0=Basler, 1=LWIR)
-├── jitter.csv           # ts_ns,sensor_type,latency (latency = time from sample time to end of read: FIFO dwell + SPI transfer)
+├── camera.csv           # cam_id,ts_ns,delta,is_outlier (0=Basler, 1=LWIR; delta is delivery latency in ns)
 └── record_summary.json  # Post-processed session metadata, FPS, thermal & clock-delta stats
 ```
 
@@ -307,7 +306,7 @@ EdgeSyncDAQ supports controlled ablation experiments across acquisition, synchro
 | :--- | :--- | :--- | :--- |
 | **Frame Concurrency** | `num_frame_saver_threads >= 2` | `num_frame_saver_threads = 1` or `background_save_mode = "disabled"` | `frame_q` backlog, drop rate (%), write FPS |
 | **Sensor I/O Batching** | `sensor_write_buffer_size = 1000` | `sensor_write_buffer_size = 1` or `enable_sensor_queue = false` | Effective throughput (MiB/s), CPU %, shutdown time |
-| **IMU Hardware FIFO** | `use_imu_FIFO = true` (`read_fifo`) | `use_imu_FIFO = false` (`read_direct`) | Per-sample SPI latency (`jitter.csv`), CPU % |
+| **IMU Hardware FIFO** | `use_imu_FIFO = true` (`read_fifo`) | `use_imu_FIFO = false` (`read_direct`) | Per-sample SPI latency (`imu.csv` `latency_s`), CPU % |
 | **Clock Sync Filtering** | `use_cam*_moving_average = true`, `use_cam*_outlier_rejection = true` | Disabled moving average / outlier rejection | Clock-delta mean & std (`camera.csv`, `record_summary.json`) |
 
 ### Running the Factorial Ablation Suite
@@ -315,10 +314,16 @@ EdgeSyncDAQ supports controlled ablation experiments across acquisition, synchro
 ```bash
 # Run randomized multi-trial sweep (threads × sensor_write_buffer_size)
 # Keeps recordings for disk-count verification; writes benchmarks/results/
-python3 benchmarks/run_ablation_reviewed_with_bytes.py
+python3 benchmarks/run_ablation.py
+
+# Run all architectural profiles (IMU FIFO, pinning, sync estimator, queue bypass)
+python3 benchmarks/run_ablation.py --profile all
+
+# Add a reproducible CPU/I/O stressor during acquisition
+python3 benchmarks/run_ablation.py --profile pin-threads --stress
 
 # Generate high-DPI heatmaps and summary statistics into benchmarks/plots/
-python3 benchmarks/plot_ablation_with_bytes.py
+python3 benchmarks/plot_ablation.py
 ```
 
 All runners, plotting scripts and results are in the `benchmarks/` folder. See `benchmarks/README.md`.

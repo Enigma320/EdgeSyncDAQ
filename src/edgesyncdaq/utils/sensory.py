@@ -1,8 +1,10 @@
 r"""Basler Pylon helpers for exposure, gain, and camera availability."""
 from __future__ import annotations
 
-from pypylon import pylon
-
+try:
+    from pypylon import pylon
+except Exception:  # pragma: no cover - hardware dependency
+    pylon = None
 import logging
 logger = logging.getLogger(__name__)
 
@@ -68,6 +70,8 @@ def is_any_basler_camera_connected() -> bool:
     Returns:
         bool: ``True`` if the Pylon transport layer reports a device.
     """
+    if pylon is None or not hasattr(pylon, "TlFactory"):
+        return False
     try:
         tl_factory = pylon.TlFactory.GetInstance()
         devices = tl_factory.EnumerateDevices()
@@ -84,6 +88,8 @@ def check_camera_availability():
     Returns:
         bool: ``True`` if the first camera opens and closes correctly.
     """
+    if pylon is None or not hasattr(pylon, "TlFactory"):
+        return False
     try:
         # Get factory and devices (pypylon manages the runtime lifetime)
         tl_factory = pylon.TlFactory.GetInstance()
@@ -109,8 +115,8 @@ def check_camera_availability():
                     import subprocess
                     result = subprocess.run(['lsof', '/dev/video*'], capture_output=True, text=True)
                     logger.info(f"Processes using camera:\n{result.stdout}")
-                except:
-                    pass
+                except Exception:
+                    logger.debug("[Sensory] ignored exception", exc_info=True)
 
                 return False
             else:

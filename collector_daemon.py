@@ -154,18 +154,38 @@ class PersistentCollector:
             self._update_state({"status": "error", "errors": [error_msg]})
             return False
     
+    def _history_record(self, diagnostics):
+        """Build one run_history.json record from diagnostics."""
+        if not isinstance(diagnostics, dict):
+            diagnostics = {}
+        return {
+            'Timestamp': time.strftime('%Y-%m-%d %H:%M:%S'),
+            'Duration': f"{diagnostics.get('elapsed_time', 0):.1f}s",
+            'Frames': (
+                diagnostics.get('frame_m_count', 0)
+                + diagnostics.get('frame_t_count', 0)
+            ),
+            'IMU Samples': diagnostics.get('imu_count', 0),
+            'GPS Points': diagnostics.get('gps_count', 0),
+        }
+
     def stop(self):
-        """Stop data collection"""
+        """Stop data collection and record the run in history."""
         logger.info("Stopping collector")
-        
+        diagnostics = None
         try:
             if self.collector:
                 try:
                     self.collector.stop_async()
+                    diagnostics = self.collector.get_diagnostics()
                     logger.info("Collector stopped successfully")
                 except Exception as e:
                     logger.exception(f"Error stopping collector: {e}")
         finally:
+            if diagnostics is not None:
+                self.state_manager.add_to_history(
+                    self._history_record(diagnostics)
+                )
             self.running = False
             self.collector = None
         
@@ -323,17 +343,9 @@ class PersistentCollector:
             self.state_manager.save_state(final_state)
             
             # Add to history
-            run_record = {
-                'Timestamp': time.strftime('%Y-%m-%d %H:%M:%S'),
-                'Duration': f"{final_state['elapsed_time']:.1f}s",
-                'Frames': (
-                    final_state['frame_m_count']
-                    + final_state['frame_t_count']
-                ),
-                'IMU Samples': final_state['imu_count'],
-                'GPS Points': final_state['gps_count']
-            }
-            self.state_manager.add_to_history(run_record)
+            self.state_manager.add_to_history(
+                self._history_record(diagnostics)
+            )
         
         self.running = False
         self.collector = None
@@ -423,32 +435,38 @@ def main():
     if args.stop:
         # Send stop command
         state_manager.save_command('stop')
-        print("Stop command sent")
+        logger.info("Stop command sent")
         return 0
     
     if args.config:
+        # Read the config before claiming the PID. collect.py may unlink
+        # the temp file once it sees this process's PID.
+        try:
+            with open(args.config, 'r', encoding='utf-8') as f:
+                config = json.load(f)
+        except Exception as e:
+            logger.info(f"Error reading config: {e}")
+            return 1
+
         # Start with config file. Check and claim the PID under one lock.
         with file_lock(state_manager.pid_file):
             if check_existing_instance(state_manager):
-                print("Collector already running")
+                logger.info("Collector already running")
                 return 1
             state_manager.save_pid(os.getpid())
 
         collector = None
         exit_code = 0
         try:
-            with open(args.config, 'r', encoding='utf-8') as f:
-                config = json.load(f)
-            
             collector = PersistentCollector(shutdown_event=_shutdown_event)
             success = collector.start_with_config(config)
             if success:
-                print(f"Collector started with PID {collector.pid}")
+                logger.info(f"Collector started with PID {collector.pid}")
             else:
-                print("Failed to start collector")
+                logger.info("Failed to start collector")
                 exit_code = 1
         except Exception as e:
-            print(f"Error starting collector: {e}")
+            logger.info(f"Error starting collector: {e}")
             exit_code = 1
         finally:
             if collector is not None and collector.running:
@@ -464,11 +482,11 @@ def main():
     # simultaneous daemon launches cannot both start.
     with file_lock(state_manager.pid_file):
         if check_existing_instance(state_manager):
-            print("Collector daemon is already running")
+            logger.info("Collector daemon is already running")
             return 0
         state_manager.save_pid(os.getpid())
-    print(f"Collector daemon started with PID {os.getpid()}")
-    print("Waiting for commands...")
+    logger.info(f"Collector daemon started with PID {os.getpid()}")
+    logger.info("Waiting for commands...")
 
     # Optional boot auto-start from the UI startup settings.
     startup = _read_startup_settings(state_manager)
@@ -492,27 +510,28 @@ def main():
     try:
         while not _shutdown_event.is_set():
             try:
-                commands = state_manager.get_pending_commands()
+                # Pop one command at a time. A trailing stop stays queued
+                # and cancels the start instead of being deleted with it.
+                commands = state_manager.get_pending_commands(limit=1)
                 for cmd in commands:
                     if cmd['type'] == 'start':
-                        print("Starting collector from daemon")
+                        logger.info("Starting collector from daemon")
                         collector = PersistentCollector(
                             shutdown_event=_shutdown_event
                         )
                         collector.start_with_config(cmd['params'])
-                        break
                     elif cmd['type'] == 'stop':
-                        print("Stop command received but no collector running")
+                        logger.info("Stop command received but no collector running")
                         
                 time.sleep(1)
             except KeyboardInterrupt:
                 raise
             except Exception as e:
-                print(f"Daemon error: {e}")
+                logger.info(f"Daemon error: {e}")
                 #asyncio.sleep(1)
                 time.sleep(1)
     except KeyboardInterrupt:
-        print("Daemon shutting down...")
+        logger.info("Daemon shutting down...")
     finally:
         if collector is not None and collector.running:
             collector.stop()

@@ -5,7 +5,10 @@ import re
 import shutil
 import subprocess
 import logging
-import psutil
+try:
+    import psutil
+except Exception:  # pragma: no cover - hardware dependency
+    psutil = None
 from ...utils.common import TimeKeeper
 
 logger = logging.getLogger(__name__)
@@ -39,6 +42,8 @@ class BoardHandler:
         >>> board.close()
     """
     def __init__(self):
+        if psutil is None:
+            raise ImportError("psutil is required for board telemetry")
         # Initialize psutil baselines. The first call always returns 0.0.
         psutil.cpu_percent(interval=None)
         psutil.cpu_percent(interval=None, percpu=True)
@@ -202,3 +207,10 @@ class BoardHandler:
         method exists for a common handler lifecycle.
         """
         logger.info("[BoardHandler] Closed.")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False

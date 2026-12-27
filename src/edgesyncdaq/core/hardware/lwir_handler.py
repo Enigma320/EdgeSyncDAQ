@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import time
 import logging
-import cv2
+try:
+    import cv2
+except Exception:  # pragma: no cover - hardware dependency
+    cv2 = None
 from ...utils.common import MovingAverageWithOutlierRejection, TimeKeeper
 
 logger = logging.getLogger(__name__)
@@ -56,6 +59,8 @@ class LwirCameraHandler:
         self.use_lower_envelope = bool(use_lower_envelope)
         self.fps_limit = max_fps_limit
 
+        if cv2 is None:
+            raise ImportError("cv2 is required for the OpenCV LWIR backend")
         self.camera = cv2.VideoCapture(camera_index, cv2.CAP_V4L2)
 
         if not self.camera.isOpened():
@@ -80,6 +85,8 @@ class LwirCameraHandler:
         self.last_timestamp_ns = None
         self._last_ts_in_domain = None
         self._last_pos_ns = None
+        # Map camera timestamps to their clock domain.
+        self._cam_ns_domains = {}
         # Monotonic reference taken at open, used for the monotonic domain.
         self._open_mono_ns = time.monotonic_ns()
         self._domain = None
@@ -193,14 +200,27 @@ class LwirCameraHandler:
         elif self._domain == self.POS_MSEC_DOMAIN and not pos_valid:
             # POS_MSEC stopped advancing (or is not supported). Stay in the
             # monotonic domain for the rest of the session.
+            previous_domain = self._domain
             self._domain = self.MONOTONIC_DOMAIN
             domain_changed = True
             logger.warning("[LWIR] POS_MSEC is not usable; switching to monotonic timestamp domain")
+            # Seed the monotonic filter so get_synced_ts() does not use an
+            # empty filter after the domain switch.
+            try:
+                cam_ns_seed = time.monotonic_ns() - self._open_mono_ns
+                delta_seed = TimeKeeper.get_time_ns() - cam_ns_seed
+                self._offset_avgs[self.MONOTONIC_DOMAIN].update(
+                    delta_seed, t_cam=cam_ns_seed
+                )
+            except Exception:
+                pass
 
         if self._domain == self.POS_MSEC_DOMAIN:
             cam_ns = raw_pos_ns
         else:
             cam_ns = time.monotonic_ns() - self._open_mono_ns
+
+        self._cam_ns_domains[cam_ns] = self._domain
 
         # Guarantee strictly increasing timestamps inside the active domain.
         if domain_changed:
@@ -237,7 +257,9 @@ class LwirCameraHandler:
                 sys_ns = TimeKeeper.get_time_ns()
                 cam_ns = self.last_timestamp_ns
                 delta = sys_ns - cam_ns
-                self.offset_avg.update(delta, t_cam=cam_ns)
+                domain = self._domain or self.MONOTONIC_DOMAIN
+                self._offset_avgs[domain].update(delta, t_cam=cam_ns)
+                self._cam_ns_domains[cam_ns] = domain
                 counter += 1
 
             if period:
@@ -259,17 +281,26 @@ class LwirCameraHandler:
             )
         logger.info(f"[thermalCamera] Initial offset calibration finished; offset_avg={self.offset_avg.mean()}")
 
-    def get_synced_ts(self, cam_ns):
+    def get_synced_ts(self, cam_ns, domain=None):
         r"""Convert a camera timestamp to seconds on the session clock.
 
         Args:
-            cam_ns (int): Camera timestamp in nanoseconds in the active
-                timestamp domain.
+            cam_ns (int): Camera timestamp in nanoseconds in one timestamp
+                domain.
+            domain (str | None, optional): Timestamp domain for ``cam_ns``.
+                When ``None``, the domain recorded for ``cam_ns`` is used.
 
         Returns:
             float: Session time in seconds.
         """
-        return (cam_ns + self.offset_avg.mean_ns(t_cam=cam_ns)) / 1e9
+        if domain is None:
+            domain = self._cam_ns_domains.get(cam_ns, self._domain)
+        if domain is None:
+            domain = self.MONOTONIC_DOMAIN
+        offset_filter = self._offset_avgs.get(
+            domain, self._offset_avgs[self.MONOTONIC_DOMAIN]
+        )
+        return (cam_ns + offset_filter.mean_ns(t_cam=cam_ns)) / 1e9
 
     def close(self):
         r"""Release the OpenCV capture."""
@@ -277,6 +308,13 @@ class LwirCameraHandler:
             self.camera.release()
         except Exception:
             pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
 
 
 if __name__ == "__main__":

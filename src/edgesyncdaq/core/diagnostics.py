@@ -67,7 +67,9 @@ class DiagnosticsManager:
             'overall_enqueue_fps_history': deque(maxlen=monitoring_deque_size),
             'frame_m_count': 0,
             'frame_t_count': 0,
-            'frames_dropped': 0,# frames lost at write or drain after enqueue
+            'frames_dropped': 0,  # frames lost at write time or drained from
+            # the queue at stop. Does NOT include frames rejected because the
+            # queue was full; those are counted in 'frames_queue_dropped'.
             'frames_queue_dropped': 0,# frames rejected when the queue was full
             'sensors_dropped': 0,# if any sensor_data had dropped
             'imu_count': 0,
