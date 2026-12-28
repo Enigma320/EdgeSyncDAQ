@@ -749,12 +749,12 @@ class CameraHandler:
             worker.join(timeout=2.0)
         if worker is not None and worker.is_alive():
             # A live worker may still use the GenICam handle. Do not close
-            # the camera under it; the worker is a daemon thread.
+            # the camera under it. Keep the worker reference so a later
+            # close() retries the join before touching the camera handle.
             logger.warning(
                 "[Camera] Exposure worker did not stop; skipping camera "
                 "close"
             )
-            self._exposure_worker = None
             return
         self._exposure_worker = None
         try:

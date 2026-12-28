@@ -307,7 +307,7 @@ def refine_camera_csv(
                 entries_by_cam[cam_id].append(
                     (row_index, ts_ns, delta, outlier, delivery, sys_ns, cam_ns)
                 )
-    except (OSError, csv.Error) as exc:
+    except (OSError, csv.Error, UnicodeError) as exc:
         logger.warning("[OfflineRefine] Could not read %s: %s", path, exc)
         return None
 
@@ -325,9 +325,13 @@ def refine_camera_csv(
         x = np.array(
             [(entry[6] - base_cam_ns) / 1e9 for entry in clean], dtype=float
         )
-        y_base = float(clean[0][2])
+        # Keep the epoch-scale delta baseline as an exact integer. Casting
+        # both values through float64 before subtraction would quantize
+        # epoch-nanosecond deltas by up to ~256 ns.
+        y_base_int = int(clean[0][2])
         y_shifted = np.array(
-            [float(entry[2]) - y_base for entry in clean], dtype=float
+            [float(int(entry[2]) - y_base_int) for entry in clean],
+            dtype=float,
         )
         adjusted_idxs = []
         delivery_refined = []
@@ -356,7 +360,7 @@ def refine_camera_csv(
             for offset, idx in enumerate(range(seg_start, seg_end)):
                 (row_index, ts_ns, delta, _outlier, _delivery,
                  sys_ns, cam_ns) = clean[idx]
-                fitted_delta = int(round(y_base + float(fitted[offset])))
+                fitted_delta = y_base_int + int(round(float(fitted[offset])))
                 refined_ts = int(cam_ns) + fitted_delta
                 refined_delivery = int(sys_ns) - refined_ts
                 refined_by_row[row_index] = (
@@ -398,7 +402,7 @@ def refine_camera_csv(
                 fit_val = float(np.interp(xval, sx_seg, fit_seg))
             else:
                 fit_val = float(fit_seg[0]) if len(fit_seg) else 0.0
-            fitted_delta = int(round(y_base + fit_val))
+            fitted_delta = y_base_int + int(round(fit_val))
             refined_ts_out = int(entry[6]) + fitted_delta
             refined_delivery_out = int(entry[5]) - refined_ts_out
             refined_by_row[entry[0]] = (
@@ -433,7 +437,9 @@ def refine_camera_csv(
         with path.open("r", newline="", encoding="utf-8") as src, \
                 tmp_path.open("w", newline="", encoding="utf-8") as dst:
             reader = csv.DictReader(src)
-            writer = csv.DictWriter(dst, fieldnames=fields)
+            writer = csv.DictWriter(
+                dst, fieldnames=fields, extrasaction="ignore"
+            )
             writer.writeheader()
             for row_index, row in enumerate(reader):
                 refined_ts, delivery = refined_by_row.get(
@@ -449,7 +455,7 @@ def refine_camera_csv(
             dst.flush()
             os.fsync(dst.fileno())
         os.replace(tmp_path, path)
-    except OSError as exc:
+    except (OSError, csv.Error) as exc:
         logger.warning("[OfflineRefine] Could not rewrite %s: %s", path, exc)
         try:
             tmp_path.unlink()
@@ -510,7 +516,7 @@ def refine_imu_csv(
                     except (ValueError, OverflowError):
                         lat_ns = 0
                 arrivals.append(ts_int + lat_ns if ts_int else 0)
-    except (OSError, csv.Error):
+    except (OSError, csv.Error, UnicodeError):
         return None
     row_count = len(ts_values)
     valid_idx = [i for i in range(row_count) if ts_values[i]]
@@ -675,7 +681,9 @@ def refine_imu_csv(
         with path.open("r", newline="", encoding="utf-8") as src, \
                 tmp_path.open("w", newline="", encoding="utf-8") as dst:
             reader = csv.DictReader(src)
-            writer = csv.DictWriter(dst, fieldnames=fields)
+            writer = csv.DictWriter(
+                dst, fieldnames=fields, extrasaction="ignore"
+            )
             writer.writeheader()
             for row_index, row in enumerate(reader):
                 if refined_mask[row_index]:
@@ -690,7 +698,7 @@ def refine_imu_csv(
             dst.flush()
             os.fsync(dst.fileno())
         os.replace(tmp_path, path)
-    except OSError:
+    except (OSError, csv.Error, UnicodeError):
         try:
             tmp_path.unlink()
         except OSError:

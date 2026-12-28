@@ -289,9 +289,24 @@ class _SequentialStore(FrameStore):
         r"""Append bytes to the type stream; return byte ``(offset, length)``."""
         with self._locks[typ]:
             handle = self._handle(typ)
-            offset, length = self._write_payload(
-                typ, handle, int(ts), payload, ext
-            )
+            offset = handle.tell()
+            try:
+                offset, length = self._write_payload(
+                    typ, handle, int(ts), payload, ext
+                )
+            except Exception:
+                # A partial write corrupts the next offset. Cut the stream
+                # back to the last good boundary before re-raising.
+                try:
+                    handle.seek(offset)
+                    handle.truncate(offset)
+                    handle.flush()
+                except Exception:
+                    logger.warning(
+                        "Could not roll back partial frame write for %s",
+                        typ, exc_info=True,
+                    )
+                raise
             if self.fsync_mode == "periodic":
                 now = time.monotonic()
                 if now - self._last_fsync[typ] >= 1.0:
@@ -659,18 +674,36 @@ class ShmFramePipeline:
         """
         if self._started or self._closed:
             return
-        for _ in range(self.workers):
-            proc = self._ctx.Process(
-                target=_shm_worker_loop,
-                args=(
-                    self.work_q, self.result_q, self.stop_event,
-                    self.jpeg_encoder, self.compress_frames,
-                    self.compression_quality, self.worker_cores,
-                ),
-                daemon=True,
-            )
-            proc.start()
-            self.processes.append(proc)
+        try:
+            for _ in range(self.workers):
+                proc = self._ctx.Process(
+                    target=_shm_worker_loop,
+                    args=(
+                        self.work_q, self.result_q, self.stop_event,
+                        self.jpeg_encoder, self.compress_frames,
+                        self.compression_quality, self.worker_cores,
+                    ),
+                    daemon=True,
+                )
+                proc.start()
+                self.processes.append(proc)
+        except Exception:
+            try:
+                self.stop_event.set()
+            except Exception:
+                pass
+            for proc in self.processes:
+                try:
+                    proc.terminate()
+                    proc.join(timeout=1.0)
+                except Exception:
+                    pass
+            self.processes.clear()
+            try:
+                self.stop_event.clear()
+            except Exception:
+                pass
+            raise
         self._started = True
 
     def _release_ring(self, ring: Dict[str, Any]) -> None:

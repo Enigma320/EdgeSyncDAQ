@@ -35,6 +35,10 @@ CFG_NAV5 = 0x24
 CFG_GNSS = 0x3E
 
 UBX_NAV_PVT_LENGTH = 92
+# Upper bound for a plausible UBX payload during stream resync. A false
+# sync header with a random 16-bit length must not stall the parser while
+# it waits for up to 64 KiB of data.
+UBX_MAX_PAYLOAD = 8192
 
 # Navigation dynamic models (CFG-NAV5 dynModel)
 DYNAMIC_MODELS = {
@@ -402,6 +406,10 @@ def find_frames(buffer: bytes) -> Tuple[List[Tuple[int, int, bytes, int, int]], 
         if i + 6 > n:
             break
         length = struct.unpack_from("<H", buffer, i + 4)[0]
+        if length > UBX_MAX_PAYLOAD:
+            # Implausible length from a false sync: resync at the next byte.
+            i += 1
+            continue
         end = i + 8 + length
         if end > n:
             break

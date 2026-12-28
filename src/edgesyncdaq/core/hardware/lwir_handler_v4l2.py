@@ -123,10 +123,10 @@ class LwirCameraHandler:
         self.last_read_sys_ns = None
 
         self.camera = Device.from_id(camera_index)
-        self.camera.open()
         self.capture = None
         self._started = False
         try:
+            self.camera.open()
             logger.info(
                 "LWIR V4L2 camera opened: /dev/video%s",
                 camera_index,

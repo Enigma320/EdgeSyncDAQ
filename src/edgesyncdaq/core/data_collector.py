@@ -1142,7 +1142,10 @@ class DataCollector:
         try:
             if not self._prepare_start():
                 self.close_hardware()
+                self._close_writer("start preparation failed")
                 self._opened = False
+                self.threads = []
+                self._alive_threads = set()
                 return False
             # Re-check the stop event and set is_running while holding the
             # stop lock, so stop_async cannot observe a half-started run.
@@ -1208,11 +1211,7 @@ class DataCollector:
                 except Exception:
                     pass
                 self.gc_controller = None
-            if getattr(self, 'writer', None) is not None:
-                try:
-                    self.writer.close()
-                except Exception:
-                    pass
+            self._close_writer("start failed")
             self.close_hardware()
             return False
         finally:
@@ -1375,6 +1374,16 @@ class DataCollector:
                 self.threads = []
                 self._alive_threads = set()
     
+    def _close_writer(self, context):
+        r"""Close the writer without hiding the original failure."""
+        writer = getattr(self, "writer", None)
+        if writer is None:
+            return
+        try:
+            writer.close()
+        except Exception:
+            logger.exception("Error closing writer (%s)", context)
+
     def signal_handler(self, sig, frame):
             r"""Handle a stop signal by setting the stop event only.
 
@@ -1441,7 +1450,7 @@ class DataCollector:
                         self.cam.close()
                         logger.info('basler camera closed')
                     except Exception as e:
-                        logger.warning(f"Error closing basler camera: {e}")
+                        logger.warning("Error closing basler camera: %s", e)
         except Exception as e:
             logger.warning(f"Error accessing camera: {e}")
         
@@ -1466,9 +1475,9 @@ class DataCollector:
                                     exc_info=True,
                                 )
                     except Exception as e:
-                        logger.warning(f"Error closing lwir camera: {e}")
+                        logger.warning("Error closing lwir camera: %s", e)
         except Exception as e:
-            logger.warning(f"Error accessing camera: {e}")
+            logger.warning("Error accessing camera: %s", e)
             
         try:
             if hasattr(self, 'sens') and self.sens:
@@ -1479,7 +1488,7 @@ class DataCollector:
                 else:
                     self.sens.close()
         except Exception as e:
-            logger.warning(f"Error closing sensors: {e}")
+            logger.warning("Error closing sensors: %s", e)
             
         try:
             if hasattr(self, 'gps') and self.gps:
@@ -1490,7 +1499,7 @@ class DataCollector:
                 else:
                     self.gps.close()
         except Exception as e:
-            logger.warning(f"Error closing GPS: {e}")
+            logger.warning("Error closing GPS: %s", e)
         
         try:
             if hasattr(self, 'board') and self.board:
@@ -1501,7 +1510,7 @@ class DataCollector:
                 else:
                     self.board.close()
         except Exception as e:
-            logger.warning(f"Error closing board handler: {e}")
+            logger.warning("Error closing board handler: %s", e)
 
     def _hardware_manifest(self):
         r"""Collect stored hardware identities from every handler."""
@@ -1543,7 +1552,9 @@ class DataCollector:
         if self.is_running and self.duration and self.duration > 0 and self.start_time:
             elapsed = TimeKeeper.get_time() - self.start_time
             if elapsed >= self.duration:
-                logger.info(f"Data collection completed after {elapsed:.2f} seconds")
+                logger.info(
+                    "Data collection completed after %.2f seconds", elapsed
+                )
                 self.stop_async()
                 return True
         return False
@@ -2041,19 +2052,6 @@ class DataCollector:
                 # Enqueue the whole burst with one queue put and one counter
                 # update. The writer formats each sample in the saver loop.
                 self._save_sensor_procedure('imu_batch', samples)
-
-                """imu_fifo_loop and mag_loop manually update imu_rate and mag_rate.
-                DiagnosticsManager.update_rates() already does this every second, leading to inconsistent values.  
-                """
-                      
-                # # Update IMU rate calculation
-                # current_time = time.time()
-                # window_duration = current_time - self.diag._imu_window_start
-                # if window_duration >= 1.0:  # Update rate every second
-                #     self.diag.data['imu_rate'] = self.diag._imu_window_count / window_duration
-                #     self.diag._imu_window_count = 0
-                #     self.diag._imu_window_start = current_time
-                    
             else:
                 # Below the FIFO watermark (or no samples yet): sleep briefly
                 # instead of busy-spinning. In direct mode (no FIFO) the
@@ -2158,7 +2156,6 @@ class DataCollector:
         logger.info("GPS loop running")
         while not self.stop_event.is_set():
             gps_data = self.gps.read_gps_data(stop_event=self.stop_event)
-            logger.debug(gps_data)
             if gps_data:
                 self._save_sensor_procedure('gps', gps_data)
                     

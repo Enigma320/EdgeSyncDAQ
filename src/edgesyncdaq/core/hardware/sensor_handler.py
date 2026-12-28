@@ -682,6 +682,13 @@ class SensorHandler:
 
         if data is None or n_samples == 0:
             return []
+        expected_bytes = n_samples * self.bytes_per_sample
+        if len(data) < expected_bytes:
+            logger.error(
+                "[IMU] Short FIFO burst response: got %d bytes, expected %d",
+                len(data), expected_bytes,
+            )
+            return []
 
         samples = []
         ts_now_ns = ts_start_ns
@@ -846,7 +853,7 @@ class SensorHandler:
         last_emitted_ts = None
 
         for i, (ax_raw, ay_raw, az_raw, gx_raw, gy_raw, gz_raw) in enumerate(
-            _FIFO_UNPACK.iter_unpack(bytes(data[:n_samples * self.bytes_per_sample]))
+            _FIFO_UNPACK.iter_unpack(bytes(data[:expected_bytes]))
         ):
             ax = ax_raw / self.accel_scale
             ay = ay_raw / self.accel_scale

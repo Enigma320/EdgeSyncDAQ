@@ -689,8 +689,9 @@ class GPSHandler:
                 or msg_id != ubx.NAV_PVT
                 or length != ubx.UBX_NAV_PVT_LENGTH
             ):
-                # Skip only the two checksum bytes, then resync.
-                self._read_exact(2, deadline, stop_event)
+                # False sync or a non-NAV stream byte. Do not skip a fixed
+                # number of bytes: the next sync may be right after this
+                # header.
                 continue
             tail = self._read_exact(length + 2, deadline, stop_event)
             if tail is None:
@@ -912,8 +913,12 @@ class GPSHandler:
 
     def close(self):
         r"""Close the serial connection when it is open."""
-        if self.serial_conn and self.serial_conn.is_open:
-            self.serial_conn.close()
+        conn = getattr(self, "serial_conn", None)
+        was_open = bool(
+            conn is not None and getattr(conn, "is_open", False)
+        )
+        self._close_serial()
+        if was_open:
             logger.info("[GPSHandler] GPS serial connection closed.")
 
     def __enter__(self):

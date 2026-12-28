@@ -11,6 +11,20 @@ from ..utils.file_lock import write_json_file
 logger = logging.getLogger(__name__)
 
 
+def _parse_ns_text(value: object) -> int | None:
+    r"""Parse a nanosecond cell as an exact int, with float-text fallback."""
+    text = str(value).strip() if value is not None else ""
+    if not text:
+        return None
+    try:
+        return int(text)
+    except ValueError:
+        try:
+            return int(round(float(text)))
+        except (ValueError, OverflowError):
+            return None
+
+
 class PostProcessor:
     r"""Compute camera clock-delta statistics and write the record summary.
 
@@ -61,7 +75,7 @@ class PostProcessor:
         self.delta_jitter_p99_basler = None
         self.delivery = {0: None, 1: None}
 
-    def process_delta(self):
+    def process_delta(self) -> None:
         r"""Compute per-camera clock-delta mean and standard deviation.
 
         The method reads ``camera.csv`` and skips rows marked as outliers.
@@ -88,48 +102,37 @@ class PostProcessor:
         delta_ts = {0: [], 1: []}
         deliveries = {0: [], 1: []}
 
-        with open(file_path, "r", newline="") as file:
-            reader = csv.DictReader(file)
+        try:
+            with open(file_path, "r", newline="", encoding="utf-8") as file:
+                reader = csv.DictReader(file)
 
-            for row in reader:
-                try:
-                    cam_id = int(row["cam_id"])
-                    # Parse delta as an exact integer nanosecond value.
-                    delta_text = row["delta"].strip()
+                for row in reader:
                     try:
-                        delta = int(delta_text)
-                    except ValueError:
-                        delta = int(round(float(delta_text)))
-                    is_outlier = row["is_outlier"].strip().lower() in {
-                        "1", "true"
-                    }
-                    ts_text = (row.get("ts_ns") or "").strip() if row.get("ts_ns") is not None else ""
-                    try:
-                        ts_ns = int(ts_text)
-                    except (TypeError, ValueError):
-                        try:
-                            ts_ns = int(round(float(ts_text)))
-                        except (TypeError, ValueError):
-                            ts_ns = None
-                except (ValueError, KeyError):
-                    # Skip a malformed row; keep the summary writeable.
-                    continue
+                        cam_id = int(row["cam_id"])
+                    except (ValueError, KeyError, TypeError):
+                        # Skip a malformed row; keep the summary writeable.
+                        continue
+                    # Parse delta and timestamps as exact integer nanoseconds.
+                    delta = _parse_ns_text(row.get("delta"))
+                    if delta is None:
+                        continue
+                    is_outlier = (
+                        str(row.get("is_outlier") or "").strip().lower()
+                        in {"1", "true"}
+                    )
+                    ts_ns = _parse_ns_text(row.get("ts_ns"))
+                    if cam_id in deltas and not is_outlier and ts_ns is not None:
+                        deltas[cam_id].append(delta)
+                        delta_ts[cam_id].append(ts_ns)
 
-                if cam_id in deltas and not is_outlier and ts_ns is not None:
-                    deltas[cam_id].append(delta)
-                    delta_ts[cam_id].append(ts_ns)
-
-                delivery_text = (row.get("delivery_ns") or "").strip()
-                if cam_id in deliveries and delivery_text:
-                    try:
-                        deliveries[cam_id].append(int(delivery_text))
-                    except ValueError:
-                        try:
-                            deliveries[cam_id].append(
-                                int(round(float(delivery_text)))
-                            )
-                        except ValueError:
-                            pass
+                    delivery = _parse_ns_text(row.get("delivery_ns"))
+                    if cam_id in deliveries and delivery is not None:
+                        deliveries[cam_id].append(delivery)
+        except (OSError, csv.Error, UnicodeError) as exc:
+            logger.warning(
+                "[PostProcessor] Could not read %s: %s", file_path, exc
+            )
+            return
 
         for cam_id in (0, 1):
             values = deltas[cam_id]
@@ -180,7 +183,7 @@ class PostProcessor:
                     self.delta_jitter_p99_lwir = jitter_p99
 
             else:
-                logger.info(f"[PostProcessor] Camera {cam_id}: No valid samples.")
+                logger.info("[PostProcessor] Camera %d: No valid samples.", cam_id)
 
             delivery_values = deliveries[cam_id]
             if delivery_values:
@@ -194,7 +197,7 @@ class PostProcessor:
             else:
                 self.delivery[cam_id] = None
 
-    def process_gps_clock_skew(self):
+    def process_gps_clock_skew(self) -> dict[str, float | int] | None:
         r"""Return GPS receive-time minus UTC-fix-time statistics in seconds.
 
         ``gps.csv`` stores the session receive time in ``ts_ns`` and the
@@ -206,7 +209,7 @@ class PostProcessor:
             return None
         values = []
         try:
-            with open(file_path, "r", newline="") as file:
+            with open(file_path, "r", newline="", encoding="utf-8") as file:
                 reader = csv.DictReader(file)
                 for row in reader:
                     utc_text = (row.get("utc_ns") or "").strip()
@@ -219,7 +222,7 @@ class PostProcessor:
                     except ValueError:
                         continue
                     values.append((ts_ns - utc_ns) / 1e9)
-        except (OSError, csv.Error):
+        except (OSError, csv.Error, UnicodeError):
             return None
         if not values:
             return None
@@ -231,7 +234,7 @@ class PostProcessor:
             "samples": len(values),
         }
 
-    def _attach_imu_clock_temperature(self, summary):
+    def _attach_imu_clock_temperature(self, summary: dict) -> None:
         r"""Pair the IMU clock skew estimate with board temperature."""
         imu_clock = (summary.get("timestamping") or {}).get("imu")
         if not isinstance(imu_clock, dict) or not imu_clock:
@@ -270,7 +273,7 @@ class PostProcessor:
         # The paired log carries the skew history with temperature context.
         imu_clock.pop("skew_ppm_history", None)
 
-    def write_record_summary(self, summary):
+    def write_record_summary(self, summary: dict) -> bool:
         r"""Add delta statistics to a summary and write it to disk.
 
         For an LWIR backend that stamps frames at arrival time, or a V4L2
@@ -401,8 +404,10 @@ class PostProcessor:
         self._attach_imu_clock_temperature(summary)
 
         if write_json_file(summary_path, summary):
-            logger.info(f"[PostProcessor] Record summary saved: {summary_path}")
+            logger.info("[PostProcessor] Record summary saved: %s", summary_path)
             return True
 
-        logger.error(f"[PostProcessor] Failed to save record summary: {summary_path}")
+        logger.error(
+            "[PostProcessor] Failed to save record summary: %s", summary_path
+        )
         return False

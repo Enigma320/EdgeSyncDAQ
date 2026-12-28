@@ -7,8 +7,6 @@ nanoseconds (``ts_ns``) on the session clock in every CSV file.
 from __future__ import annotations
 
 import contextlib
-
-#data_writer.py (The Persistence Layer)
 import logging
 import os
 import queue
@@ -23,7 +21,6 @@ except Exception:  # pragma: no cover - optional dependency
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
-#from .diagnostics import DiagnosticsManager
 from ..utils.common import set_current_thread_affinity
 from ..utils.structured_log import log_event
 from .diagnostics import ERROR_LOG_MAXLEN
@@ -45,17 +42,6 @@ __all__ = [
     "DirectoryFrameStore", "BlobFrameStore", "TarFrameStore",
     "McapFrameStore", "open_frame_store",
 ]
-'''
-
-queue.qsize() is notoriously unreliable and inefficient.
-On macOS, it raises NotImplementedError.
-On Linux, it works, but it acquires a mutex lock every single time you call it.
-If you call qsize() in a while loop, you are constantly locking and unlocking the queue, which causes high CPU overhead and context switching.
-It is much faster to simply try to pull items from the queue using
-
-'''
-
-
 _SENSOR_FILES: Dict[str, Tuple[str, str]] = {
     'imu':     ('imu.csv',     'ts_ns,ax,ay,az,gx,gy,gz,latency_s\n'),
     'mag':     ('mag.csv',     'ts_ns,mx_uT,my_uT,mz_uT,latency_s\n'),
@@ -321,9 +307,16 @@ class DataWriter:
             ts_ns = cls._to_ts_ns(data[0])
             rows.append(('imu', f"{ts_ns},{data[1]},{data[2]},{data[3]},{data[4]},{data[5]},{data[6]},{data[7]}\n"))
         elif typ == 'imu_batch':
-            for sample in data:
-                ts_ns = cls._to_ts_ns(sample[0])
-                rows.append(('imu', f"{ts_ns},{sample[1]},{sample[2]},{sample[3]},{sample[4]},{sample[5]},{sample[6]},{sample[7]}\n"))
+            to_ts_ns = cls._to_ts_ns
+            rows = [
+                (
+                    'imu',
+                    f"{to_ts_ns(sample[0])},{sample[1]},{sample[2]},"
+                    f"{sample[3]},{sample[4]},{sample[5]},"
+                    f"{sample[6]},{sample[7]}\n",
+                )
+                for sample in data
+            ]
         elif typ == 'mag':
             ts_ns = cls._to_ts_ns(data[0])
             rows.append(('mag', f"{ts_ns},{data[1]},{data[2]},{data[3]},{data[4]}\n"))
@@ -524,8 +517,17 @@ class DataWriter:
                 f_gps = _files['gps']
                 f_board = _files['board']
                 f_camera = _files['camera']
+                handles = {
+                    'imu': f_imu,
+                    'mag': f_mag,
+                    'bmp': f_bmp,
+                    'gps': f_gps,
+                    'board': f_board,
+                    'camera': f_camera,
+                }
 
-                f_imu.flush(); f_mag.flush(); f_bmp.flush(); f_gps.flush(); f_board.flush(); f_camera.flush()
+                for _handle in handles.values():
+                    _handle.flush()
 
                 buffered_count = 0
                 last_flush = time.monotonic()
@@ -636,23 +638,7 @@ class DataWriter:
                     for sensor_type, buffer in sensor_buffers.items():
                         if buffer:
                             try:
-                                if sensor_type == 'imu':
-                                    f_imu.write(''.join(buffer))
-                                    #f_imu.flush()
-                                elif sensor_type == 'mag':
-                                    f_mag.write(''.join(buffer))
-                                    #f_mag.flush()
-                                elif sensor_type == 'bmp':
-                                    f_bmp.write(''.join(buffer))
-                                    #f_bmp.flush()
-                                elif sensor_type == 'gps':
-                                    f_gps.write(''.join(buffer))
-                                    #f_gps.flush()
-                                elif sensor_type == 'board':
-                                    f_board.write(''.join(buffer))
-                                    #f_board.flush()
-                                elif sensor_type == 'camera':
-                                    f_camera.write(''.join(buffer))
+                                handles[sensor_type].write(''.join(buffer))
                             except Exception as e:
                                 error_msg = f"[DataWriter] {sensor_type} save error: {str(e)}"
                                 dropped = len(buffer)

@@ -44,7 +44,7 @@ def _parse_int(value):
     except ValueError:
         try:
             return int(round(float(text)))
-        except ValueError:
+        except (ValueError, OverflowError):
             return None
 
 

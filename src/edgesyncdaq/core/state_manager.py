@@ -49,7 +49,7 @@ class StateManager:
         self.state_dir = Path(
             _DEFAULT_STATE_DIR if state_dir is None else state_dir
         )
-        self.state_dir.mkdir(exist_ok=True)
+        self.state_dir.mkdir(parents=True, exist_ok=True)
 
         self.state_file = self.state_dir / "collector_state.json"
         self.pid_file = self.state_dir / "collector_pid.txt"
@@ -57,7 +57,7 @@ class StateManager:
         self.history_file = self.state_dir / "run_history.json"
         self.commands_dir = self.state_dir / "commands"
 
-        self.commands_dir.mkdir(exist_ok=True)
+        self.commands_dir.mkdir(parents=True, exist_ok=True)
         # Create files if they don't exist (empty for txt/json)
         for f in (self.state_file, self.pid_file, self.config_file, self.history_file):
             if f.exists() and f.is_dir():

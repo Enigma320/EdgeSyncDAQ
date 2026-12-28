@@ -101,7 +101,7 @@ def _read_board_temperatures(
                     continue
                 times.append(ts_ns)
                 temps.append(temp_c)
-    except (OSError, csv.Error) as exc:
+    except (OSError, csv.Error, UnicodeError) as exc:
         logger.warning("[IMUCal] Could not read board.csv: %s", exc)
     return times, temps
 
@@ -244,7 +244,7 @@ def _scan_static_windows(
                     current["m2"][axis] += delta * (
                         value - current["mean"][axis]
                     )
-    except (OSError, csv.Error) as exc:
+    except (OSError, csv.Error, UnicodeError) as exc:
         logger.warning("[IMUCal] Could not read imu.csv: %s", exc)
         return None, [], 0
     _finish_window(
@@ -475,7 +475,7 @@ def calibrate_imu_session(
             dst.flush()
             os.fsync(dst.fileno())
         os.replace(tmp_path, path)
-    except (OSError, csv.Error) as exc:
+    except (OSError, csv.Error, UnicodeError) as exc:
         logger.warning("[IMUCal] Could not rewrite imu.csv: %s", exc)
         try:
             tmp_path.unlink()
