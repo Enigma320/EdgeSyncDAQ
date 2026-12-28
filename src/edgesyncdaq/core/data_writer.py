@@ -157,7 +157,7 @@ class DataWriter:
         shm_ring_slots: int = 32,
         num_frame_saver_threads: int = 2,
     ) -> None:
-        
+        r"""Initialize the persistence writer (see class docstring for settings)."""
         self.data_dir = data_dir
         self.sensor_q = sensor_q
         self.frame_q = frame_q
@@ -417,7 +417,17 @@ class DataWriter:
             return False
 
     def extend_camera_row(self, camera_row, storage_info):
-        r"""Append byte offset and length for container-backed stores."""
+        r"""Append byte offset and length for container-backed stores.
+
+        Args:
+            camera_row (tuple | None): ``(cam_id, ts_ns, delta, outlier,
+                delivery_ns)`` row, or ``None``.
+            storage_info (tuple | None): ``(byte_offset, byte_length)`` in
+                bytes, or ``None``.
+
+        Returns:
+            tuple | None: Row with two extra columns, or ``None``.
+        """
         if camera_row is None:
             return None
         if not getattr(self.store, "has_offsets", False):
@@ -435,6 +445,16 @@ class DataWriter:
         r"""Save one frame directly to disk without a queue.
 
         This method is used for benchmarking and ablation studies.
+
+        Args:
+            typ (str): ``"frame_m"`` or ``"frame_t"``.
+            data (numpy.ndarray): Frame pixels.
+            ts (int): Frame timestamp in ``ns`` on the session clock.
+            camera_row (tuple | None, optional): Optional ``camera.csv`` row.
+                Default: ``None``.
+
+        Returns:
+            bool: ``True`` on success, otherwise ``False``.
         """
         try:
             storage_info = self._save_frame(typ, data, ts)
@@ -830,7 +850,18 @@ class DataWriter:
             self._pipeline.start()
 
     def submit_frame(self, typ, data, ts, camera_row=None):
-        """Submit one raw frame to the shared-memory process pipeline."""
+        r"""Submit one raw frame to the shared-memory process pipeline.
+
+        Args:
+            typ (str): ``"frame_m"`` or ``"frame_t"``.
+            data (numpy.ndarray): Frame pixels.
+            ts (int): Frame timestamp in ``ns``.
+            camera_row (tuple | None, optional): Optional row metadata.
+                Default: ``None``.
+
+        Returns:
+            bool: ``True`` when a ring slot accepted the frame.
+        """
         self.start_frame_pipeline()
         pipeline = self._pipeline
         if pipeline is None:
@@ -852,7 +883,9 @@ class DataWriter:
         if self.sensor_q is None:
             return self.save_sensor_synchronously('camera', payload)
         try:
-            self.sensor_q.put_nowait(('camera', payload))
+            # The frame is already persisted. Give the sensor saver a short
+            # window to take its metadata row instead of dropping it.
+            self.sensor_q.put(('camera', payload), timeout=0.5)
             return True
         except queue.Full:
             self._log_error(
@@ -1009,6 +1042,8 @@ class DataWriter:
                     if not line.endswith(b"\n"):
                         line += b"\n"
                     dst.write(line)
+                dst.flush()
+                os.fsync(dst.fileno())
             os.replace(tmp, path)
         except Exception as exc:
             logger.warning(

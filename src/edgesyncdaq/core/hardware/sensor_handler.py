@@ -132,6 +132,7 @@ class SensorHandler:
     # Mag and BMP are polled sequentially - Rate is controlled by the collector
     def __init__(self, imu_rate, use_fifo=True, fifo_max_samples=DEFAULT_FIFO_MAX_SAMPLES,
                  fifo_min_samples=10):
+        r"""Initialize sensor settings (see class docstring for parameters)."""
         if spidev is None or not hasattr(spidev, "SpiDev"):
             raise ImportError("spidev is required for sensor hardware support")
         self.imu_rate = imu_rate
@@ -201,29 +202,31 @@ class SensorHandler:
         self.fifo_partial_drain_bursts = 0
         self.fifo_partial_drain_samples = 0
         self.mag_no_data_count = 0
+        self._last_mag_raw = None
         self._fifo_grid_last_ns = None
         self._fifo_phase_ns = 0
         self._fifo_phase_obs = deque(maxlen=self.PHASE_WINDOW)
         self._fifo_sample_count = 0
-        self._imu_clock_est = MovingAverageWithOutlierRejection(
+        self._imu_clock_est = self._make_imu_clock_est()
+        self._imu_skew_history = deque(maxlen=self.IMU_SKEW_HISTORY_MAX)
+        self._imu_skew_last_log_ns = None
+
+    def _make_imu_clock_est(self):
+        r"""Build a period estimator whose slope limit allows slow rates."""
+        dt_nominal = float(getattr(self, "dt_nominal", 0.001) or 0.001)
+        return MovingAverageWithOutlierRejection(
             size=self.IMU_SKEW_WINDOW,
             use_lower_envelope=True,
             use_outlier_rejection=False,
             min_skew_span_s=self.IMU_SKEW_MIN_SPAN_SAMPLES,
+            max_skew_ppm=max(5000.0, 2.0 * dt_nominal * 1e6),
         )
-        self._imu_skew_history = deque(maxlen=self.IMU_SKEW_HISTORY_MAX)
-        self._imu_skew_last_log_ns = None
 
     def _ensure_imu_clock_est(self):
         r"""Lazily create the FIFO-period estimator for bare instances."""
         est = getattr(self, "_imu_clock_est", None)
         if est is None:
-            est = MovingAverageWithOutlierRejection(
-                size=self.IMU_SKEW_WINDOW,
-                use_lower_envelope=True,
-                use_outlier_rejection=False,
-                min_skew_span_s=self.IMU_SKEW_MIN_SPAN_SAMPLES,
-            )
+            est = self._make_imu_clock_est()
             self._imu_clock_est = est
             self._fifo_sample_count = 0
         if not hasattr(self, "_imu_skew_history"):
@@ -712,15 +715,15 @@ class SensorHandler:
         # Newer samples still in the FIFO after a partial drain. The newest
         # sample of this burst is that many periods older than the FIFO head.
         remaining_samples = max(0, total_samples - n_samples)
-        # Samples that stay in the FIFO are read again in the next burst.
-        # Advance the grid only by samples that were not already counted as
-        # leftovers of the previous burst, otherwise partial drains move the
-        # predicted grid into the future.
-        prev_leftover = max(
-            0, int(getattr(self, "_fifo_prev_leftover", 0) or 0)
-        )
-        advance_samples = max(1, n_samples - prev_leftover)
-        self._fifo_prev_leftover = remaining_samples
+        # Every received sample is new on this read path. The grid and the
+        # cumulative count advance by the exact number of emitted samples.
+        advance_samples = max(1, n_samples)
+
+        # Arrival time of the newest sample in this burst. Samples left in
+        # the FIFO are newer than this burst, so they take time away from
+        # the read instant.
+        prev_dt_ns = max(1, int(round(self._dt_est * 1e9)))
+        obs_arrival_ns = ts_now_ns - remaining_samples * prev_dt_ns
 
         # Online lower-envelope fit of cumulative FIFO sample count N_k
         # against burst arrival time t_k. SPI preemption delays move an
@@ -734,7 +737,10 @@ class SensorHandler:
         self._fifo_sample_count = (
             int(getattr(self, "_fifo_sample_count", 0)) + advance_samples
         )
-        est.update(ts_now_ns, t_cam=self._fifo_sample_count * 1_000_000_000)
+        est.update(
+            obs_arrival_ns,
+            t_cam=self._fifo_sample_count * 1_000_000_000,
+        )
         period_ns = self._imu_estimated_period_ns()
         if period_ns is not None:
             # Interpolate this burst with T_imu(t) from the fit.
@@ -994,6 +1000,15 @@ class SensorHandler:
             if raw[7] & 0x08:
                 logger.warning("[Sensors] Magnetometer overflow; sample discarded")
                 return None
+            # SLV0 latches ST1 and the data bytes until the next internal
+            # AK8963 poll. Reject byte-identical repeats as stale.
+            raw_key = bytes(raw[1:7])
+            if getattr(self, "_last_mag_raw", None) == raw_key:
+                self.mag_no_data_count = (
+                    getattr(self, "mag_no_data_count", 0) + 1
+                )
+                return None
+            self._last_mag_raw = raw_key
             # Apply the FUSE ROM sensitivity adjustment and convert to uT.
             mx = to_int16(raw[2], raw[1]) * self.mag_scale[0] * AK8963_UT_PER_LSB
             my = to_int16(raw[4], raw[3]) * self.mag_scale[1] * AK8963_UT_PER_LSB

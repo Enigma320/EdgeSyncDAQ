@@ -62,6 +62,7 @@ def main(argv=None) -> int:
         LwirCameraHandler as LwirV4L2CameraHandler,
     )
     from edgesyncdaq.core.hardware.sensor_handler import SensorHandler
+    from edgesyncdaq.utils.common import TimeKeeper
 
     cfg = CollectorConfig.from_dict(config)
     encoder = FrameEncoder(
@@ -89,7 +90,7 @@ def main(argv=None) -> int:
     writer.open(storage_options, converter_options)
     camera_type = "std_msgs/msg/UInt8MultiArray"
     float_type = "std_msgs/msg/Float64MultiArray"
-    for topic, kind in (
+    topics = (
         ("/imu", float_type),
         ("/mag", float_type),
         ("/bmp", float_type),
@@ -97,15 +98,22 @@ def main(argv=None) -> int:
         ("/board", float_type),
         ("/camera/frame_m", camera_type),
         ("/camera/frame_t", camera_type),
-    ):
-        writer.create_topic(
-            TopicMetadata(
-                id=len(writer.get_all_topics_and_types()),
+    )
+    for topic_id, (topic, kind) in enumerate(topics):
+        try:
+            metadata = TopicMetadata(
                 name=topic,
                 type=kind,
                 serialization_format="cdr",
             )
-        )
+        except TypeError:
+            metadata = TopicMetadata(
+                id=topic_id,
+                name=topic,
+                type=kind,
+                serialization_format="cdr",
+            )
+        writer.create_topic(metadata)
 
     rclpy.init()
     node = Node("edgesyncdaq_ros2_bridge")
@@ -154,7 +162,7 @@ def main(argv=None) -> int:
         except Exception:
             serialized = None
         if serialized is not None:
-            record_ts = int(ts) if ts is not None else time.time_ns()
+            record_ts = int(ts) if ts is not None else TimeKeeper.get_time_ns()
             try:
                 write_q.put((topic, serialized, record_ts), timeout=0.01)
             except queue.Full:
@@ -243,6 +251,7 @@ def main(argv=None) -> int:
         except Exception:
             pass
 
+    TimeKeeper.reset_anchor()
     try:
         stop = threading.Event()
 
@@ -406,8 +415,6 @@ def main(argv=None) -> int:
                     if period <= 0:
                         time.sleep(0.001)
 
-        # Backward-compatible alias.
-        cam_loop = lwir_cam_loop
 
         threads = [
             threading.Thread(target=writer_loop, daemon=True),

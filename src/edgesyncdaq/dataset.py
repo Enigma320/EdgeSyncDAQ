@@ -222,6 +222,8 @@ class SensorTable:
         if t >= int(self.ts_ns[-1]):
             return self._sorted_row(n - 1)
         right = int(np.searchsorted(self.ts_ns, t, side="left"))
+        if right < n and t == int(self.ts_ns[right]):
+            return self._sorted_row(right)
         left = max(0, right - 1)
         t0 = int(self.ts_ns[left])
         t1 = int(self.ts_ns[right])
@@ -249,7 +251,9 @@ class SensorTable:
                 ):
                     result[field] = base.get(field)
                     continue
-                result[field] = int(round(float(v0) + (float(v1) - float(v0)) * frac))
+                base_int = int(v0)
+                delta_int = int(v1) - base_int
+                result[field] = base_int + int(round(delta_int * frac))
             else:
                 a, b = float(v0), float(v1)
                 if math.isnan(a) or math.isnan(b):
@@ -360,9 +364,12 @@ class SessionDataset:
         for key in ("frame_storage",):
             if isinstance(self.summary, dict) and self.summary.get(key):
                 return str(self.summary[key]).lower()
-        for suffix in (".bin", ".tar", ".mcap"):
-            if (self.session_dir / f"basler_frames{suffix}").is_file():
-                return {".bin": "blob", ".tar": "tar", ".mcap": "mcap"}[suffix]
+        for base in ("basler_frames", "lwir_frames"):
+            for suffix in (".bin", ".tar", ".mcap"):
+                if (self.session_dir / f"{base}{suffix}").is_file():
+                    return {
+                        ".bin": "blob", ".tar": "tar", ".mcap": "mcap"
+                    }[suffix]
         return "directory"
 
     @staticmethod
@@ -837,7 +844,6 @@ def export_parquet(
             rows = dataset.frames(cam_id)
             if not rows:
                 continue
-            ts_values = np.array([int(row["ts_ns"]) for row in rows if row.get("ts_ns") is not None], dtype=np.int64)
             payloads = []
             payload_ts = []
             for row in rows:

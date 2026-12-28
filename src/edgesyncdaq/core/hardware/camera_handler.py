@@ -93,7 +93,7 @@ class CameraHandler:
         enable_auto_exposure=False,
         enable_software_auto_exposure=True,
     ):
-
+        r"""Initialize camera settings (see class docstring for parameters)."""
         if (
             isinstance(exposure_interval, bool)
             or not isinstance(exposure_interval, int)
@@ -394,11 +394,22 @@ class CameraHandler:
         )
 
         self.camera.StartGrabbingMax(n)
+        max_attempts = max(int(n) * 10, 50)
+        attempts = 0
+        collected = 0
 
         try:
             while self.camera.IsGrabbing():
                 if stop_event is not None and stop_event.is_set():
                     break
+                if attempts >= max_attempts:
+                    logger.warning(
+                        "[Camera] Calibration stopped after %d attempts "
+                        "with %d/%d frames",
+                        attempts, collected, n,
+                    )
+                    break
+                attempts += 1
 
                 try:
                     grab = self.camera.RetrieveResult(
@@ -420,12 +431,19 @@ class CameraHandler:
                         delta = sys_ns - cam_ns
 
                         self.offset_avg.update(delta, t_cam=cam_ns)
+                        collected += 1
 
                 finally:
                     grab.Release()
         finally:
             self.camera.StopGrabbing()
 
+        if collected < n:
+            logger.warning(
+                "[Camera] Calibration collected only %d/%d frames "
+                "after %d attempts",
+                collected, n, attempts,
+            )
         logger.info(
             f"[Camera] Initial offset calibration finished; "
             f"offset_avg={self.offset_avg.mean()}"

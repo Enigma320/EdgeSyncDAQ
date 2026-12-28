@@ -182,13 +182,23 @@ def _allan_metrics(rows, axes, static_window_s, sample_rate_hz):
         metrics: Dict[str, Any] = {"samples": int(len(clean))}
         if len(taus) > 0:
             min_idx = int(np.argmin(adevs))
+            # ARW N = sigma(tau) * sqrt(tau). Evaluate above the DLPF
+            # corner so the estimate sits in the white-noise slope region.
+            arw_idx = next(
+                (i for i, tau in enumerate(taus) if tau >= 0.05),
+                len(taus) - 1,
+            )
+            arw = (
+                float(adevs[arw_idx] * math.sqrt(taus[arw_idx]))
+                if taus[arw_idx] > 0 else None
+            )
             metrics.update({
                 "tau_min_s": float(taus[0]),
                 "adev_tau_min": float(adevs[0]),
                 "min_adev": float(adevs[min_idx]),
                 "tau_at_min_s": float(taus[min_idx]),
-                "angle_random_walk": float(adevs[0] / math.sqrt(taus[0]))
-                    if taus[0] > 0 else None,
+                "angle_random_walk": arw,
+                "angle_random_walk_tau_s": float(taus[arw_idx]),
                 "bias_instability": float(adevs[min_idx] / 0.664),
             })
             if len(taus) >= 2:

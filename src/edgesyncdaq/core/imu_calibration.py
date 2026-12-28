@@ -446,7 +446,7 @@ def calibrate_imu_session(
                 elif len(row) > len(derived_fields):
                     row = row[:len(derived_fields)]
                 out_row = [""] * len(output_fields)
-                for position, field in enumerate(derived_fields):
+                for position, _field in enumerate(derived_fields):
                     out_row[position] = row[position]
                 ts_ns = _parse_int(row[ts_index])
                 raw_values = {
@@ -472,6 +472,8 @@ def calibrate_imu_session(
                         raw_value - correction
                     )
                 writer.writerow(out_row)
+            dst.flush()
+            os.fsync(dst.fileno())
         os.replace(tmp_path, path)
     except (OSError, csv.Error) as exc:
         logger.warning("[IMUCal] Could not rewrite imu.csv: %s", exc)

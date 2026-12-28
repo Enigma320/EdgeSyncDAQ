@@ -386,6 +386,8 @@ def refine_camera_csv(
                     "" if delivery is None else str(delivery)
                 )
                 writer.writerow(row)
+            dst.flush()
+            os.fsync(dst.fileno())
         os.replace(tmp_path, path)
     except OSError as exc:
         logger.warning("[OfflineRefine] Could not rewrite %s: %s", path, exc)
@@ -503,7 +505,11 @@ def refine_imu_csv(
     fitted_all = np.empty(len(x), dtype=float)
     period_num = 0.0
     period_den = 0.0
-    for seg_start, seg_end in _split_segments(x, y):
+    # Split only on real clock steps or FIFO overflows. Raw monotonically
+    # increasing burst arrivals grow by one burst interval per point, so
+    # detrend them by the nominal sample time before segment detection.
+    detrended = y - (x - x[0]) * 1e9
+    for seg_start, seg_end in _split_segments(x, detrended):
         segment_count += 1
         sx = x[seg_start:seg_end]
         sy = y[seg_start:seg_end]
@@ -586,6 +592,8 @@ def refine_imu_csv(
                     row["ts_refined_ns"] = ""
                     row["delivery_latency_ns"] = ""
                 writer.writerow(row)
+            dst.flush()
+            os.fsync(dst.fileno())
         os.replace(tmp_path, path)
     except OSError:
         try:

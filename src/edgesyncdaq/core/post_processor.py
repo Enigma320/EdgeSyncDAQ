@@ -43,6 +43,7 @@ class PostProcessor:
         offline_quantile: float = 0.005,
         imu_calibration: bool = False,
     ) -> None:
+        r"""Initialize the post-processor (see class docstring for settings)."""
         self.data_dir = data_dir
         self.offline_refine_method = str(
             offline_refine_method or "none"

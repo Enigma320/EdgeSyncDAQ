@@ -408,7 +408,7 @@ def analyze(
     by_metric: Dict[str, List[int]] = {}
     for idx, item in enumerate(comparisons):
         by_metric.setdefault(item["metric"], []).append(idx)
-    for metric, indices in by_metric.items():
+    for _metric, indices in by_metric.items():
         p_raw = [comparisons[i]["p_raw"] for i in indices]
         p_holm = holm_adjust(p_raw)
         for idx, adjusted in zip(indices, p_holm):

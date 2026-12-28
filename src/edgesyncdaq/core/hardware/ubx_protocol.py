@@ -188,6 +188,9 @@ def cfg_nav5_payload(dynamic_model: str = "portable") -> bytes:
     Args:
         dynamic_model (str, optional): A name from :data:`DYNAMIC_MODELS`.
             Default: ``"portable"``.
+
+    Returns:
+        bytes: 36-byte ``UBX-CFG-NAV5`` payload.
     """
     model = DYNAMIC_MODELS.get(str(dynamic_model).lower(), 0)
     payload = bytearray(36)
@@ -325,7 +328,8 @@ def nav_pvt_fix_to_dict(
     # use the receiver's iTOW only as a fallback? Keep utc_ns None then.
     utc_timestamp = None
     if utc_ns is not None:
-        utc_timestamp = utc_ns / 1e9 + float(nmea_latency_offset_s)
+        utc_ns += int(round(float(nmea_latency_offset_s) * 1_000_000_000))
+        utc_timestamp = utc_ns / 1e9
         if max_clock_skew_s is not None:
             diff = utc_timestamp - (rx_ts_ns / 1e9)
             if abs(diff) > max_clock_skew_s:

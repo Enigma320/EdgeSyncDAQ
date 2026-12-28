@@ -116,6 +116,7 @@ class PersistentCollector:
             start_thread.start()
 
             cancel_requested = False
+            cancel_command_id = None
             while start_thread.is_alive():
                 if self.shutdown_event.is_set():
                     cancel_requested = True
@@ -128,6 +129,9 @@ class PersistentCollector:
                     if cmd_type == "stop":
                         logger.info("Stop command received during startup")
                         cancel_requested = True
+                        cancel_command_id = (
+                            cmd.get("id") or cmd.get("command_id")
+                        )
                         self.collector.stop_event.set()
                     elif cmd_type == "start":
                         logger.warning(
@@ -148,8 +152,11 @@ class PersistentCollector:
                     self._update_state(
                         {
                             "status": "idle",
-                            "command_id": command_id,
-                            "command_result": "cancelled",
+                            "command_id": cancel_command_id or command_id,
+                            "command_result": (
+                                "stopped" if cancel_command_id
+                                else "cancelled"
+                            ),
                         }
                     )
                 logger.info("Collector start cancelled")

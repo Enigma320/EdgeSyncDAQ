@@ -24,6 +24,7 @@ class SessionClock:
     """
 
     def __init__(self):
+        r"""Create clock state anchored to the current wall time."""
         self._lock = threading.Lock()
         self._wall_anchor_ns = time.time_ns()
         self._perf_anchor_ns = time.perf_counter_ns()
@@ -177,6 +178,11 @@ class MovingAverage:
     """
 
     def __init__(self, size=100):
+        r"""Initialize the rolling mean window.
+
+        Args:
+            size (int, optional): Maximum samples in the window. Default: ``100``.
+        """
         if isinstance(size, bool) or not isinstance(size, int) or size < 1:
             raise ValueError("size must be a positive integer")
         self.size = size
@@ -265,6 +271,7 @@ class MovingAverageWithOutlierRejection:
                  min_envelope_points=3, min_skew_span_s=0.5,
                  max_skew_ppm=5000.0,
                  max_negative_residual_ns=1_000_000_000.0):
+        r"""Initialize the offset filter (see class docstring for parameters)."""
         if isinstance(size, bool) or not isinstance(size, int) or size < 1:
             raise ValueError("size must be a positive integer")
         self.size = size
@@ -372,6 +379,13 @@ class MovingAverageWithOutlierRejection:
 
         The estimate is formed as an exact integer part plus a small
         residual. This avoids float64 rounding of epoch-scale values.
+
+        Args:
+            t_cam (int | None, optional): Camera timestamp in ``ns``;
+                ``None`` uses the latest sample. Default: ``None``.
+
+        Returns:
+            float: Estimated offset in ``ns``.
         """
         if not self.use_lower_envelope or self._env_t_ref is None:
             return 0.0
@@ -477,7 +491,7 @@ class MovingAverageWithOutlierRejection:
                 self.last_residual_ns = residual if residual is not None else 0.0
                 return True
             accepted = residual is None or (
-                -self.max_negative_residual_ns <= residual <= upper_gate
+                -upper_gate <= residual <= upper_gate
             )
             if accepted:
                 self._envelope_points.append((t_cam, value))

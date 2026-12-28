@@ -54,6 +54,7 @@ def _png_bytes(width: int, height: int, seed: int) -> bytes:
     raw = b"".join(rows)
 
     def chunk(kind: bytes, data: bytes) -> bytes:
+        r"""Encode one PNG chunk with length and CRC."""
         return (
             struct.pack(">I", len(data)) + kind + data
             + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
@@ -122,7 +123,11 @@ class HILSimulationConfig:
             raise ValueError("frame dimensions must be positive")
 
     def to_dict(self) -> Dict[str, Any]:
-        r"""Return all simulator settings as a dictionary."""
+        r"""Return all simulator settings as a dictionary.
+
+        Returns:
+            dict[str, Any]: All configuration fields keyed by field name.
+        """
         return asdict(self)
 
 
@@ -146,6 +151,7 @@ class HILSimulator:
         seed: Optional[int] = None,
         overrides: Optional[Dict[str, Any]] = None,
     ):
+        r"""Initialize the simulator and resolve its configuration."""
         if isinstance(config, HILSimulationConfig):
             hil = HILSimulationConfig(**config.to_dict())
         elif isinstance(config, CollectorConfig):
@@ -283,7 +289,15 @@ class HILSimulator:
 
     # -------------------------------------------------------------- run
     def run(self, *, write_summary: bool = True) -> Dict[str, Any]:
-        r"""Generate all files and return a result dictionary."""
+        r"""Generate all files and return a result dictionary.
+
+        Args:
+            write_summary (bool, optional): Write ``summary.json`` when
+                ``True``. Default: ``True``.
+
+        Returns:
+            dict[str, Any]: Paths, counts, and comparison diagnostics.
+        """
         hil = self.config
         self.data_dir.mkdir(parents=True, exist_ok=True)
         start_ns = hil.base_epoch_ns

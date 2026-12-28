@@ -86,6 +86,7 @@ class LwirCameraHandler:
         use_lower_envelope=False,
         read_timeout_s=0.2,
     ):
+        r"""Initialize LWIR settings (see class docstring for parameters)."""
         if (
             isinstance(offset_avg_size, bool)
             or not isinstance(offset_avg_size, int)

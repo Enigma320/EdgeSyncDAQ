@@ -642,7 +642,9 @@ class ShmFramePipeline:
             if ring is not None:
                 if nbytes <= ring["slot_bytes"]:
                     return ring
-                if len(ring["free_slots"]) < self.slots:
+                with ring["lock"]:
+                    free_slot_count = len(ring["free_slots"])
+                if free_slot_count < self.slots:
                     logger.error(
                         "[ShmPipeline] Frame size grew for %s while slots "
                         "are in flight: %s > %s",
@@ -751,9 +753,9 @@ class ShmFramePipeline:
                 with ring["lock"]:
                     if slot_idx not in ring["free_slots"]:
                         ring["free_slots"].append(slot_idx)
-        if isinstance(payload, str):
-            self.failed += 1
         with self._pending_lock:
+            if isinstance(payload, str):
+                self.failed += 1
             self.pending = max(0, self.pending - 1)
         return item
 
@@ -799,6 +801,13 @@ class ShmFramePipeline:
         return False
 
     def has_pending(self) -> bool:
-        r"""Return ``True`` while submitted frames wait for results."""
+        r"""Return ``True`` while submitted frames wait for live workers."""
         with self._pending_lock:
-            return self.pending > 0
+            if self.pending <= 0:
+                return False
+        if self.processes and not any(
+            proc.is_alive() for proc in self.processes
+        ):
+            # A crashed worker will never return its slot.
+            return False
+        return True

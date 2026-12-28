@@ -50,7 +50,11 @@ def set_log_session_id(session_id: Optional[Any]) -> Optional[str]:
 
 
 def get_log_session_id() -> Optional[str]:
-    r"""Return the current process-wide session identifier, or ``None``."""
+    r"""Return the current process-wide session identifier, or ``None``.
+
+    Returns:
+        str | None: Active session identifier.
+    """
     with _SESSION_LOCK:
         return _SESSION_ID
 
@@ -75,6 +79,9 @@ def log_event(
 
     Side effects:
         Emits one log record with ``event_type`` and ``event_fields`` set.
+
+    Returns:
+        None: This function returns no value.
     """
     extra: Dict[str, Any] = {"event_type": str(event_type)}
     if fields:

@@ -47,6 +47,7 @@ class GCController:
         thresholds: Tuple[int, int, int] = (700, 10, 10),
         log_events: bool = True,
     ) -> None:
+        r"""Initialize the GC policy controller (see class docstring)."""
         self.mode = str(mode or "default").lower()
         if self.mode not in GC_MODES:
             raise ValueError(f"Unknown gc_mode: {mode}")
@@ -86,7 +87,11 @@ class GCController:
         })
 
     def start(self) -> "GCController":
-        r"""Apply the selected GC policy and start recording pauses."""
+        r"""Apply the selected GC policy and start recording pauses.
+
+        Returns:
+            GCController: This controller instance.
+        """
         if self._active:
             return self
         self._original_thresholds = gc.get_threshold()
@@ -108,7 +113,11 @@ class GCController:
         return self
 
     def finish(self) -> Dict[str, Any]:
-        r"""Stop logging, restore GC settings, and return pause statistics."""
+        r"""Stop logging, restore GC settings, and return pause statistics.
+
+        Returns:
+            dict[str, Any]: Pause statistics from :meth:`get_stats`.
+        """
         if self._active and self._callback_installed:
             try:
                 gc.callbacks.remove(self._callback)
@@ -134,11 +143,14 @@ class GCController:
             # Final collection after persistence queues drain.
             gc.collect()
         self._active = False
-        durations = [event["duration_ns"] for event in self.events]
         return self.get_stats()
 
     def get_stats(self) -> Dict[str, Any]:
-        r"""Return pause counts, durations, and recorded events."""
+        r"""Return pause counts, durations, and recorded events.
+
+        Returns:
+            dict[str, Any]: Counts, durations in ``ns`` and ``ms``, and events.
+        """
         durations = [event["duration_ns"] for event in self.events]
         return {
             "mode": self.mode,
@@ -154,7 +166,14 @@ class GCController:
         }
 
     def write_events_csv(self, path: str | Path) -> bool:
-        r"""Write recorded GC pause events to CSV; return ``True`` on success."""
+        r"""Write recorded GC pause events to CSV.
+
+        Args:
+            path (str | pathlib.Path): Output CSV file path.
+
+        Returns:
+            bool: ``True`` on success, otherwise ``False``.
+        """
         if not self.log_events:
             return False
         path = Path(path)

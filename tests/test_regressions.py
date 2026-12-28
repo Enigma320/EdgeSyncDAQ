@@ -46,11 +46,19 @@ def test_lower_envelope_accepts_negative_clock_step():
     for i in range(10):
         avg.update(base + i * 100, t_cam=base + i * 10_000_000)
 
-    # A downward clock step is a negative residual: accept it at once.
-    assert avg.update(
-        base + 900 - 5_000_000, t_cam=base + 100_000_000
-    ) is True
+    # A large downward step is gated symmetrically. A persistent stable
+    # downward level re-anchors after the rejection cluster completes.
+    for i in range(9):
+        assert avg.update(
+            base + 900 - 5_000_000 + i * 100,
+            t_cam=base + (100 + i * 10) * 1_000_000,
+        ) is False
     assert avg.reanchor_count == 0
+    assert avg.update(
+        base + 900 - 5_000_000 + 900,
+        t_cam=base + 190_000_000,
+    ) is True
+    assert avg.reanchor_count == 1
 
 
 def test_lower_envelope_unstable_jitter_does_not_reanchor():

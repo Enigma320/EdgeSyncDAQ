@@ -730,7 +730,7 @@ with tab1:
                 value=int(cfg_default["target_bmp_rate"]), step=1
             )
 
-        g1, g2 = st.columns(2)
+        g1, g2, g3, g4 = st.columns(4)
         with g1:
             gps_rate_options = [1, 2, 5, 10]
             gps_rate_default = int(
@@ -750,6 +750,29 @@ with tab1:
         with g2:
             ensure_gps = st.checkbox(
                 "Wait for GPS Lock", value=bool(cfg_default["ensure_gps_lock"])
+            )
+        with g3:
+            gps_protocol_options = ["nmea", "ubx"]
+            gps_protocol_default = str(
+                cfg_default.get("gps_protocol", "nmea")
+            ).lower()
+            if gps_protocol_default not in gps_protocol_options:
+                gps_protocol_default = "nmea"
+            gps_protocol = st.selectbox(
+                "GPS Protocol",
+                options=gps_protocol_options,
+                index=gps_protocol_options.index(gps_protocol_default),
+                help="UBX enables higher receiver rates and binary fixes.",
+            )
+        with g4:
+            gps_baudrate_options = [9600, 38400, 115200]
+            gps_baudrate_default = int(cfg_default.get("gps_baudrate", 9600))
+            if gps_baudrate_default not in gps_baudrate_options:
+                gps_baudrate_default = 9600
+            gps_baudrate = st.selectbox(
+                "GPS Baud Rate",
+                options=gps_baudrate_options,
+                index=gps_baudrate_options.index(gps_baudrate_default),
             )
 
     # Timestamp synchronization
@@ -998,8 +1021,8 @@ with tab1:
                 'enable_software_auto_exposure': (
                     enable_software_auto_exposure
                 ),
-                'gps_protocol': cfg_default.get('gps_protocol', 'nmea'),
-                'gps_baudrate': cfg_default.get('gps_baudrate', 9600),
+                'gps_protocol': gps_protocol,
+                'gps_baudrate': gps_baudrate,
                 'frame_storage': cfg_default.get('frame_storage', 'directory'),
                 'gc_mode': cfg_default.get('gc_mode', 'default'),
                 'frame_worker_backend': cfg_default.get('frame_worker_backend', 'thread'),
@@ -1018,6 +1041,7 @@ with tab1:
                 'frame_queue_maxsize': frame_queue_maxsize,
                 'frame_writer_batch_size': frame_writer_batch_size,
                 'background_save_mode': background_save_mode,
+                'enable_frame_queue': background_save_mode == 'enabled',
 
                 # Persistence
                 'sensor_write_buffer_size': sensor_buffer_size,
@@ -1075,7 +1099,8 @@ with tab1:
                 'lwir_camera_index': cfg_default.get(
                     'lwir_camera_index', 0
                 ),
-                'gps_baudrate': cfg_default.get('gps_baudrate', 9600),
+                'gps_protocol': gps_protocol,
+                'gps_baudrate': gps_baudrate,
             }
             with st.spinner("Probing sensors and cameras sequentially..."):
                 report = run_connectivity_checks(

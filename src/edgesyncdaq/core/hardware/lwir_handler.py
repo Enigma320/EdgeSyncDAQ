@@ -62,7 +62,8 @@ class LwirCameraHandler:
     # The camera timestamp needs the offset filter to reach the session clock.
     timestamps_pre_synced = False
 
-    def __init__(self, max_fps_limit=None, offset_avg_size=200, calibration_frames=10, use_outlier_rejection=True, camera_index=0, use_lower_envelope=False):
+    def __init__(self, max_fps_limit=None, offset_avg_size=200, calibration_frames=10, use_outlier_rejection=True,         camera_index=0, use_lower_envelope=False):
+        r"""Initialize LWIR settings (see class docstring for parameters)."""
         if (
             isinstance(offset_avg_size, bool)
             or not isinstance(offset_avg_size, int)

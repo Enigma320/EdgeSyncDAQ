@@ -120,7 +120,11 @@ class DeviceCheckResult:
     metrics: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
-        """Serialize this result into a JSON-compatible dictionary."""
+        r"""Serialize this result into a JSON-compatible dictionary.
+
+        Returns:
+            dict[str, Any]: Check fields with rounded ``elapsed_ms`` and text status.
+        """
         data = asdict(self)
         data["status"] = self.status.value
         data["elapsed_ms"] = round(self.elapsed_ms, 2)
@@ -143,23 +147,39 @@ class ConnectivityReport:
 
     @property
     def has_failures(self) -> bool:
-        """Return ``True`` if any checked device reported ``FAIL``."""
+        r"""Return ``True`` if any checked device reported ``FAIL``.
+
+        Returns:
+            bool: ``True`` on any failure or when the daemon is busy.
+        """
         return self.daemon_busy or any(
             item.status == CheckStatus.FAIL for item in self.results
         )
 
     @property
     def has_warnings(self) -> bool:
-        """Return ``True`` if any checked device reported ``WARN``."""
+        r"""Return ``True`` if any checked device reported ``WARN``.
+
+        Returns:
+            bool: ``True`` when at least one warning exists.
+        """
         return any(item.status == CheckStatus.WARN for item in self.results)
 
     @property
     def all_passed(self) -> bool:
-        """Return ``True`` when no device failed and the daemon was idle."""
+        r"""Return ``True`` when no device failed and the daemon was idle.
+
+        Returns:
+            bool: ``True`` when there are no failures.
+        """
         return not self.has_failures
 
     def to_dict(self) -> Dict[str, Any]:
-        """Serialize the full report into a JSON-compatible dictionary."""
+        r"""Serialize the full report into a JSON-compatible dictionary.
+
+        Returns:
+            dict[str, Any]: Summary flags, counts, and serialized results.
+        """
         counts = {status.value: 0 for status in CheckStatus}
         for item in self.results:
             counts[item.status.value] += 1
@@ -172,7 +192,14 @@ class ConnectivityReport:
         }
 
     def to_json(self, indent: int = 2) -> str:
-        """Serialize the full report as a formatted JSON string."""
+        r"""Serialize the full report as a formatted JSON string.
+
+        Args:
+            indent (int, optional): JSON indentation width. Default: ``2``.
+
+        Returns:
+            str: JSON text for :meth:`to_dict`.
+        """
         return json.dumps(self.to_dict(), indent=indent)
 
 
@@ -1115,6 +1142,7 @@ def check_gps(config: Optional[Dict[str, Any]] = None) -> DeviceCheckResult:
     port = str(cfg.get("gps_port", "/dev/ttyAMA0"))
     baudrate = int(cfg.get("gps_baudrate", 9600))
     timeout_s = float(cfg.get("gps_timeout_s", 3.0))
+    gps_protocol = str(cfg.get("gps_protocol", "nmea")).lower()
 
     def _probe() -> Tuple[CheckStatus, str, Dict[str, Any]]:
         if not Path(port).exists():
@@ -1136,6 +1164,49 @@ def check_gps(config: Optional[Dict[str, Any]] = None) -> DeviceCheckResult:
             import pynmea2  # type: ignore
         except ImportError:
             pynmea2 = None
+
+        if gps_protocol == "ubx":
+            ser = None
+            try:
+                ser = serial.Serial(port=port, baudrate=baudrate, timeout=0.5)
+                deadline = time.monotonic() + timeout_s
+                data = b""
+                while time.monotonic() < deadline:
+                    chunk = ser.read(64)
+                    if chunk:
+                        data += chunk
+                        if b"\xb5\x62" in data:
+                            break
+                metrics = {
+                    "port": port,
+                    "baudrate": baudrate,
+                    "protocol": "ubx",
+                    "ubx_frames": int(data.count(b"\xb5\x62")),
+                }
+                if b"\xb5\x62" in data:
+                    return (
+                        CheckStatus.PASS,
+                        f"GPS OK on {port}@{baudrate}: UBX frames detected",
+                        metrics,
+                    )
+                return (
+                    CheckStatus.FAIL,
+                    f"No UBX sync frames on {port}@{baudrate} within "
+                    f"{timeout_s:.1f}s.",
+                    metrics,
+                )
+            except Exception as exc:
+                return (
+                    CheckStatus.FAIL,
+                    f"Could not read UBX stream on {port}: {exc}",
+                    {"port": port, "baudrate": baudrate},
+                )
+            finally:
+                if ser is not None:
+                    try:
+                        ser.close()
+                    except Exception:
+                        pass
 
         ser = None
         try:
@@ -1203,9 +1274,9 @@ def check_gps(config: Optional[Dict[str, Any]] = None) -> DeviceCheckResult:
             if valid_sentences == 0:
                 # The receiver may be in UBX binary mode from a prior session.
                 # Probe common baud rates for the UBX sync word (0xB5 0x62).
-                for try_baud in (115200, 38400, 9600):
-                    if try_baud == baudrate:
-                        continue
+                for try_baud in dict.fromkeys(
+                    (baudrate, 115200, 38400, 9600)
+                ):
                     ser2 = None
                     try:
                         ser2 = serial.Serial(

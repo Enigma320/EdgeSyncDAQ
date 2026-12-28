@@ -30,8 +30,8 @@ from collections import deque
 
 import cv2
 import matplotlib.pyplot as plt
-from matplotlib.widgets import Button
 import numpy as np
+from matplotlib.widgets import Button
 
 from edgesyncdaq.utils.common import read_last_line_from
 

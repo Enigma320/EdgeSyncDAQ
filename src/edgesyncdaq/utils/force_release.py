@@ -122,7 +122,7 @@ def force_release_camera():
         )
 
     # Clean shared memory used by the recorder
-    shm_paths = glob.glob("/dev/shm/img_shm_*")
+    shm_paths = glob.glob("/dev/shm/img_shm_*") + glob.glob("/dev/shm/esdq_*")
     if shm_paths:
         subprocess.run(["sudo", "rm", "-rf", *shm_paths], check=False)
 

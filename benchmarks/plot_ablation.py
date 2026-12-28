@@ -188,7 +188,7 @@ def main():
     )
     print(f'Reading {len(df)} eligible runs from {infile}')
     summary_parts = []
-    for key, title, unit, direction in METRICS:
+    for key, title, unit, _direction in METRICS:
         if key not in df or df[key].notna().sum() == 0:
             print(f'Skipping {key}: metric unavailable')
             continue

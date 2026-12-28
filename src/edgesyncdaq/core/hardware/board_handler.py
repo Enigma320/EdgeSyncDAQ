@@ -47,6 +47,7 @@ class BoardHandler:
         >>> board.close()
     """
     def __init__(self):
+        r"""Initialize psutil baselines and vcgencmd discovery state."""
         if psutil is None:
             raise ImportError("psutil is required for board telemetry")
         # Initialize psutil baselines. The first call always returns 0.0.

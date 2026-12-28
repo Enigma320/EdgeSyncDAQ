@@ -323,6 +323,11 @@ class DataCollector:
             *,
             config=None,
             ):
+        r"""Initialize the collector with validated settings.
+
+        See the class docstring for parameter names, defaults, ranges, and
+        units. No hardware is opened until :meth:`open` or :meth:`start`.
+        """
         if config is not None:
             from .config import CollectorConfig
             if isinstance(config, dict):
@@ -651,7 +656,7 @@ class DataCollector:
                     "sensor_write_buffer_size exceeds half of "
                     "sensor_queue_maxsize"
                 )
-                warnings.warn(msg, UserWarning)
+                warnings.warn(msg, UserWarning, stacklevel=2)
                 logger.warning(msg)
         if (
             isinstance(sensor_queue_maxsize, bool)
@@ -1234,13 +1239,21 @@ class DataCollector:
             )
             try:
                 self._join_threads()
+                alive_threads = set(getattr(self, '_alive_threads', set()))
                 if getattr(self, 'writer', None) is not None:
-                    try:
-                        self.writer.close()
-                    except Exception:
-                        logger.exception(
-                            "Error closing writer stores"
+                    if alive_threads:
+                        logger.error(
+                            "Threads still alive after join (%s); skipping "
+                            "writer close",
+                            sorted(str(name) for name in alive_threads),
                         )
+                    else:
+                        try:
+                            self.writer.close()
+                        except Exception:
+                            logger.exception(
+                                "Error closing writer stores"
+                            )
                 gc_stats = None
                 if getattr(self, 'gc_controller', None) is not None:
                     try:
@@ -1266,6 +1279,8 @@ class DataCollector:
                         imu_clock = {}
                     with self.diag.lock:
                         self.diag.data['imu_clock'] = imu_clock
+                # Capture handler info while hardware handles are still open.
+                hardware_manifest = self._hardware_manifest()
                 self.close_hardware()
 
                 elapsed_time = (
@@ -1326,7 +1341,7 @@ class DataCollector:
                 snapshot["data_dir"] = self.data_dir
                 summary["manifest"] = build_session_manifest(
                     config=snapshot,
-                    hardware=self._hardware_manifest(),
+                    hardware=hardware_manifest,
                     preflight=self.preflight_result,
                     summary=summary,
                     data_dir=self.data_dir,
@@ -2175,6 +2190,7 @@ class DataCollector:
         applied when ``pin_threads`` is ``True``.
         """
         def make_thread(name, target, args=()):
+            r"""Create one named daemon thread for a pipeline worker."""
             return threading.Thread(
                 target=self._thread_entry,
                 args=(name, target, *args),

@@ -616,6 +616,7 @@ class DiagnosticsManager:
         rows = []
 
         def add(category, source, count, detail):
+            r"""Append one non-zero error-table row."""
             try:
                 value = int(count or 0)
             except (TypeError, ValueError):

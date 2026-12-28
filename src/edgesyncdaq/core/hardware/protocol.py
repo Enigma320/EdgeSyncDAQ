@@ -12,7 +12,11 @@ class HardwareHandler(Protocol):
     """
 
     def close(self) -> None:
-        r"""Release the hardware handle; calls must be safe to repeat."""
+        r"""Release the hardware handle; calls must be safe to repeat.
+
+        Returns:
+            None: This method returns no value.
+        """
         ...
 
     def __enter__(self) -> "HardwareHandler":

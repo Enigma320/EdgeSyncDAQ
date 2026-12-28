@@ -194,7 +194,7 @@ def test_gc_controller_tuned_and_freeze_modes(tmp_path):
     frozen = GCController("freeze_disable", (700, 10, 10), True)
     frozen.start()
     assert not gc.isenabled()
-    stats2 = frozen.finish()
+    _stats2 = frozen.finish()
     assert gc.isenabled()
     events_path = tmp_path / "gc_events.csv"
     assert frozen.write_events_csv(events_path)

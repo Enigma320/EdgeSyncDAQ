@@ -45,6 +45,7 @@ class StateManager:
         True
     """
     def __init__(self, state_dir=None):
+        r"""Initialize state, PID, config, history, and command paths."""
         self.state_dir = Path(
             _DEFAULT_STATE_DIR if state_dir is None else state_dir
         )

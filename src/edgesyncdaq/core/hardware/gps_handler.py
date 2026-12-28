@@ -81,6 +81,7 @@ class GPSHandler:
                  gps_protocol="nmea", gps_rate_hz=1,
                  gps_gnss_profile="default",
                  gps_dynamic_model="portable"):
+        r"""Initialize GPS settings (see class docstring for parameters)."""
         self.port = port
         self.baudrate = int(baudrate)
         self.timeout = timeout
@@ -199,7 +200,7 @@ class GPSHandler:
             # Count corrupted frames when a full-looking frame is rejected.
             frames.extend(parsed)
             if parsed:
-                for msg_class, msg_id, payload, _, _ in parsed:
+                for msg_class, _msg_id, _payload, _, _ in parsed:
                     if msg_class == ubx.CLASS_ACK:
                         continue
                 # Return on the first batch that has an ACK or poll reply.
@@ -226,7 +227,7 @@ class GPSHandler:
         return False
 
     def _configure_ubx(self, msg_class, msg_id, payload, retries=3):
-        for attempt in range(max(1, int(retries))):
+        for _attempt in range(max(1, int(retries))):
             try:
                 self._write_ubx_frame(msg_class, msg_id, payload)
             except Exception as exc:
@@ -289,15 +290,21 @@ class GPSHandler:
         target_baud = int(self.baudrate) if self.baudrate in (
             9600, 38400, 115200
         ) else int(self.baudrate)
-        # Switch UART1 port settings first. ACK arrives at the old baud.
+        # CFG-PRT switches the UART immediately, so send it once and reopen
+        # at the target baud instead of waiting for an ACK at the old rate.
         self._open_serial(found)
         self._rx_buffer = b""
-        self._configure_ubx(
-            ubx.CLASS_CFG,
-            ubx.CFG_PRT,
-            ubx.cfg_prt_payload(target_baud, 0x03, 0x01),
-        )
-        # Reopen at the target baud and verify communication.
+        try:
+            self._write_ubx_frame(
+                ubx.CLASS_CFG,
+                ubx.CFG_PRT,
+                ubx.cfg_prt_payload(target_baud, 0x03, 0x01),
+            )
+        except Exception as exc:
+            logger.warning("[GPSHandler] CFG-PRT write failed: %s", exc)
+        time.sleep(0.075)
+        self._open_serial(target_baud)
+        self._rx_buffer = b""
         if not self._probe_ubx(target_baud):
             logger.warning(
                 "[GPSHandler] UBX probe failed at %s baud after CFG-PRT",
@@ -363,12 +370,24 @@ class GPSHandler:
         if found is not None:
             self._open_serial(found)
             self._rx_buffer = b""
-            self._configure_ubx(
-                ubx.CLASS_CFG, ubx.CFG_PRT,
-                ubx.cfg_prt_payload(target_baud, 0x03, 0x02),
-            )
-            # CFG-PRT switches the receiver to target_baud. Reopen the host
-            # port at that rate before sending the remaining commands.
+            try:
+                self._write_ubx_frame(
+                    ubx.CLASS_CFG, ubx.CFG_PRT,
+                    ubx.cfg_prt_payload(target_baud, 0x03, 0x02),
+                )
+            except Exception as exc:
+                logger.warning("[GPSHandler] CFG-PRT write failed: %s", exc)
+            # CFG-PRT switches the receiver immediately. Reopen the host
+            # port at that rate and confirm communication.
+            time.sleep(0.075)
+            self._open_serial(target_baud)
+            self._rx_buffer = b""
+            if not self._probe_ubx(target_baud):
+                logger.warning(
+                    "[GPSHandler] UBX probe failed at %s baud after "
+                    "CFG-PRT",
+                    target_baud,
+                )
             self._open_serial(target_baud)
             self._rx_buffer = b""
             self._configure_ubx(

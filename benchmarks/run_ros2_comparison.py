@@ -205,6 +205,12 @@ def analyze_session(session: Optional[Path]) -> Dict[str, Any]:
         if mean_gap > 0:
             result["imu_mean_hz"] = 1e9 / mean_gap
 
+    # Published counts from the session summary stay visible beside the
+    # actual bag-written counts below.
+    result["published_imu_count"] = result.get("imu_count")
+    result["published_basler_frames"] = result.get("basler_frames")
+    result["published_lwir_frames"] = result.get("lwir_frames")
+
     # Parse rosbag2 storage when present (ROS 2 sessions).
     rclpy_available = False
     if bag_dir is not None:
@@ -215,7 +221,6 @@ def analyze_session(session: Optional[Path]) -> Dict[str, Any]:
             from std_msgs.msg import Float64MultiArray, UInt8MultiArray  # type: ignore  # noqa: F401
             rclpy_available = True
         except Exception:
-            rclpy = None
             rclpy_available = False
         if bag_dir is not None and rclpy_available:
             reader = None
@@ -249,9 +254,10 @@ def analyze_session(session: Optional[Path]) -> Dict[str, Any]:
                             imu_ts.append(int(timestamp))
                 except Exception:
                     pass
-            result.setdefault("imu_count", counts.get("/imu"))
-            result.setdefault("basler_frames", counts.get("/camera/frame_m"))
-            result.setdefault("lwir_frames", counts.get("/camera/frame_t"))
+            if reader is not None:
+                result["imu_count"] = counts.get("/imu")
+                result["basler_frames"] = counts.get("/camera/frame_m")
+                result["lwir_frames"] = counts.get("/camera/frame_t")
             # Prefer captured-vs-written counts from the ROS 2 bridge summary.
             summary_path = None
             if bag_dir is not None:
@@ -275,17 +281,14 @@ def analyze_session(session: Optional[Path]) -> Dict[str, Any]:
                         and isinstance(ros_summary.get("sensors"), dict)
                         else {}
                     )
-                    result.setdefault(
-                        "basler_frames",
-                        frames.get("basler_written", result.get("basler_frames")),
+                    result["published_basler_frames"] = frames.get(
+                        "basler_written", result.get("basler_frames")
                     )
-                    result.setdefault(
-                        "lwir_frames",
-                        frames.get("thermal_written", result.get("lwir_frames")),
+                    result["published_lwir_frames"] = frames.get(
+                        "thermal_written", result.get("lwir_frames")
                     )
-                    result.setdefault(
-                        "imu_count",
-                        ros_sensors.get("imu_count", result.get("imu_count")),
+                    result["published_imu_count"] = ros_sensors.get(
+                        "imu_count", result.get("imu_count")
                     )
                     ros_camera_drops = int(frames.get("dropped", 0) or 0)
                 except Exception:
@@ -347,8 +350,9 @@ def run_condition(
     config = base_config(target_fps, duration, config_storage)
     config_path = run_dir / "config.json"
     config_path.write_text(json.dumps(config, indent=2), encoding="utf-8")
-    telemetry_path = run_dir / "telemetry.csv"
-    ready_file = run_dir / "telemetry.ready"
+    monitor_dir = Path("/tmp") if Path("/tmp").is_dir() else run_dir
+    telemetry_path = monitor_dir / f"{run_dir.name}_telemetry.csv"
+    ready_file = monitor_dir / f"{run_dir.name}_telemetry.ready"
     monitor = subprocess.Popen(
         [
             python_exe, str(HERE / "telemetry_monitor.py"),
@@ -459,7 +463,7 @@ def run_condition(
         payload = row.get("payload_bytes") or 0
         if payload > 0:
             row["write_amplification"] = sectors * 512.0 / payload
-            elapsed = max(1e-6, duration)
+            elapsed = max(1e-6, float(row.get("duration_s") or duration))
             row["sector_write_mib_s"] = sectors * 512.0 / (1024 ** 2) / elapsed
         # Persist stdout for debugging.
         (run_dir / "session.log").write_text(

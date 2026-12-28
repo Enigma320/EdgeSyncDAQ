@@ -255,7 +255,7 @@ def verify_session(session_dir, tolerance_ms: float = 2000.0) -> Dict[str, Any]:
         (session / f"lwir_frames{suffix}").is_file()
         for suffix in (".bin", ".tar", ".mcap")
     )
-    for cam_id, folder, key in ((0, "frame_m", "frame_m"), (1, "frame_t", "frame_t")):
+    for cam_id, folder, _key in ((0, "frame_m", "frame_m"), (1, "frame_t", "frame_t")):
         files = _frame_files(session, folder)
         counts[f"{folder}_files"] = len(files)
         rows_for_cam = len(camera_ts_by_id.get(cam_id, []))
@@ -928,7 +928,7 @@ def generate_diagnostic_figures(
         body.append(
             f'<line x1="70" y1="{y}" x2="760" y2="{y}" stroke="#999" stroke-width="1"/>'
         )
-        for frac, ts in events[:500]:
+        for frac, _ts in events[:500]:
             x = 70 + frac * (760 - 70)
             body.append(
                 f'<line x1="{x:.1f}" y1="{y-18}" x2="{x:.1f}" y2="{y+18}" stroke="#d62728" stroke-width="1.2"/>'
@@ -991,7 +991,7 @@ def generate_diagnostic_figures(
             fig.tight_layout()
             fig.savefig(out / "04_throttle_cpu_timeline.png")
             plt.close(fig)
-        for name in figures:
+        for name in list(figures):
             png = out / (Path(figures[name]).stem + ".png")
             if png.exists():
                 figures[name + "_png"] = str(png)
