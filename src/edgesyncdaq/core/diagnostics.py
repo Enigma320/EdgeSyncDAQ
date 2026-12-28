@@ -107,6 +107,7 @@ class DiagnosticsManager:
             'imu_overflow_samples': 0,
             'imu_partial_drain_bursts': 0,
             'imu_partial_drain_samples': 0,
+            'imu_fifo_clamp_count': 0,
             'dry_run_frame_m_bytes': 0,
             'dry_run_frame_t_bytes': 0,
             'background_save_mode': 'enabled',
@@ -311,11 +312,14 @@ class DiagnosticsManager:
         r"""Clear all counters, histories, errors, and run statistics."""
         with self.lock:
             for k in self.data.keys():
-                if isinstance(self.data[k], deque): self.data[k].clear()
-                elif isinstance(self.data[k], int): self.data[k] = 0
-                elif isinstance(self.data[k], float): self.data[k] = 0.0
-                elif isinstance(self.data[k], list): self.data[k] = []
-                elif isinstance(self.data[k], dict): self.data[k] = {}
+                value = self.data[k]
+                if isinstance(value, deque): value.clear()
+                elif isinstance(value, bool): self.data[k] = False
+                elif isinstance(value, int): self.data[k] = 0
+                elif isinstance(value, float): self.data[k] = 0.0
+                elif isinstance(value, list): self.data[k] = []
+                elif isinstance(value, dict): self.data[k] = {}
+            self.data['background_save_mode'] = 'enabled'
             self.data['start_timestamp'] = None
             self.data['start_board_temperature_c'] = None
             self._temp_first = None
@@ -536,6 +540,8 @@ class DiagnosticsManager:
                     self.data.get('imu_partial_drain_bursts', 0),
                 "imu_partial_drain_samples":
                     self.data.get('imu_partial_drain_samples', 0),
+                "imu_fifo_clamp_count":
+                    self.data.get('imu_fifo_clamp_count', 0),
                 "imu_count": self.data.get('imu_count', 0),
                 "mag_count": self.data.get('mag_count', 0),
                 "bmp_count": self.data.get('bmp_count', 0),
@@ -568,6 +574,8 @@ class DiagnosticsManager:
                     self.data.get('imu_partial_drain_bursts', 0),
                 "imu_partial_drain_samples":
                     self.data.get('imu_partial_drain_samples', 0),
+                "imu_fifo_clamp_count":
+                    self.data.get('imu_fifo_clamp_count', 0),
                 "basler_write_failures":
                     self.data.get('frame_m_write_failures', 0),
                 "thermal_write_failures":

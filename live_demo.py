@@ -420,6 +420,8 @@ class FrameStream:
         self.last_file = None
         self.count = 0
         self.window = None
+        self._dataset = None
+        self._dataset_checked = False
 
     def reset(self):
         """Show the newest frame again."""
@@ -495,11 +497,48 @@ class FrameStream:
             return None
         return latest
 
+    def _container_dataset(self):
+        """Return a SessionDataset for blob/tar/mcap sessions, or None."""
+        if self._dataset_checked:
+            return self._dataset
+        self._dataset_checked = True
+        try:
+            from edgesyncdaq.dataset import SessionDataset
+
+            dataset = SessionDataset(os.path.dirname(self.folder))
+            if getattr(dataset, "storage", "directory") != "directory":
+                self._dataset = dataset
+        except Exception:
+            self._dataset = None
+        return self._dataset
+
+    def _latest_from_dataset(self, dataset):
+        """Return ``(image, filename)`` for the newest frame in a container."""
+        rows = dataset.frames(self.camera_id)
+        if not rows:
+            return None
+        row = rows[-1]
+        latest = str(row.get("ts_ns"))
+        if latest == self.last_file:
+            return None
+        image = dataset.frame_image(self.camera_id, row)
+        if image is None:
+            return None
+        image = prepare_display(image, thermal=self.thermal)
+        self.last_file = latest
+        self.count += 1
+        return image, latest
+
     def latest(self):
         """Return ``(image, filename)`` for a new frame, or ``None``."""
+        dataset = self._container_dataset()
+        if dataset is not None:
+            return self._latest_from_dataset(dataset)
         csv_path = os.path.join(os.path.dirname(self.folder), "camera.csv")
         if os.path.exists(csv_path):
             latest = self._latest_from_camera_csv()
+            if latest is None:
+                latest = self._latest_from_scandir()
         else:
             latest = self._latest_from_scandir()
         if latest is None or latest == self.last_file:

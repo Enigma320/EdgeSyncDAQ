@@ -16,6 +16,11 @@ from pathlib import Path
 
 try:
     import fcntl
+    # A partial fcntl shim can exist on Windows without the lock constants.
+    if not all(
+        hasattr(fcntl, name) for name in ("flock", "LOCK_EX", "LOCK_UN")
+    ):
+        fcntl = None
 except ImportError:  # Windows development hosts
     fcntl = None
 

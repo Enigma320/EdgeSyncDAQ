@@ -295,17 +295,41 @@ class SensorTable:
         return out
 
     def to_columns(self) -> Dict[str, np.ndarray]:
-        r"""Return all rows as a column dict sorted by timestamp."""
+        r"""Return all rows as a column dict sorted by timestamp.
+
+        Note:
+            Empty numeric cells keep a placeholder value in the returned
+            array (``0`` for integers and ``NaN`` for floats). Use
+            :meth:`validity_masks` to find them.
+        """
         out = {"ts_ns": self.ts_ns}
         for field in self.fields:
             if field == "ts_ns":
                 continue
             values = self._sorted_values(field)
             out[field] = values if values is not None else np.array(
-                [self._sorted_row(i).get(field) for i in range(len(self))],
+                [self._sorted_row(i).get(field) for i in range(len(self._row_indices))],
                 dtype=object,
             )
         return out
+
+    def validity_masks(self) -> Dict[str, np.ndarray]:
+        r"""Return validity masks for numeric columns with empty cells.
+
+        Returns:
+            dict[str, numpy.ndarray]: Map from field name to a sorted boolean
+            array where ``False`` marks an empty cell. Fields without empty
+            cells and non-numeric fields are omitted.
+        """
+        masks: Dict[str, np.ndarray] = {}
+        for field in self._numeric_fields:
+            mask = self._numeric_masks.get(field)
+            if mask is None:
+                continue
+            sorted_mask = mask[self._row_indices]
+            if not bool(np.all(sorted_mask)):
+                masks[field] = sorted_mask
+        return masks
 
     def to_rows(self) -> List[Dict[str, Any]]:
         r"""Return all rows as type-converted dicts sorted by ``ts_ns``.
@@ -591,7 +615,10 @@ class _McapWriter:
         r"""Add a JSON channel and return its numeric channel id."""
         channel_id = self._next_channel
         self._next_channel += 1
-        schema_data = json.dumps({"type": "object", "properties": fields}).encode("utf-8")
+        schema_data = json.dumps({
+            "type": "object",
+            "properties": {field: {} for field in fields},
+        }).encode("utf-8")
         schema_id = channel_id
         schema_payload = (
             schema_id.to_bytes(2, "little")
@@ -753,6 +780,7 @@ def export_hdf5(
         sensors_group = handle.create_group("sensors")
         for name, table in dataset.tables.items():
             group = sensors_group.create_group(name)
+            masks = table.validity_masks()
             for field, values in table.to_columns().items():
                 if values.dtype == object:
                     dt = h5py.string_dtype(encoding="utf-8")
@@ -760,6 +788,11 @@ def export_hdf5(
                     group.create_dataset(field, data=strings, dtype=dt)
                 else:
                     group.create_dataset(field, data=values)
+                    mask = masks.get(field)
+                    if mask is not None:
+                        group.create_dataset(
+                            f"{field}__valid", data=mask
+                        )
             group.attrs["rows"] = len(table)
         if include_frames:
             frames_group = handle.create_group("frames")
@@ -829,6 +862,7 @@ def export_parquet(
     outputs: Dict[str, Path] = {}
     for name, table in dataset.tables.items():
         columns = table.to_columns()
+        masks = table.validity_masks()
         arrays = []
         names = []
         for field, values in columns.items():
@@ -836,7 +870,11 @@ def export_parquet(
             if values.dtype == object:
                 arrays.append(pa.array([None if v is None else str(v) for v in values]))
             else:
-                arrays.append(pa.array(values))
+                mask = masks.get(field)
+                if mask is not None:
+                    arrays.append(pa.array(values, mask=~mask))
+                else:
+                    arrays.append(pa.array(values))
         pq.write_table(pa.table(dict(zip(names, arrays))), output_dir / f"{name}.parquet")
         outputs[name] = output_dir / f"{name}.parquet"
     if include_frames:
@@ -847,6 +885,8 @@ def export_parquet(
             payloads = []
             payload_ts = []
             for row in rows:
+                if row.get("ts_ns") is None:
+                    continue
                 payload = dataset.frame_bytes(cam_id, row)
                 if payload is not None:
                     payloads.append(payload)

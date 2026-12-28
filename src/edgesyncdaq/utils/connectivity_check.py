@@ -1167,16 +1167,46 @@ def check_gps(config: Optional[Dict[str, Any]] = None) -> DeviceCheckResult:
 
         if gps_protocol == "ubx":
             ser = None
-            try:
-                ser = serial.Serial(port=port, baudrate=baudrate, timeout=0.5)
+
+            def _count_valid_nmea(raw: bytes) -> int:
+                count = 0
+                for line in raw.replace(b"\r", b"\n").split(b"\n"):
+                    text = line.decode("ascii", errors="ignore").strip()
+                    if not text.startswith("$") or "*" not in text:
+                        continue
+                    if pynmea2 is not None:
+                        try:
+                            pynmea2.parse(text)
+                        except Exception:
+                            continue
+                    count += 1
+                return count
+
+            def _read_window(probe_baud: int) -> bytes:
+                nonlocal ser
+                if ser is not None:
+                    try:
+                        ser.close()
+                    except Exception:
+                        pass
+                ser = serial.Serial(
+                    port=port, baudrate=probe_baud, timeout=0.5
+                )
                 deadline = time.monotonic() + timeout_s
                 data = b""
                 while time.monotonic() < deadline:
                     chunk = ser.read(64)
-                    if chunk:
-                        data += chunk
-                        if b"\xb5\x62" in data:
-                            break
+                    if not chunk:
+                        continue
+                    data += chunk
+                    if b"\xb5\x62" in data:
+                        break
+                    if b"$" in data and b"*" in data and b"\n" in data:
+                        break
+                return data
+
+            try:
+                data = _read_window(baudrate)
                 metrics = {
                     "port": port,
                     "baudrate": baudrate,
@@ -1189,6 +1219,48 @@ def check_gps(config: Optional[Dict[str, Any]] = None) -> DeviceCheckResult:
                         f"GPS OK on {port}@{baudrate}: UBX frames detected",
                         metrics,
                     )
+                nmea_count = _count_valid_nmea(data)
+                if nmea_count:
+                    metrics["valid_sentences"] = nmea_count
+                    return (
+                        CheckStatus.WARN,
+                        f"GPS on {port}@{baudrate} streams NMEA, not UBX; "
+                        "the UBX handler will configure it.",
+                        metrics,
+                    )
+                # RAM-only UBX settings reset on power loss. A cold receiver
+                # boots at 9600 baud with NMEA output, and a prior session
+                # can leave it on another supported rate.
+                for fallback_baud in dict.fromkeys((115200, 38400, 9600)):
+                    if fallback_baud == baudrate:
+                        continue
+                    fallback = _read_window(fallback_baud)
+                    metrics["fallback_baudrate"] = fallback_baud
+                    if b"\xb5\x62" in fallback:
+                        metrics["ubx_frames"] = int(
+                            fallback.count(b"\xb5\x62")
+                        )
+                        return (
+                            CheckStatus.WARN,
+                            f"GPS on {port}@{fallback_baud} uses UBX; the "
+                            "handler will switch it to the configured baud "
+                            "rate.",
+                            metrics,
+                        )
+                    fallback_nmea = _count_valid_nmea(fallback)
+                    if fallback_nmea:
+                        metrics["valid_sentences"] = fallback_nmea
+                        if fallback_baud == 9600:
+                            message = (
+                                f"GPS on {port}@9600 streams NMEA (cold-boot "
+                                "default); the handler will configure it."
+                            )
+                        else:
+                            message = (
+                                f"GPS on {port}@{fallback_baud} streams "
+                                "NMEA; the handler will configure it."
+                            )
+                        return CheckStatus.WARN, message, metrics
                 return (
                     CheckStatus.FAIL,
                     f"No UBX sync frames on {port}@{baudrate} within "

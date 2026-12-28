@@ -201,8 +201,8 @@ class SensorHandler:
         self._fifo_prev_leftover = 0
         self.fifo_partial_drain_bursts = 0
         self.fifo_partial_drain_samples = 0
+        self.fifo_clamp_count = 0
         self.mag_no_data_count = 0
-        self._last_mag_raw = None
         self._fifo_grid_last_ns = None
         self._fifo_phase_ns = 0
         self._fifo_phase_obs = deque(maxlen=self.PHASE_WINDOW)
@@ -502,7 +502,7 @@ class SensorHandler:
                 self.write_reg(self.spi, 0x26, 0x02)          # SLV0_REG ST1
                 self.write_reg(self.spi, 0x27, 0x88)          # SLV0_CTRL en + 8 bytes
                 self.write_reg(self.spi, 0x67, 0x81)          # I2C_MST_DELAY_CTRL shadow+delay
-                dly = max(0, round(self.actual_imu_rate / 100.0) - 1)
+                dly = min(31, max(0, round(self.actual_imu_rate / 100.0) - 1))
                 self.write_reg(self.spi, 0x34, dly)   # I2C_SLV4_CTRL DLY
         except Exception:
             logger.debug("[Sensors] Could not configure autonomous mag polling", exc_info=True)
@@ -798,6 +798,7 @@ class SensorHandler:
             self._fifo_phase_ns = newest_ts_ns - grid_newest_ns
         oldest_ts_ns = newest_ts_ns - (n_samples - 1) * dt_ns
         spacing_ns = dt_ns
+        allow_future = False
         if (
             self._last_sample_ts is not None
             and oldest_ts_ns <= self._last_sample_ts
@@ -819,20 +820,29 @@ class SensorHandler:
                     oldest_ts_ns + (n_samples - 1) * spacing_ns
                 )
                 if newest_ts_ns > ceiling_ns:
-                    # Not enough room for distinct timestamps. Fall back to
-                    # zero spacing and keep every stamp at or below the read
-                    # time; never stamp a sample in the future.
-                    spacing_ns = 0
-                    newest_ts_ns = ceiling_ns
-                    oldest_ts_ns = ceiling_ns
+                    # No room for distinct timestamps in the clock span.
+                    # Step by 1 ns and let newest pass the read time by at
+                    # most n_samples ns; timestamps stay monotonic.
+                    spacing_ns = 1
+                    oldest_ts_ns = floor_ns + 1
+                    newest_ts_ns = oldest_ts_ns + (n_samples - 1)
+                    allow_future = True
+                    self.fifo_clamp_count = (
+                        getattr(self, "fifo_clamp_count", 0) + 1
+                    )
             else:
-                # The clock did not advance. Keep data at the read time and
-                # never move a stamp past it.
-                spacing_ns = 0
-                newest_ts_ns = ceiling_ns
-                oldest_ts_ns = ceiling_ns
-        newest_ts_ns = min(newest_ts_ns, ts_now_ns)
-        oldest_ts_ns = min(oldest_ts_ns, ts_now_ns)
+                # The clock did not advance. Step by 1 ns from the last
+                # emitted sample so timestamps stay strictly monotonic.
+                spacing_ns = 1
+                oldest_ts_ns = floor_ns + 1
+                newest_ts_ns = oldest_ts_ns + (n_samples - 1)
+                allow_future = True
+                self.fifo_clamp_count = (
+                    getattr(self, "fifo_clamp_count", 0) + 1
+                )
+        if not allow_future:
+            newest_ts_ns = min(newest_ts_ns, ts_now_ns)
+            oldest_ts_ns = min(oldest_ts_ns, ts_now_ns)
         last_emitted_ts = None
 
         for i, (ax_raw, ay_raw, az_raw, gx_raw, gy_raw, gz_raw) in enumerate(
@@ -844,9 +854,9 @@ class SensorHandler:
             gx = gx_raw / self.gyro_scale
             gy = gy_raw / self.gyro_scale
             gz = gz_raw / self.gyro_scale
-            sample_ts_ns = min(
-                oldest_ts_ns + i * spacing_ns, ts_now_ns
-            )
+            sample_ts_ns = oldest_ts_ns + i * spacing_ns
+            if not allow_future:
+                sample_ts_ns = min(sample_ts_ns, ts_now_ns)
             last_emitted_ts = sample_ts_ns
             # Time from this sample's acquisition to the end of the read
             # (FIFO dwell plus SPI transfer), in seconds.
@@ -1000,15 +1010,6 @@ class SensorHandler:
             if raw[7] & 0x08:
                 logger.warning("[Sensors] Magnetometer overflow; sample discarded")
                 return None
-            # SLV0 latches ST1 and the data bytes until the next internal
-            # AK8963 poll. Reject byte-identical repeats as stale.
-            raw_key = bytes(raw[1:7])
-            if getattr(self, "_last_mag_raw", None) == raw_key:
-                self.mag_no_data_count = (
-                    getattr(self, "mag_no_data_count", 0) + 1
-                )
-                return None
-            self._last_mag_raw = raw_key
             # Apply the FUSE ROM sensitivity adjustment and convert to uT.
             mx = to_int16(raw[2], raw[1]) * self.mag_scale[0] * AK8963_UT_PER_LSB
             my = to_int16(raw[4], raw[3]) * self.mag_scale[1] * AK8963_UT_PER_LSB

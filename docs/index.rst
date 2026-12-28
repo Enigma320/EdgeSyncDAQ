@@ -9,3 +9,4 @@ framework for edge computing on Raspberry Pi 5.
    :caption: Contents:
 
    api
+   measurements

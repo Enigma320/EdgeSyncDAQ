@@ -26,8 +26,11 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 try:
-    from page_cache import wait_for_page_cache_settle
+    from page_cache import sync_disks, wait_for_page_cache_settle
 except Exception:
+    def sync_disks():
+        return None
+
     def wait_for_page_cache_settle(*_args, **_kwargs):
         return True
 
@@ -353,11 +356,13 @@ def run_condition(
     monitor_dir = Path("/tmp") if Path("/tmp").is_dir() else run_dir
     telemetry_path = monitor_dir / f"{run_dir.name}_telemetry.csv"
     ready_file = monitor_dir / f"{run_dir.name}_telemetry.ready"
+    pid_file = monitor_dir / f"{run_dir.name}_worker.pid"
     monitor = subprocess.Popen(
         [
             python_exe, str(HERE / "telemetry_monitor.py"),
             "--output", str(telemetry_path),
             "--ready-file", str(ready_file),
+            "--pid-file", str(pid_file),
         ],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -408,6 +413,10 @@ def run_condition(
                 text=True,
             )
         try:
+            pid_file.write_text(str(proc.pid), encoding="utf-8")
+        except OSError:
+            pass
+        try:
             output, _ = proc.communicate(timeout=duration + 90.0)
         except subprocess.TimeoutExpired:
             proc.terminate()
@@ -429,6 +438,12 @@ def run_condition(
         else:
             row["status"] = "failed"
             row["error"] = f"returncode={proc.returncode}"
+        # Flush dirty pages after the worker exits and before stopping the
+        # telemetry monitor, so the sector delta includes all writes.
+        t_sync = time.monotonic()
+        sync_disks()
+        row["disk_sync_seconds"] = time.monotonic() - t_sync
+        wait_for_page_cache_settle()
     except Exception as exc:
         row["status"] = "failed"
         row["error"] = f"{type(exc).__name__}: {exc}"

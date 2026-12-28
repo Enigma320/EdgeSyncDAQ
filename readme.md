@@ -295,6 +295,11 @@ data/YYYY-MM-DD_HH-MM-SS/
 └── record_summary.json  # Post-processed session metadata, FPS, thermal & clock-delta stats
 ```
 
+`record_summary.json` includes `gps_stats` from `GPSHandler.get_stats()`.
+Both NMEA and UBX modes append `rx_ts_ns - utc_ns` to the latency buffer, so
+`latency_samples`, `latency_median_ns`, `latency_p99_ns`, and
+`latency_jitter_ns` are present in either protocol.
+
 ---
 
 ## Benchmarking & Ablation Studies
@@ -306,7 +311,24 @@ EdgeSyncDAQ supports controlled ablation experiments across acquisition, synchro
 | **Frame Concurrency** | `num_frame_saver_threads >= 2` | `num_frame_saver_threads = 1` or `background_save_mode = "disabled"` | `frame_q` backlog, drop rate (%), write FPS |
 | **Sensor I/O Batching** | `sensor_write_buffer_size = 1000` | `sensor_write_buffer_size = 1` or `enable_sensor_queue = false` | Effective throughput (MiB/s), CPU %, shutdown time |
 | **IMU Hardware FIFO** | `use_imu_FIFO = true` (`read_fifo`) | `use_imu_FIFO = false` (`read_direct`) | Per-sample SPI latency (`imu.csv` `latency_s`), CPU % |
-| **Clock Sync Filtering** | `use_cam*_moving_average = true`, `use_cam*_outlier_rejection = true` | Disabled moving average / outlier rejection | Clock-delta mean & std (`camera.csv`, `record_summary.json`) |
+| **Clock Sync Filtering** | `use_cam*_moving_average = true`, `use_cam*_outlier_rejection = true` | Disabled moving average / outlier rejection | Published-offset jitter (`camera_delta_jitter_ns`, `lwir_delta_jitter_ns`), outlier rate, raw input jitter baseline (`*_input_jitter_ns`) |
+
+The lower-envelope clock filter uses an asymmetric gate. It accepts negative
+residuals down to `max_negative_residual_ns` and gates upward jitter at
+`upper_gate`, so a first-frame delay spike does not reject the normal frames
+that follow. The filter re-anchors only for persistent positive level shifts
+or downward steps beyond `max_negative_residual_ns`.
+
+In the output, `camera_delta_jitter_ns` and `lwir_delta_jitter_ns` measure
+the detrended jitter of the estimator's published offset (`delta - delivery_ns`).
+`camera_delta_outlier_rate` and `lwir_delta_outlier_rate` report the share of
+rows marked `is_outlier=1`. `camera_delta_input_jitter_ns` and
+`lwir_delta_input_jitter_ns` keep the raw `delta` input-channel jitter.
+
+`benchmarks/telemetry_monitor.py` records the worker process tree RSS in
+`rss_used_mb` (from `--pid` or `--pid-file`) and whole-system memory in
+`sys_mem_used_mb` (from `/proc/meminfo`). `docs/measurements.rst` lists all
+ablation columns and telemetry fields.
 
 ### Running the Factorial Ablation Suite
 

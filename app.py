@@ -92,11 +92,24 @@ st.markdown("""
 ###
 st.title("🎥 RPL Recorder Control Center")
 # ============ HELPER FUNCTIONS ============
+def _reset_stale_collector_state():
+    """Reset ``starting``/``running`` state to ``idle`` after a dead daemon."""
+    try:
+        state = st.session_state.state_manager.load_state()
+        if isinstance(state, dict) and state.get("status") in (
+            "starting", "running"
+        ):
+            state["status"] = "idle"
+            st.session_state.state_manager.save_state(state)
+    except Exception:
+        logger.debug("Could not reset stale collector state", exc_info=True)
+
+
 def is_collector_running():
     r"""Return ``True`` when the stored PID is a live collector daemon.
 
     Clears a stale PID and resets stale ``starting``/``running`` state when
-    the PID was reused by another process.
+    the PID was reused or the daemon has crashed.
     """
     try:
         pid = st.session_state.state_manager.load_pid()
@@ -107,23 +120,13 @@ def is_collector_running():
             if not pid_looks_like_daemon(pid):
                 # PID reuse: the stored PID now belongs to another process.
                 st.session_state.state_manager.clear_pid()
-                try:
-                    state = st.session_state.state_manager.load_state()
-                    if isinstance(state, dict) and state.get("status") in (
-                        "starting", "running"
-                    ):
-                        state["status"] = "idle"
-                        st.session_state.state_manager.save_state(state)
-                except Exception:
-                    logger.debug(
-                        "Could not reset stale collector state",
-                        exc_info=True,
-                    )
+                _reset_stale_collector_state()
                 return False
             return True
         except ProcessLookupError:
             # Process doesn't exist
             st.session_state.state_manager.clear_pid()
+            _reset_stale_collector_state()
             return False
         except PermissionError:
             # Process exists but belongs to another user (for example root).
@@ -432,11 +435,14 @@ def get_autostart_status():
         result = subprocess.run(
             _autostart_command("is-enabled"),
             capture_output=True,
-            text=True
+            text=True,
+            timeout=5.0,
         )
 
         return result.stdout.strip() == "enabled"
 
+    except (subprocess.TimeoutExpired, OSError):
+        return False
     except Exception:
         return False
     
@@ -454,7 +460,8 @@ def update_autostart():
         result = subprocess.run(
             _autostart_command(action),
             capture_output=True,
-            text=True
+            text=True,
+            timeout=5.0,
         )
         if result.returncode != 0:
             st.session_state.autostart_message = (
@@ -473,9 +480,9 @@ def update_autostart():
         )
         save_startup_delay()
 
-    except subprocess.CalledProcessError as e:
+    except (subprocess.TimeoutExpired, OSError) as e:
         st.session_state.autostart_message = (
-            f"Failed to update auto-start: {e.stderr}"
+            f"Failed to update auto-start: {e}"
         )
         # Revert the toggle so the UI matches systemd.
         st.session_state.autostart_toggle = st.session_state.autostart_status

@@ -35,7 +35,7 @@ def _preflight_config(config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     # Keep device routing settings so preflight probes the same port, baud
     # rate, and camera device that the collector will open.
     for key in ("data_dir", "gps_port", "gps_baudrate", "gps_timeout_s",
-                "lwir_device"):
+                "gps_protocol", "lwir_device"):
         if cfg.get(key) is not None:
             adapted[key] = cfg[key]
     return adapted

@@ -8,6 +8,11 @@ default profile. Additional profiles cover the other publishable mechanisms
 in DataCollector: IMU hardware FIFO, CPU pinning, clock-sync estimators,
 and queue bypass. An optional stress mode runs a reproducible CPU/I/O
 load during acquisition.
+
+Sync-estimator columns evaluate the published offset
+(``delta - delivery_ns``), not the raw ``delta`` input. ``*_jitter_ns`` is
+the detrended published-offset jitter, ``*_input_jitter_ns`` is the raw
+input baseline, and ``*_outlier_rate`` reports the rejected-row share.
 """
 import argparse
 import csv
@@ -113,8 +118,10 @@ FIELDS = [
     'jitter_p50_ms', 'jitter_p99_ms', 'jitter_p999_ms',
     'camera_delta_mean_ns', 'camera_delta_std_ns', 'camera_delta_p99_ns',
     'camera_delta_std_raw_ns', 'camera_delta_jitter_ns',
+    'camera_delta_input_jitter_ns', 'camera_delta_outlier_rate',
     'lwir_delta_mean_ns', 'lwir_delta_std_ns', 'lwir_delta_p99_ns',
     'lwir_delta_std_raw_ns', 'lwir_delta_jitter_ns',
+    'lwir_delta_input_jitter_ns', 'lwir_delta_outlier_rate',
     'cpu_scheduling_mode', 'stress_workers',
     'warmup_seconds', 'pre_trial_dirty_kb', 'pre_trial_writeback_kb',
 ]
@@ -215,50 +222,18 @@ def imu_latency_percentiles_ms(data_dir, min_ts_ns=None):
     )
 
 
-def camera_delta_stats(data_dir, cam_id=0, min_ts_ns=None):
-    """Return mean, raw std, detrended jitter std, and detrended p99.
+def _detrended_channel_stats(xs, values):
+    """Return ``(mean, raw_std, jitter_std, jitter_p99)`` for one channel.
 
-    Clock drift (camera crystal minus Pi crystal) adds a linear ramp to the
-    delta. The raw standard deviation counts that ramp as jitter, so the
-    jitter metrics use residuals from a least-squares line fitted against
-    the frame timestamp in seconds, not the row index. This stays correct
-    when frames are dropped or outliers are skipped.
+    ``jitter_std`` and ``jitter_p99`` are residuals from a least-squares
+    line fitted against the frame timestamp in seconds, so a clock drift
+    ramp does not count as jitter. ``raw_std`` keeps the un-detrended
+    spread as the input-channel baseline.
     """
-    path = Path(data_dir) / 'camera.csv'
-    pairs = []
-    if path.exists():
-        with path.open(newline='', encoding='utf-8') as file:
-            reader = csv.DictReader(file)
-            for row in reader:
-                if str(row.get('cam_id', '')).strip() != str(cam_id):
-                    continue
-                try:
-                    ts_ns = int(str(row.get('ts_ns', '')).strip())
-                except (TypeError, ValueError):
-                    continue
-                if min_ts_ns is not None and ts_ns < min_ts_ns:
-                    continue
-                try:
-                    delta = int(row['delta'].strip())
-                except (KeyError, ValueError):
-                    try:
-                        delta_value = float(row['delta'].strip())
-                        if not math.isfinite(delta_value):
-                            continue
-                        delta = int(round(delta_value))
-                    except (KeyError, ValueError, OverflowError):
-                        continue
-                if row.get('is_outlier', '').strip().lower() in {'1', 'true'}:
-                    continue
-                pairs.append((ts_ns, delta))
-    if not pairs:
-        return None, None, None, None
-    t0_ns = pairs[0][0]
-    xs = [(ts_ns - t0_ns) / 1e9 for ts_ns, _ in pairs]
-    base = pairs[0][1]
-    shifted = [delta - base for _, delta in pairs]
-    n = len(shifted)
-    mean_shifted = statistics.fmean(shifted)
+    n = len(values)
+    base = values[0]
+    shifted = [value - base for value in values]
+    mean_shifted = statistics.fmean(shifted) if n else 0.0
     mean = base + mean_shifted
     raw_std = statistics.pstdev(shifted) if n > 1 else 0.0
     if n > 1:
@@ -284,6 +259,77 @@ def camera_delta_stats(data_dir, cam_id=0, min_ts_ns=None):
         float(jitter_std),
         float(jitter_p99),
     )
+
+
+def camera_delta_stats(data_dir, cam_id=0, min_ts_ns=None):
+    """Evaluate the estimator's published offset against the raw input.
+
+    The published offset is reconstructed from ``ts_ns``, ``delivery_ns``,
+    and ``delta`` as ``delta - delivery_ns``, because ``delivery_ns`` is
+    the read time minus the published timestamp. Detrended jitter on this
+    offset measures the actual smoothing effect of the sync estimator.
+    Outlier rows stay in the jitter calculation and the rejection rate is
+    reported separately. Raw ``delta`` jitter is returned as an
+    input-channel baseline for comparison.
+
+    Returns:
+        dict | None: Keys ``mean``, ``std``, ``jitter``, ``p99``,
+        ``input_jitter``, and ``outlier_rate``; ``None`` when no rows.
+    """
+    path = Path(data_dir) / 'camera.csv'
+    rows = []
+    outliers = 0
+    if path.exists():
+        with path.open(newline='', encoding='utf-8') as file:
+            reader = csv.DictReader(file)
+            for row in reader:
+                if str(row.get('cam_id', '')).strip() != str(cam_id):
+                    continue
+                try:
+                    ts_ns = int(str(row.get('ts_ns', '')).strip())
+                except (TypeError, ValueError):
+                    continue
+                if min_ts_ns is not None and ts_ns < min_ts_ns:
+                    continue
+                try:
+                    delta = int(row['delta'].strip())
+                except (KeyError, ValueError):
+                    try:
+                        delta_value = float(row['delta'].strip())
+                        if not math.isfinite(delta_value):
+                            continue
+                        delta = int(round(delta_value))
+                    except (KeyError, ValueError, OverflowError):
+                        continue
+                try:
+                    delivery = int(
+                        str(row.get('delivery_ns', '') or 0).strip()
+                    )
+                except (TypeError, ValueError):
+                    delivery = 0
+                is_outlier = (
+                    row.get('is_outlier', '').strip().lower()
+                    in {'1', 'true'}
+                )
+                if is_outlier:
+                    outliers += 1
+                rows.append((ts_ns, delta - delivery, delta))
+    if not rows:
+        return None
+    t0_ns = rows[0][0]
+    xs = [(ts_ns - t0_ns) / 1e9 for ts_ns, _, _ in rows]
+    published = [offset for _, offset, _ in rows]
+    raw = [delta for _, _, delta in rows]
+    mean, raw_std, jitter, p99 = _detrended_channel_stats(xs, published)
+    _, _, input_jitter, _ = _detrended_channel_stats(xs, raw)
+    return {
+        'mean': mean,
+        'std': raw_std,
+        'jitter': jitter,
+        'p99': p99,
+        'input_jitter': input_jitter,
+        'outlier_rate': outliers / len(rows),
+    }
 
 
 def _stress_cpu_worker(stop_event):
@@ -492,9 +538,6 @@ def run_one(trial, profile, variant, overrides, stress=False, stress_workers=4):
         warm_end_s = warm_end_ns / 1e9
         base_diag = collector.get_diagnostics()
         root = Path(collector.data_dir)
-        base_bytes = sum(
-            p.stat().st_size for p in root.rglob('*') if p.is_file()
-        )
         t0 = time.monotonic()
         next_sample = t0 + SAMPLE_INTERVAL
         while True:
@@ -578,9 +621,10 @@ def run_one(trial, profile, variant, overrides, stress=False, stress_workers=4):
                     diag.get(key), value_key, min_timestamp=warm_end_s
                 )
             )
-        byte_count = (
-            sum(p.stat().st_size for p in root.rglob('*') if p.is_file())
-            - base_bytes
+        # Measure full-session disk bytes. A mid-run base_bytes snapshot
+        # races with warm-up data still buffered in the queues and memory.
+        byte_count = sum(
+            p.stat().st_size for p in root.rglob('*') if p.is_file()
         )
         result['total_bytes_saved'] = byte_count
         result['total_mib_saved'] = byte_count / (1024 ** 2)
@@ -605,26 +649,26 @@ def run_one(trial, profile, variant, overrides, stress=False, stress_workers=4):
         result['jitter_p50_ms'] = p50
         result['jitter_p99_ms'] = p99
         result['jitter_p999_ms'] = p999
-        (
-            delta_mean, delta_std_raw, delta_jitter, delta_p99,
-        ) = camera_delta_stats(
+        cam_stats = camera_delta_stats(
             collector.data_dir, cam_id=0, min_ts_ns=warm_end_ns
-        )
-        result['camera_delta_mean_ns'] = delta_mean
-        result['camera_delta_std_ns'] = delta_std_raw
-        result['camera_delta_std_raw_ns'] = delta_std_raw
-        result['camera_delta_jitter_ns'] = delta_jitter
-        result['camera_delta_p99_ns'] = delta_p99
-        (
-            lwir_mean, lwir_std_raw, lwir_jitter, lwir_p99,
-        ) = camera_delta_stats(
+        ) or {}
+        result['camera_delta_mean_ns'] = cam_stats.get('mean')
+        result['camera_delta_std_ns'] = cam_stats.get('std')
+        result['camera_delta_std_raw_ns'] = cam_stats.get('std')
+        result['camera_delta_jitter_ns'] = cam_stats.get('jitter')
+        result['camera_delta_p99_ns'] = cam_stats.get('p99')
+        result['camera_delta_input_jitter_ns'] = cam_stats.get('input_jitter')
+        result['camera_delta_outlier_rate'] = cam_stats.get('outlier_rate')
+        lwir_stats = camera_delta_stats(
             collector.data_dir, cam_id=1, min_ts_ns=warm_end_ns
-        )
-        result['lwir_delta_mean_ns'] = lwir_mean
-        result['lwir_delta_std_ns'] = lwir_std_raw
-        result['lwir_delta_std_raw_ns'] = lwir_std_raw
-        result['lwir_delta_jitter_ns'] = lwir_jitter
-        result['lwir_delta_p99_ns'] = lwir_p99
+        ) or {}
+        result['lwir_delta_mean_ns'] = lwir_stats.get('mean')
+        result['lwir_delta_std_ns'] = lwir_stats.get('std')
+        result['lwir_delta_std_raw_ns'] = lwir_stats.get('std')
+        result['lwir_delta_jitter_ns'] = lwir_stats.get('jitter')
+        result['lwir_delta_p99_ns'] = lwir_stats.get('p99')
+        result['lwir_delta_input_jitter_ns'] = lwir_stats.get('input_jitter')
+        result['lwir_delta_outlier_rate'] = lwir_stats.get('outlier_rate')
         result['cpu_scheduling_mode'] = (
             diag.get('cpu_scheduling', {}).get('mode')
         )

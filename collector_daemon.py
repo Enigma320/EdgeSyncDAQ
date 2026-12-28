@@ -77,7 +77,7 @@ class PersistentCollector:
         """Request shutdown without taking locks or logging."""
         self.shutdown_event.set()
     
-    def start_with_config(self, config, command_id=None):
+    def start_with_config(self, config, command_id=None, persist_config=True):
         """Start data collection with given config"""
         log_event(logger, logging.INFO, "collector_start_request", "Starting collector with config")
         
@@ -89,7 +89,8 @@ class PersistentCollector:
         try:
             # Create collector from the current configuration.
             self.collector = DataCollector(**config)
-            self.state_manager.save_config(config)
+            if persist_config:
+                self.state_manager.save_config(config)
 
             # Publish the starting state so the UI can show it and enable Stop.
             self._update_state(
@@ -142,6 +143,11 @@ class PersistentCollector:
             if cancel_requested or self.shutdown_event.is_set():
                 if "error" not in start_result and bool(start_result.get("ok")):
                     self.stop()
+                    if cancel_command_id:
+                        self._update_state({
+                            "command_id": cancel_command_id,
+                            "command_result": "stopped",
+                        })
                 else:
                     if "error" in start_result:
                         logger.warning(
@@ -613,7 +619,7 @@ def main():
         exit_code = 0
         try:
             collector = PersistentCollector(shutdown_event=_shutdown_event)
-            success = collector.start_with_config(config)
+            success = collector.start_with_config(config, persist_config=False)
             if success:
                 logger.info(f"Collector started with PID {collector.pid}")
             else:

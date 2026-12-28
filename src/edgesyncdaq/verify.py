@@ -238,7 +238,7 @@ def _allan_metrics(rows, axes, static_window_s, sample_rate_hz):
 
 # ------------------------------------------------------- frame inspection
 
-def _storage_backend(summary: Dict[str, Any]) -> str:
+def _storage_backend(session: Path, summary: Dict[str, Any]) -> str:
     candidates = []
     manifest = summary.get("manifest") if isinstance(summary, dict) else None
     if isinstance(manifest, dict) and isinstance(manifest.get("config"), dict):
@@ -251,6 +251,14 @@ def _storage_backend(summary: Dict[str, Any]) -> str:
             storage = cfg.get("frame_storage")
             if storage:
                 return str(storage).lower()
+    # Fall back to container files on disk when the summary is missing or
+    # has no frame_storage entry (for example after SIGKILL).
+    for base in ("basler_frames", "lwir_frames"):
+        for suffix, name in (
+            (".bin", "blob"), (".tar", "tar"), (".mcap", "mcap")
+        ):
+            if (session / f"{base}{suffix}").is_file():
+                return name
     return "directory"
 
 
@@ -405,7 +413,7 @@ def run_qa(
         report["failures"] = sum(1 for c in checks if c["status"] == FAIL)
         return report
 
-    backend = _storage_backend(summary)
+    backend = _storage_backend(session, summary)
     flat["storage_backend"] = backend
     report["storage_backend"] = backend
 

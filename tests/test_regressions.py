@@ -36,6 +36,8 @@ def test_lower_envelope_mean_ns_is_exact_at_epoch_scale():
 
 
 def test_lower_envelope_accepts_negative_clock_step():
+    # Negative residuals within max_negative_residual_ns are accepted, so a
+    # first-frame delay spike cannot poison the envelope.
     avg = MovingAverageWithOutlierRejection(
         size=20,
         use_lower_envelope=True,
@@ -46,8 +48,28 @@ def test_lower_envelope_accepts_negative_clock_step():
     for i in range(10):
         avg.update(base + i * 100, t_cam=base + i * 10_000_000)
 
-    # A large downward step is gated symmetrically. A persistent stable
-    # downward level re-anchors after the rejection cluster completes.
+    # A downward step inside the negative limit is accepted at once.
+    assert avg.update(
+        base + 900 - 5_000_000,
+        t_cam=base + 100_000_000,
+    ) is True
+    assert avg.reanchor_count == 0
+
+
+def test_lower_envelope_reanchors_on_large_downward_clock_step():
+    # A downward step below -max_negative_residual_ns is rejected and
+    # re-anchors after the rejection cluster completes.
+    avg = MovingAverageWithOutlierRejection(
+        size=20,
+        use_lower_envelope=True,
+        min_skew_span_s=0.05,
+        max_consecutive_rejections=10,
+        max_negative_residual_ns=1_000_000,
+    )
+    base = 1_700_000_000_123_456_789
+    for i in range(10):
+        avg.update(base + i * 100, t_cam=base + i * 10_000_000)
+
     for i in range(9):
         assert avg.update(
             base + 900 - 5_000_000 + i * 100,

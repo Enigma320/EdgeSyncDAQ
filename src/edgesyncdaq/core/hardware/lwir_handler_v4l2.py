@@ -315,8 +315,13 @@ class LwirCameraHandler:
         # which is preferable to inventing an offset.
         return raw_ts
 
-    def read(self):
+    def read(self, decode=True):
         r"""Read one V4L2 frame and convert it to NumPy.
+
+        Args:
+            decode (bool, optional): Decode the frame to a NumPy image.
+                When ``False`` the frame is drained without decoding and
+                the image is ``None``. Default: ``True``.
 
         Returns:
             tuple[bool, numpy.ndarray | None]: ``(True, image)`` on success.
@@ -333,6 +338,9 @@ class LwirCameraHandler:
             self.last_read_sys_ns = TimeKeeper.get_time_ns()
 
             self.last_timestamp_ns = self._v4l2_timestamp_to_epoch_ns(frame)
+
+            if not decode:
+                return True, None
 
             image = self._frame_to_numpy(frame)
 

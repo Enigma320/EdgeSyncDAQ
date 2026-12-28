@@ -114,6 +114,10 @@ def piecewise_lp(
         return np.array([], dtype=float)
     if n < 4:
         return np.full(n, float(np.quantile(y, quantile)))
+    # Sort by time so the knot layout and span are valid for unsorted input.
+    order = np.argsort(x, kind="stable")
+    x = x[order]
+    y = y[order]
     x0 = float(x[0])
     xs = x - x0
     span = float(xs[-1] - xs[0])
@@ -168,7 +172,9 @@ def piecewise_lp(
             (1.0 - tau) / np.maximum(-residual, 1e-6),
         )
         weights = np.minimum(weights, 1e6)
-    fitted = basis @ coeff + y_base
+    fitted_sorted = basis @ coeff + y_base
+    fitted = np.empty_like(fitted_sorted)
+    fitted[order] = fitted_sorted
     return fitted
 
 
@@ -216,7 +222,21 @@ def _split_segments(x: np.ndarray, y: np.ndarray) -> List[Tuple[int, int]]:
     threshold_ns = max(2_000_000.0, 12.0 * 1.4826 * mad)
     starts = [0]
     for i in range(1, n):
-        if abs(float(y[i] - y[i - 1])) > threshold_ns:
+        jump = float(y[i] - y[i - 1])
+        if abs(jump) <= threshold_ns:
+            continue
+        # A real clock step holds the new level for several points. A
+        # transient SPI preemption spike returns to the old level on the
+        # next point, so it must stay inside the current segment.
+        if i + 1 >= n:
+            continue
+        direction = 1.0 if jump > 0 else -1.0
+        end_i = min(n, i + 3)
+        sustained = all(
+            direction * float(y[j] - y[i - 1]) > 0.5 * threshold_ns
+            for j in range(i, end_i)
+        )
+        if sustained:
             starts.append(i)
     ends = starts[1:] + [n]
     return list(zip(starts, ends))
@@ -314,6 +334,7 @@ def refine_camera_csv(
         fit_residuals = []
         drift_ppm = 0.0
         segment_count = 0
+        segments_fitted = []
         for seg_start, seg_end in _split_segments(x, y_shifted):
             segment_count += 1
             sx = x[seg_start:seg_end]
@@ -322,8 +343,12 @@ def refine_camera_csv(
                 fitted = fit_lower_envelope(
                     sx, sy, method, knot_interval_s, quantile
                 )
+            elif len(sx) == 2 and sx[1] > sx[0]:
+                slope = float(sy[1] - sy[0]) / float(sx[1] - sx[0])
+                fitted = sy[0] + slope * (sx - sx[0])
             else:
-                fitted = np.full(len(sx), float(np.median(sy)))
+                fitted = np.full(len(sx), float(sy[0]) if len(sx) else 0.0)
+            segments_fitted.append((sx, fitted))
             span = float(sx[-1] - sx[0]) if len(sx) > 1 else 0.0
             if span > 0:
                 slope = float(fitted[-1] - fitted[0]) / span
@@ -340,10 +365,45 @@ def refine_camera_csv(
                 adjusted_idxs.append(refined_ts - ts_ns)
                 delivery_refined.append(refined_delivery)
                 fit_residuals.append(abs(float(delta - fitted_delta)))
-        # Outlier rows keep their original timestamp and delivery.
+        # Evaluate outlier rows on the fitted lower envelope too, so OS
+        # jitter spikes in rejected rows are corrected in ts_refined_ns.
         for entry in entries:
-            if entry[3]:
+            if not entry[3]:
+                continue
+            if not segments_fitted:
                 refined_by_row[entry[0]] = (entry[1], entry[4])
+                continue
+            xval = (int(entry[6]) - base_cam_ns) / 1e9
+            chosen = None
+            best_dist = None
+            for sx_seg, fit_seg in segments_fitted:
+                if len(sx_seg) == 0:
+                    continue
+                if sx_seg[0] <= xval <= sx_seg[-1]:
+                    chosen = (sx_seg, fit_seg)
+                    best_dist = 0.0
+                    break
+                dist = min(
+                    abs(xval - float(sx_seg[0])),
+                    abs(xval - float(sx_seg[-1])),
+                )
+                if best_dist is None or dist < best_dist:
+                    best_dist = dist
+                    chosen = (sx_seg, fit_seg)
+            if chosen is None:
+                refined_by_row[entry[0]] = (entry[1], entry[4])
+                continue
+            sx_seg, fit_seg = chosen
+            if len(sx_seg) > 1 and sx_seg[-1] > sx_seg[0]:
+                fit_val = float(np.interp(xval, sx_seg, fit_seg))
+            else:
+                fit_val = float(fit_seg[0]) if len(fit_seg) else 0.0
+            fitted_delta = int(round(y_base + fit_val))
+            refined_ts_out = int(entry[6]) + fitted_delta
+            refined_delivery_out = int(entry[5]) - refined_ts_out
+            refined_by_row[entry[0]] = (
+                refined_ts_out, refined_delivery_out,
+            )
         if adjusted_idxs:
             rmse = math.sqrt(
                 sum(v * v for v in adjusted_idxs) / len(adjusted_idxs)
@@ -509,7 +569,8 @@ def refine_imu_csv(
     # increasing burst arrivals grow by one burst interval per point, so
     # detrend them by the nominal sample time before segment detection.
     detrended = y - (x - x[0]) * 1e9
-    for seg_start, seg_end in _split_segments(x, detrended):
+    segments = _split_segments(x, detrended)
+    for seg_start, seg_end in segments:
         segment_count += 1
         sx = x[seg_start:seg_end]
         sy = y[seg_start:seg_end]
@@ -517,8 +578,11 @@ def refine_imu_csv(
             fitted = fit_lower_envelope(
                 sx, sy, method, knot_interval_s, quantile
             )
+        elif len(sx) == 2 and sx[1] > sx[0]:
+            slope = float(sy[1] - sy[0]) / float(sx[1] - sx[0])
+            fitted = sy[0] + slope * (sx - sx[0])
         else:
-            fitted = np.full(len(sx), float(np.median(sy)))
+            fitted = np.full(len(sx), float(sy[0]) if len(sx) else 0.0)
         fitted_all[seg_start:seg_end] = fitted
         if len(sx) > 1:
             span_n = float(
@@ -549,7 +613,38 @@ def refine_imu_csv(
         [(i + 1) * nominal_period / 1e9 for i in range(len(valid_idx))],
         dtype=float,
     )
-    fitted_rows = np.interp(x_rows, x, fitted_all)
+    fitted_rows = np.full(len(valid_idx), np.nan, dtype=float)
+    default_slope = estimated_period_ns * 1e9 / nominal_period
+    for seg_start, seg_end in segments:
+        row_lo = (
+            burst_counts[seg_start - 1] if seg_start > 0 else 0
+        )
+        row_hi = burst_counts[seg_end - 1]
+        if row_hi <= row_lo:
+            continue
+        sx = x[seg_start:seg_end]
+        sf = fitted_all[seg_start:seg_end]
+        seg_rows = x_rows[row_lo:row_hi]
+        if len(sx) > 1 and sx[-1] > sx[0]:
+            slope = float(sf[-1] - sf[0]) / float(sx[-1] - sx[0])
+        else:
+            slope = default_slope
+        # Interpolate inside one segment only. Samples of the leading burst
+        # sit before ``sx[0]`` (the burst end count), so extrapolate them
+        # backward with this segment's slope instead of clamping or
+        # stretching them across the segment gap.
+        interp_vals = np.interp(seg_rows, sx, sf)
+        pre_mask = seg_rows < sx[0]
+        if np.any(pre_mask):
+            interp_vals[pre_mask] = sf[0] + (
+                (seg_rows[pre_mask] - sx[0]) * slope
+            )
+        fitted_rows[row_lo:row_hi] = interp_vals
+    missing_rows = ~np.isfinite(fitted_rows)
+    if np.any(missing_rows):
+        fitted_rows[missing_rows] = np.interp(
+            x_rows[missing_rows], x, fitted_all
+        )
     fitted_abs = [
         base_arrival + int(round(float(value))) for value in fitted_rows
     ]

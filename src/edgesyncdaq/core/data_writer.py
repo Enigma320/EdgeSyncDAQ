@@ -608,6 +608,16 @@ class DataWriter:
                                 break
                             _handle_item(extra)
 
+                    # Re-evaluate drain after pulling items, so the final
+                    # batch flushes in this iteration instead of the next.
+                    producers_finished = (
+                        self.sensor_producers_done.is_set()
+                        or self.producers_done.is_set()
+                    )
+                    drained = (
+                        (eos_received or producers_finished)
+                        and self.sensor_q.empty()
+                    )
                     now = time.monotonic()
                     flush_due = (
                         buffered_count >= self.sensor_write_buffer_size

@@ -18,6 +18,12 @@ import sys
 import tempfile
 from pathlib import Path
 
+try:
+    from edgesyncdaq.utils.process_check import pid_looks_like_daemon
+except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
+    from edgesyncdaq.utils.process_check import pid_looks_like_daemon
+
 HERE = Path(__file__).resolve().parent
 DEFAULT_LOG_PATH = HERE / "collector_daemon.log"
 DEFAULT_MAX_LINES = 5000
@@ -75,13 +81,15 @@ def _daemon_running(
         return None
     try:
         os.kill(pid, 0)
-        return pid
     except ProcessLookupError:
         return None
     except PermissionError:
-        return pid
+        pass
     except OSError:
         return None
+    if not pid_looks_like_daemon(pid):
+        return None
+    return pid
 
 
 def prepare_log(log_path=DEFAULT_LOG_PATH, max_lines=DEFAULT_MAX_LINES):

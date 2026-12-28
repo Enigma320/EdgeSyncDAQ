@@ -730,9 +730,23 @@ class CameraHandler:
         stop_event = getattr(self, "_exposure_stop", None)
         if stop_event is not None:
             stop_event.set()
+        # Wake the worker from its queue timeout so close does not wait.
+        queue_obj = getattr(self, "_exposure_queue", None)
+        if queue_obj is not None:
+            try:
+                queue_obj.put_nowait(None)
+            except queue.Full:
+                try:
+                    queue_obj.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    queue_obj.put_nowait(None)
+                except queue.Full:
+                    pass
         worker = getattr(self, "_exposure_worker", None)
         if worker is not None and worker.is_alive():
-            worker.join(timeout=1.0)
+            worker.join(timeout=2.0)
         if worker is not None and worker.is_alive():
             # A live worker may still use the GenICam handle. Do not close
             # the camera under it; the worker is a daemon thread.

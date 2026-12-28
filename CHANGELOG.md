@@ -2,7 +2,7 @@
 
 All notable changes to EdgeSyncDAQ are recorded in this file.
 
-## [2.6.0] - 2026-12-27
+## [2.6.0] - 2026-12-28
 
 ### Added
 
@@ -10,6 +10,27 @@ All notable changes to EdgeSyncDAQ are recorded in this file.
 - IMU clock skew logged with board temperature in `record_summary.json`.
 - EuRoC, TUM-VI, MCAP, HDF5, and Parquet dataset exports with both cameras and calibrated IMU columns.
 - Typed `CollectorConfig`, HIL simulator, preflight checks, session verification, and structured logging.
+- Ablation results now report the sync estimator's published offset jitter.
+  New columns: `camera_delta_input_jitter_ns`, `camera_delta_outlier_rate`,
+  `lwir_delta_input_jitter_ns`, and `lwir_delta_outlier_rate`.
+  `camera_delta_jitter_ns` and `lwir_delta_jitter_ns` are computed on the
+  published offset (`delta - delivery_ns`), so raw and filtered runs show the
+  real smoothing effect. Raw `delta` jitter stays in the
+  `*_input_jitter_ns` baseline column.
+- Telemetry monitor accepts the worker PID (`--pid` or `--pid-file`).
+  `rss_used_mb` is the summed VmRSS of the worker process tree, and
+  `/proc/meminfo` usage is reported as `sys_mem_used_mb`. Benchmark rows
+  record `disk_sync_seconds`.
+- GPS delivery-latency statistics are recorded in NMEA mode too.
+  `get_stats()` reports `latency_samples`, `latency_median_ns`,
+  `latency_p99_ns`, and `latency_jitter_ns` for both NMEA
+  (`rx_ts_ns - utc_ns`) and UBX fixes.
+- The lower-envelope clock filter accepts negative residuals down to
+  `max_negative_residual_ns` while gating upward jitter at `upper_gate`.
+  Re-anchoring is kept for persistent positive level shifts and for
+  downward steps beyond `max_negative_residual_ns`.
+- `imu_fifo_clamp_count` is added to `record_summary.json` when the FIFO
+  overlap clamp uses the 1 ns step.
 
 ### Changed
 
@@ -22,6 +43,41 @@ All notable changes to EdgeSyncDAQ are recorded in this file.
 - FIFO magnetometer register restore, FIFO watermark clamping, and direct-mode IMU backoff.
 - MCAP unsigned timestamps and `verify_session.py` container bounds checks.
 - Configuration keys now match the `DataCollector` constructor signature.
+- Sync-estimator ablation no longer skips outlier rows or reports identical
+  raw and filtered jitter.
+- ROS 2 comparison flushes dirty Page Cache pages before stopping telemetry.
+- First-frame delay spikes no longer poison lower-envelope calibration.
+- Shared-memory frame pipeline counts leftover frames as dropped, guards the
+  crash timer with the pending lock, and uses a queue timeout in workers.
+- Start and stop no longer race during GPS lock or camera calibration;
+  concurrent starts are rejected.
+- UBX parser handles `0xB5 0xB5 0x62` and rejects invalid NAV-PVT lengths
+  without swallowing real fixes.
+- Magnetometer keeps stationary readings; the SLV4 delay is clamped to 31.
+- Offline camera refinement evaluates outlier rows on the fitted envelope;
+  `piecewise_lp()` sorts unsorted input before fitting.
+- IMU FIFO overlap clamp now keeps strictly increasing timestamps.
+- Ablation byte counts use full-session disk bytes instead of a racing
+  mid-run snapshot.
+- External telemetry monitor reports process-tree RSS instead of whole-system
+  memory.
+- ROS 2 bridge counts full-queue IMU drops and flushes and calibrates at
+  startup.
+- Streamlit UI resets stale `running` state after a daemon crash; autostart
+  helpers use a subprocess timeout.
+- `verify.py` detects blob, tar, and mcap stores when `record_summary.json`
+  is missing.
+- One-shot CLI daemon runs no longer overwrite the saved UI settings.
+- Sensor saver flushes the final batch in the same iteration.
+- `DiagnosticsManager.reset()` restores boolean fields and
+  `background_save_mode`.
+- NMEA GPS records latency statistics; redundant UART reopen calls are
+  removed.
+- Paced LWIR capture drains skipped frames without decoding; the live viewer
+  reads container stores.
+- Camera close wakes the exposure worker with a sentinel.
+- Windows file locking uses `msvcrt` when the `fcntl` module lacks
+  `LOCK_EX`; JPEG encoding falls back to Pillow when OpenCV is unavailable.
 
 ## [2.5.0] - 2026-12-26
 
@@ -90,5 +146,7 @@ All notable changes to EdgeSyncDAQ are recorded in this file.
 
 - Code was checked with `py_compile`. No Raspberry Pi hardware test was done for this release.
 
+[2.6.0]: https://github.com/Enigma320/EdgeSyncDAQ/releases/tag/v2.6.0
+[2.5.0]: https://github.com/Enigma320/EdgeSyncDAQ/releases/tag/v2.5.0
 [2.4.0]: https://github.com/Enigma320/EdgeSyncDAQ/releases/tag/v2.4.0
 [2.3.0]: https://github.com/Enigma320/EdgeSyncDAQ/releases/tag/v2.3.0

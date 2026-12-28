@@ -230,6 +230,15 @@ class MovingAverageWithOutlierRejection:
     ``max_consecutive_rejections`` samples, the filter re-anchors to that
     level. This handles a real clock step without losing data.
 
+    In lower-envelope mode the gate is asymmetric. A residual is accepted
+    when ``-max_negative_residual_ns <= residual <= upper_gate``, where
+    ``upper_gate`` is ``outlier_threshold`` times the larger of
+    ``min_std_ns`` and ``1.4826 * MAD`` over accepted residuals. Negative
+    residuals mean the sample arrived earlier than the fitted line, so
+    they are accepted down to ``max_negative_residual_ns``. Re-anchoring
+    still handles persistent positive level shifts and downward clock
+    steps beyond that limit.
+
     Cost: the accepted values are kept in a sorted list, so each update
     costs O(log n) for the insert and O(n) to build the MAD deviations.
     This is not an O(1) filter; it is cheap at camera frame rates for the
@@ -253,6 +262,9 @@ class MovingAverageWithOutlierRejection:
             compatibility. The current re-anchor rule counts every
             consecutive rejected value, so OS jitter cannot break a real
             clock-step run. Default: ``4.0``.
+        max_negative_residual_ns (float, optional): Largest negative
+            residual accepted in lower-envelope mode, in nanoseconds.
+            Default: ``1e9``.
 
     Attributes:
         data (collections.deque): Current window of accepted values.
@@ -491,7 +503,7 @@ class MovingAverageWithOutlierRejection:
                 self.last_residual_ns = residual if residual is not None else 0.0
                 return True
             accepted = residual is None or (
-                -upper_gate <= residual <= upper_gate
+                -self.max_negative_residual_ns <= residual <= upper_gate
             )
             if accepted:
                 self._envelope_points.append((t_cam, value))

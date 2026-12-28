@@ -1,4 +1,10 @@
-r"""Serial UART NMEA reader for the U-blox NEO-M8N GPS receiver."""
+r"""Serial UART NMEA and UBX reader for the U-blox NEO-M8N GPS receiver.
+
+Both protocols return the receive time (``rx_ts_ns``) and the UTC fix time
+(``utc_ns``). Each fix adds ``rx_ts_ns - utc_ns`` to the delivery-latency
+buffer, so :meth:`GPSHandler.get_stats` reports latency statistics in NMEA
+and UBX modes.
+"""
 from __future__ import annotations
 
 # ---------------------------
@@ -271,9 +277,10 @@ class GPSHandler:
 
     def _init_ubx(self):
         """Auto-probe the receiver and apply RAM-only UBX settings."""
+        target_baud = int(self.baudrate)
         found = None
         probe_bauds = []
-        for value in (115200, 9600, self.baudrate):
+        for value in (115200, 38400, 9600, target_baud):
             if value not in probe_bauds:
                 probe_bauds.append(value)
         for baud in probe_bauds:
@@ -283,13 +290,10 @@ class GPSHandler:
         if found is None:
             logger.warning(
                 "[GPSHandler] No UBX response on %s; opening at %s baud",
-                self.port, self.baudrate,
+                self.port, target_baud,
             )
-            self._open_serial(self.baudrate)
+            self._open_serial(target_baud)
             return
-        target_baud = int(self.baudrate) if self.baudrate in (
-            9600, 38400, 115200
-        ) else int(self.baudrate)
         # CFG-PRT switches the UART immediately, so send it once and reopen
         # at the target baud instead of waiting for an ACK at the old rate.
         self._open_serial(found)
@@ -303,14 +307,11 @@ class GPSHandler:
         except Exception as exc:
             logger.warning("[GPSHandler] CFG-PRT write failed: %s", exc)
         time.sleep(0.075)
-        self._open_serial(target_baud)
-        self._rx_buffer = b""
         if not self._probe_ubx(target_baud):
             logger.warning(
                 "[GPSHandler] UBX probe failed at %s baud after CFG-PRT",
                 target_baud,
             )
-        self._open_serial(target_baud)
         self._rx_buffer = b""
         # Measurement rate (UTC reference).
         self._configure_ubx(
@@ -360,7 +361,7 @@ class GPSHandler:
         target_baud = int(self.baudrate)
         found = None
         probe_bauds = []
-        for value in (115200, 9600, target_baud):
+        for value in (115200, 38400, 9600, target_baud):
             if value not in probe_bauds:
                 probe_bauds.append(value)
         for baud in probe_bauds:
@@ -368,27 +369,24 @@ class GPSHandler:
                 found = baud
                 break
         if found is not None:
+            # Move to the target baud while keeping UBX output enabled.
+            # CFG-RATE and CFG-MSG need UBX ACK replies at this stage.
             self._open_serial(found)
             self._rx_buffer = b""
             try:
                 self._write_ubx_frame(
                     ubx.CLASS_CFG, ubx.CFG_PRT,
-                    ubx.cfg_prt_payload(target_baud, 0x03, 0x02),
+                    ubx.cfg_prt_payload(target_baud, 0x03, 0x03),
                 )
             except Exception as exc:
                 logger.warning("[GPSHandler] CFG-PRT write failed: %s", exc)
-            # CFG-PRT switches the receiver immediately. Reopen the host
-            # port at that rate and confirm communication.
             time.sleep(0.075)
-            self._open_serial(target_baud)
-            self._rx_buffer = b""
             if not self._probe_ubx(target_baud):
                 logger.warning(
                     "[GPSHandler] UBX probe failed at %s baud after "
                     "CFG-PRT",
                     target_baud,
                 )
-            self._open_serial(target_baud)
             self._rx_buffer = b""
             self._configure_ubx(
                 ubx.CLASS_CFG, ubx.CFG_RATE,
@@ -400,6 +398,18 @@ class GPSHandler:
                     ubx.CLASS_CFG, ubx.CFG_MSG,
                     ubx.cfg_msg_payload(cls, mid, 1), retries=1,
                 )
+            # Final step: select NMEA-only output on UART1. After this write
+            # the receiver stops sending UBX ACKs, so do not probe it again.
+            try:
+                self._write_ubx_frame(
+                    ubx.CLASS_CFG, ubx.CFG_PRT,
+                    ubx.cfg_prt_payload(target_baud, 0x03, 0x02),
+                )
+            except Exception as exc:
+                logger.warning("[GPSHandler] CFG-PRT NMEA write failed: %s", exc)
+            time.sleep(0.075)
+            self._open_serial(target_baud)
+            self._rx_buffer = b""
             logger.info(
                 "[GPSHandler] Receiver downgraded to NMEA at %s baud",
                 target_baud,
@@ -431,7 +441,15 @@ class GPSHandler:
             self._close_serial()
 
     def get_stats(self):
-        """Return counters and delivery-latency statistics for this session."""
+        """Return counters and delivery-latency statistics for this session.
+
+        Latency samples come from both NMEA fixes (``rx_ts_ns - utc_ns``
+        from the GGA UTC time) and UBX fixes (``rx_ts_ns - utc_ns`` from
+        UBX-NAV-PVT). When samples exist, the result includes
+        ``latency_samples``, ``latency_median_ns``, ``latency_p99_ns``,
+        and ``latency_jitter_ns``. ``effective_hz`` uses the receive-time
+        samples.
+        """
         latency = sorted(self._latency_samples_ns)
         result = {
             "protocol": self.gps_protocol,
@@ -644,15 +662,35 @@ class GPSHandler:
             if not first or first[0] != ubx.SYNC1:
                 continue
             # Wait for the second sync byte, then stamp the arrival time.
-            second = self._read_exact(1, deadline, stop_event)
-            if second is None or second[0] != ubx.SYNC2:
+            # A repeated SYNC1 means the first one was not a sync (for
+            # example 0xB5 0xB5 0x62), so keep reading instead of dropping.
+            second = None
+            while True:
+                candidate = self._read_exact(1, deadline, stop_event)
+                if candidate is None:
+                    break
+                if candidate[0] == ubx.SYNC2:
+                    second = candidate
+                    break
+                if candidate[0] == ubx.SYNC1:
+                    continue
+                break
+            if second is None:
                 continue
             rx_ts_ns = int(TimeKeeper.get_time_ns())
             header = self._read_exact(4, deadline, stop_event)
             if header is None:
                 continue
             msg_class, msg_id, length = struct.unpack("<BBH", header)
-            if length > 4096:
+            # Only a valid NAV-PVT frame is read in full. A spurious sync
+            # with a random length could otherwise swallow real fixes.
+            if (
+                msg_class != ubx.CLASS_NAV
+                or msg_id != ubx.NAV_PVT
+                or length != ubx.UBX_NAV_PVT_LENGTH
+            ):
+                # Skip only the two checksum bytes, then resync.
+                self._read_exact(2, deadline, stop_event)
                 continue
             tail = self._read_exact(length + 2, deadline, stop_event)
             if tail is None:
@@ -786,6 +824,8 @@ class GPSHandler:
             self.fixes_parsed += 1
             rx_ts_ns = int(rx_timestamp_ns)
             self._rx_ts_samples_ns.append(rx_ts_ns)
+            if utc_ns is not None:
+                self._latency_samples_ns.append(rx_ts_ns - utc_ns)
             return {
                 'latitude': gga.latitude,
                 'longitude': gga.longitude,

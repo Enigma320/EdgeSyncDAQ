@@ -1,8 +1,15 @@
 #!/usr/bin/env python3
 r"""Low-overhead 1 Hz system telemetry monitor for benchmark comparisons.
 
-Reads ``/proc/stat``, ``/proc/meminfo``, thermal zone 0, SD block stats,
-and ``vcgencmd get_throttled``. Can run as a standalone script or be imported.
+Reads ``/proc/stat``, ``/proc/meminfo``, the target worker process tree,
+thermal zones, SD block stats, and ``vcgencmd get_throttled``. Can run as a
+standalone script or be imported.
+
+Memory fields:
+    * ``sys_mem_used_mb`` is whole-system used memory from
+      ``/proc/meminfo`` (``MemTotal - MemAvailable``).
+    * ``rss_used_mb`` is the summed ``VmRSS`` of the worker process tree.
+      Pass ``--pid`` or ``--pid-file`` to set the worker PID.
 """
 from __future__ import annotations
 
@@ -52,8 +59,60 @@ def read_meminfo(path: str = "/proc/meminfo") -> Dict[str, Any]:
     return {
         "mem_total_kb": mem_total,
         "mem_available_kb": available,
-        "rss_used_mb": (mem_total - available) / 1024.0,
+        "sys_mem_used_mb": (mem_total - available) / 1024.0,
     }
+
+
+def _read_vmrss_kb(pid: int) -> int:
+    text = _read_text(f"/proc/{pid}/status")
+    if not text:
+        return 0
+    for line in text.splitlines():
+        if line.startswith("VmRSS:"):
+            try:
+                return int(line.split()[1])
+            except (IndexError, ValueError):
+                return 0
+    return 0
+
+
+def _child_pids(pid: int) -> List[int]:
+    children: List[int] = []
+    task_dir = Path(f"/proc/{pid}/task")
+    try:
+        tasks = list(task_dir.iterdir())
+    except OSError:
+        return children
+    for task in tasks:
+        try:
+            text = (task / "children").read_text(
+                encoding="utf-8", errors="replace"
+            )
+        except OSError:
+            continue
+        for token in text.split():
+            if token.isdigit():
+                children.append(int(token))
+    return children
+
+
+def read_process_tree_rss_mb(root_pid: Optional[int]) -> Optional[float]:
+    r"""Return summed VmRSS in MiB for ``root_pid`` and its children."""
+    if not root_pid:
+        return None
+    seen = set()
+    stack = [int(root_pid)]
+    total_kb = 0
+    while stack:
+        pid = stack.pop()
+        if pid in seen:
+            continue
+        seen.add(pid)
+        total_kb += _read_vmrss_kb(pid)
+        stack.extend(_child_pids(pid))
+    if total_kb <= 0:
+        return None
+    return total_kb / 1024.0
 
 
 def read_temperature(path: str = "/sys/class/thermal/thermal_zone0/temp") -> Optional[float]:
@@ -114,10 +173,28 @@ def read_thermal_zones() -> Dict[str, float]:
 
 
 class Poller:
-    def __init__(self, paths_enabled: bool = True) -> None:
+    def __init__(
+        self,
+        paths_enabled: bool = True,
+        target_pid: Optional[int] = None,
+        pid_file: Optional[str] = None,
+    ) -> None:
         self.paths_enabled = paths_enabled
+        self.target_pid = int(target_pid) if target_pid else None
+        self.pid_file = pid_file
         self.prev_cpu = None
         self.prev_ts = None
+
+    def _target_pid(self) -> Optional[int]:
+        if self.target_pid:
+            return self.target_pid
+        if self.pid_file:
+            try:
+                text = Path(self.pid_file).read_text(encoding="utf-8").strip()
+                return int(text) if text else None
+            except (OSError, ValueError):
+                return None
+        return None
 
     def sample(self) -> Dict[str, Any]:
         now = time.time()
@@ -125,6 +202,7 @@ class Poller:
             "timestamp": now,
             "cpu_percent": None,
             "sample_interval_s": None,
+            "rss_used_mb": None,
         }
         cpu = read_proc_stat() if self.paths_enabled else {}
         if cpu and self.prev_cpu is not None and self.prev_ts is not None:
@@ -139,6 +217,11 @@ class Poller:
         self.prev_ts = now
         if self.paths_enabled:
             row.update(read_meminfo())
+            target_pid = self._target_pid()
+            if target_pid:
+                rss = read_process_tree_rss_mb(target_pid)
+                if rss is not None:
+                    row["rss_used_mb"] = rss
             temp = read_temperature()
             if temp is not None:
                 row["soc_temp_c"] = temp
@@ -166,8 +249,12 @@ def run_monitor(
     duration_s: float = 0.0,
     interval_s: float = 1.0,
     ready_file: Optional[str] = None,
+    target_pid: Optional[int] = None,
+    pid_file: Optional[str] = None,
 ) -> None:
-    poller = Poller(paths_enabled=True)
+    poller = Poller(
+        paths_enabled=True, target_pid=target_pid, pid_file=pid_file
+    )
     out_path = Path(output)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     start = time.monotonic()
@@ -251,8 +338,13 @@ def main(argv=None) -> int:
     parser.add_argument("--duration", type=float, default=0.0)
     parser.add_argument("--interval", type=float, default=1.0)
     parser.add_argument("--ready-file", default=None)
+    parser.add_argument("--pid", type=int, default=None)
+    parser.add_argument("--pid-file", default=None)
     args = parser.parse_args(argv)
-    run_monitor(args.output, args.duration, args.interval, args.ready_file)
+    run_monitor(
+        args.output, args.duration, args.interval, args.ready_file,
+        target_pid=args.pid, pid_file=args.pid_file,
+    )
     return 0
 
 

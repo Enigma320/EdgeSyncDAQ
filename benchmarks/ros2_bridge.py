@@ -146,6 +146,7 @@ def main(argv=None) -> int:
     captured_counts = {"camera_m": 0, "camera_t": 0}
     written_counts = {"camera_m": 0, "camera_t": 0}
     published_counts = {"/imu": 0}
+    dropped_counts = {"/imu": 0}
 
     def _encode_frame(img):
         # Use the same encoder settings as the EdgeSyncDAQ comparison path.
@@ -161,17 +162,24 @@ def main(argv=None) -> int:
             serialized = serialize_message(msg)
         except Exception:
             serialized = None
-        if serialized is not None:
-            record_ts = int(ts) if ts is not None else TimeKeeper.get_time_ns()
-            try:
-                write_q.put((topic, serialized, record_ts), timeout=0.01)
-            except queue.Full:
-                pass
+        if serialized is None:
+            if topic == "/imu":
+                dropped_counts["/imu"] += 1
+            return
+        record_ts = int(ts) if ts is not None else TimeKeeper.get_time_ns()
+        try:
+            write_q.put((topic, serialized, record_ts), timeout=0.01)
+        except queue.Full:
+            if topic == "/imu":
+                dropped_counts["/imu"] += 1
+            return
         if topic == "/imu":
             published_counts["/imu"] += 1
 
+    producers_done = threading.Event()
+
     def writer_loop():
-        while not stop.is_set() or not write_q.empty():
+        while not producers_done.is_set() or not write_q.empty():
             try:
                 topic, data, ts = write_q.get(timeout=0.1)
             except queue.Empty:
@@ -252,6 +260,27 @@ def main(argv=None) -> int:
             pass
 
     TimeKeeper.reset_anchor()
+    try:
+        sensor.flush_fifo()
+    except Exception:
+        pass
+    if gps is not None:
+        try:
+            gps.flush_buffer()
+        except Exception:
+            pass
+    for _cam, _frames in (
+        (cam, cfg.cam1_calibration_frames),
+        (cam2, cfg.cam2_calibration_frames),
+    ):
+        if _cam is None:
+            continue
+        try:
+            if hasattr(_cam, "reset_offset"):
+                _cam.reset_offset()
+            _cam.calibrate_offset(_frames)
+        except Exception:
+            pass
     try:
         stop = threading.Event()
 
@@ -416,8 +445,8 @@ def main(argv=None) -> int:
                         time.sleep(0.001)
 
 
-        threads = [
-            threading.Thread(target=writer_loop, daemon=True),
+        writer_thread = threading.Thread(target=writer_loop, daemon=True)
+        producer_threads = [
             threading.Thread(target=imu_loop, daemon=True),
             threading.Thread(target=mag_loop, daemon=True),
             threading.Thread(target=bmp_loop, daemon=True),
@@ -425,21 +454,25 @@ def main(argv=None) -> int:
             threading.Thread(target=board_loop, daemon=True),
         ]
         if cam is not None:
-            threads.append(
+            producer_threads.append(
                 threading.Thread(target=basler_cam_loop, daemon=True)
             )
         if cam2 is not None:
-            threads.append(
+            producer_threads.append(
                 threading.Thread(target=lwir_cam_loop, daemon=True)
             )
-        for thread in threads:
+        writer_thread.start()
+        for thread in producer_threads:
             thread.start()
         start = time.monotonic()
         while time.monotonic() - start < args.duration:
             rclpy.spin_once(node, timeout_sec=0.01)
         stop.set()
-        for thread in threads:
+        for thread in producer_threads:
             thread.join(timeout=30.0)
+        # Drain all frames queued by the producers before stopping the writer.
+        producers_done.set()
+        writer_thread.join(timeout=30.0)
     finally:
         try:
             summary = {
@@ -468,7 +501,10 @@ def main(argv=None) -> int:
                         - int(written_counts.get("camera_t", 0)),
                     ),
                 },
-                "sensors": {"imu_count": int(published_counts.get("/imu", 0))},
+                "sensors": {
+                    "imu_count": int(published_counts.get("/imu", 0)),
+                    "imu_write_drops": int(dropped_counts.get("/imu", 0)),
+                },
             }
             (out_dir / "record_summary.json").write_text(
                 json.dumps(summary, indent=2), encoding="utf-8"

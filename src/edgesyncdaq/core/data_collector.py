@@ -749,6 +749,9 @@ class DataCollector:
         self.frame_q = None
         self.stop_event = threading.Event()
         self._stop_lock = threading.Lock()
+        self._starting = False
+        self._start_done = threading.Event()
+        self._start_done.set()
         self.threads = []
         self._alive_threads = set()
         self.is_running = False
@@ -858,6 +861,11 @@ class DataCollector:
             self.stop_event = threading.Event()
         if self._stop_lock is None:
             self._stop_lock = threading.Lock()
+        if getattr(self, "_start_done", None) is None:
+            self._start_done = threading.Event()
+            self._start_done.set()
+        if not hasattr(self, "_starting"):
+            self._starting = False
         self.threads = []
         self._alive_threads = set()
         self.is_running = False
@@ -1118,13 +1126,15 @@ class DataCollector:
         if not getattr(self, "_opened", False):
             self.open()
         with self._stop_lock:
-            if self.is_running:
-                logger.warning("Data collector is already running")
+            if self.is_running or self._starting:
+                logger.warning("Data collector is already running or starting")
                 return False
             if getattr(self, "dry_run", False) and getattr(
                 self, "hil_simulate", False
             ):
                 return self._run_hil_simulation()
+            self._starting = True
+            self._start_done.clear()
             self.stop_event.clear()
             self.writer.producers_done.clear()
             self.writer.frame_producers_done.clear()
@@ -1205,6 +1215,10 @@ class DataCollector:
                     pass
             self.close_hardware()
             return False
+        finally:
+            with self._stop_lock:
+                self._starting = False
+                self._start_done.set()
 
     def stop_async(self):
         r"""Stop data collection and write the record summary.
@@ -1214,6 +1228,12 @@ class DataCollector:
         """
         # Set the event first so a stop during starting_delay cancels startup.
         self.stop_event.set()
+        with self._stop_lock:
+            starting = getattr(self, "_starting", False)
+            start_done = getattr(self, "_start_done", None)
+        if starting and start_done is not None:
+            # Wait for startup teardown to finish before stopping.
+            start_done.wait(timeout=120.0)
         if getattr(self, "_hil_completed", False):
             # Reset so the same collector can run a new session.
             self._hil_completed = False
@@ -1556,15 +1576,27 @@ class DataCollector:
             ret, grab = False, None
             try:
                 if period > 0:
-                    while not self.stop_event.is_set():
-                        ret, grab = cam.read()
-                        if not ret:
+                    # Drain skipped frames without decoding until the next
+                    # capture slot is due.
+                    while (
+                        not self.stop_event.is_set()
+                        and time.monotonic() < next_t
+                    ):
+                        try:
+                            ok, _img = cam.read(decode=False)
+                        except TypeError:
+                            ok, _img = cam.read()
+                        if not ok:
                             time.sleep(0.001)
-                            continue
-                        now = time.monotonic()
-                        if now >= next_t:
-                            next_t = max(next_t + period, now)
-                            break
+                    if self.stop_event.is_set():
+                        break
+                    # Decode the frame for this capture slot.
+                    ret, grab = cam.read()
+                    if not ret:
+                        time.sleep(0.001)
+                        continue
+                    now = time.monotonic()
+                    next_t = max(next_t + period, now)
                 else:
                     ret, grab = cam.read()
             except Exception as e:
@@ -1962,7 +1994,13 @@ class DataCollector:
             partial_samples_before = getattr(
                 self.sens, "fifo_partial_drain_samples", 0
             )
+            clamp_before = getattr(self.sens, "fifo_clamp_count", 0)
             samples = self.sens.read_fifo(max_samples=self.sens.fifo_max_samples if hasattr(self.sens, 'fifo_max_samples') else None)
+            new_clamps = (
+                getattr(self.sens, "fifo_clamp_count", 0) - clamp_before
+            )
+            if new_clamps > 0:
+                self.diag.increment('imu_fifo_clamp_count', new_clamps)
             new_partial = (
                 getattr(self.sens, "fifo_partial_drain_bursts", 0)
                 - partial_before
@@ -2367,6 +2405,17 @@ class DataCollector:
                         msg, thread=t.name,
                     )
                     self.diag.add_error(msg)
+        # Frames left in the shared-memory pipeline after its workers stop
+        # cannot be written. Count them as dropped so reconciliation holds.
+        if backend == "shm_process":
+            pipeline = getattr(writer, "_pipeline", None)
+            pending = (
+                int(getattr(pipeline, "pending", 0) or 0)
+                if pipeline is not None else 0
+            )
+            if pending > 0:
+                self.diag.increment('frames_dropped', pending)
+                self.diag.increment('frames_drain_dropped', pending)
         # 3. Now no more camera rows can arrive. End the sensor saver.
         writer.sensor_producers_done.set()
         if self.sensor_q is not None and any(

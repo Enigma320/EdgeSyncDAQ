@@ -9,6 +9,7 @@ import io
 import logging
 import multiprocessing as mp
 import os
+import queue
 import tarfile
 import threading
 import time
@@ -132,18 +133,58 @@ class FrameEncoder:
                 except Exception as exc:
                     logger.debug("TurboJPEG failed, using OpenCV: %s", exc)
         if cv2 is None:
+            pil_result = self._encode_jpeg_pil(arr)
+            if pil_result is not None:
+                return pil_result
             raise ImportError("cv2 is required for frame encoding")
         if arr.ndim == 3 and arr.shape[2] == 4:
             arr = arr[..., :3]
         arr = np.ascontiguousarray(arr)
-        ok, buf = cv2.imencode(
-            ".jpg",
-            arr,
-            [int(cv2.IMWRITE_JPEG_QUALITY), self.compression_quality],
-        )
+        try:
+            ok, buf = cv2.imencode(
+                ".jpg",
+                arr,
+                [int(cv2.IMWRITE_JPEG_QUALITY), self.compression_quality],
+            )
+        except Exception:
+            ok, buf = False, None
         if not ok:
+            pil_result = self._encode_jpeg_pil(arr)
+            if pil_result is not None:
+                return pil_result
             raise OSError("JPEG encoding failed")
         return _to_encoded_bytes(buf), ".jpg"
+
+    def _encode_jpeg_pil(self, arr):
+        r"""Encode one 8-bit frame with Pillow when OpenCV is unavailable."""
+        try:
+            from PIL import Image
+        except Exception:
+            return None
+        if arr.dtype != np.uint8:
+            return None
+        if arr.ndim == 3 and arr.shape[2] == 1:
+            arr = arr[:, :, 0]
+        if arr.ndim == 3 and arr.shape[2] == 4:
+            arr = arr[:, :, :3]
+        try:
+            if arr.ndim == 3:
+                img = Image.fromarray(
+                    np.ascontiguousarray(arr[:, :, ::-1]), mode="RGB"
+                )
+            elif arr.ndim == 2:
+                img = Image.fromarray(np.ascontiguousarray(arr), mode="L")
+            else:
+                return None
+            stream = io.BytesIO()
+            img.save(
+                stream,
+                format="JPEG",
+                quality=self.compression_quality,
+            )
+            return stream.getvalue(), ".jpg"
+        except Exception:
+            return None
 
 
 class FrameStore:
@@ -510,7 +551,10 @@ def _shm_worker_loop(
     encoder = FrameEncoder(compress_frames, quality, jpeg_encoder)
     attached: Dict[str, Any] = {}
     while not stop_event.is_set():
-        item = work_q.get()
+        try:
+            item = work_q.get(timeout=0.1)
+        except queue.Empty:
+            continue
         if item is None:
             break
         cam_key = slot_idx = typ = ts = camera_row = None
@@ -573,6 +617,8 @@ class ShmFramePipeline:
             workers. Default: ``(2, 3)``.
     """
 
+    PARTIAL_CRASH_GRACE_S = 1.5
+
     def __init__(
         self,
         data_dir,
@@ -603,6 +649,8 @@ class ShmFramePipeline:
         self.pending = 0
         self._pending_lock = threading.Lock()
         self.failed = 0
+        self._partial_crash_since: Optional[float] = None
+        self._last_result_time = 0.0
 
     def start(self) -> None:
         r"""Start the shared-memory encoder worker processes once.
@@ -757,6 +805,7 @@ class ShmFramePipeline:
             if isinstance(payload, str):
                 self.failed += 1
             self.pending = max(0, self.pending - 1)
+            self._last_result_time = time.monotonic()
         return item
 
     def close(self) -> None:
@@ -791,6 +840,7 @@ class ShmFramePipeline:
         self._rings.clear()
         with self._pending_lock:
             self.pending = 0
+            self._partial_crash_since = None
 
     def __enter__(self):
         self.start()
@@ -801,13 +851,37 @@ class ShmFramePipeline:
         return False
 
     def has_pending(self) -> bool:
-        r"""Return ``True`` while submitted frames wait for live workers."""
+        r"""Return ``True`` while submitted frames wait for live workers.
+
+        When only some workers are alive, keep returning ``True`` until no
+        result arrives for ``PARTIAL_CRASH_GRACE_S`` seconds, so surviving
+        workers can finish their in-flight frames before shutdown.
+        """
         with self._pending_lock:
             if self.pending <= 0:
+                self._partial_crash_since = None
                 return False
-        if self.processes and not any(
-            proc.is_alive() for proc in self.processes
-        ):
-            # A crashed worker will never return its slot.
-            return False
-        return True
+            last_result_time = self._last_result_time
+            if self.processes:
+                alive = [proc.is_alive() for proc in self.processes]
+                if not any(alive):
+                    # Every worker crashed; no result can return a slot.
+                    self._partial_crash_since = None
+                    return False
+                if not all(alive):
+                    now = time.monotonic()
+                    if not self.result_q.empty():
+                        self._partial_crash_since = now
+                        return True
+                    if self._partial_crash_since is None:
+                        self._partial_crash_since = now
+                        return True
+                    last_activity = max(
+                        self._partial_crash_since, last_result_time
+                    )
+                    if now - last_activity >= self.PARTIAL_CRASH_GRACE_S:
+                        # No worker result arrived during the grace window.
+                        return False
+                    return True
+                self._partial_crash_since = None
+            return True
