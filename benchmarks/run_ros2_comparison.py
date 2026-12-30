@@ -43,9 +43,13 @@ FIELDS = [
     "soc_temp_mean_c", "soc_temp_max_c", "throttled_any", "throttled_max",
     "sectors_written_delta", "write_amplification", "payload_bytes",
     "sector_write_mib_s", "disk_sync_seconds", "flush_seconds",
-    "cold_start_s", "imu_p99_jitter_ns", "imu_mean_hz", "imu_count",
-    "camera_drops", "frames_dropped", "frames_queue_dropped",
-    "basler_frames", "lwir_frames", "data_dir",
+    "cold_start_s", "imu_p50_jitter_ns", "imu_p95_jitter_ns",
+    "imu_p99_jitter_ns", "imu_p999_jitter_ns", "imu_mean_hz",
+    "imu_count", "frame_jitter_p50_ns", "frame_jitter_p95_ns",
+    "frame_jitter_p99_ns", "sensors_dropped", "cam1_grab_failures",
+    "published_imu_count", "published_basler_frames",
+    "published_lwir_frames", "camera_drops", "frames_dropped",
+    "frames_queue_dropped", "basler_frames", "lwir_frames", "data_dir",
 ]
 
 
@@ -84,8 +88,11 @@ def base_config(target_fps: float, duration: float, storage: str) -> Dict[str, A
         "frame_worker_backend": "thread",
         "safe_mode": False,
         "ensure_gps_lock": False,
-        "target_gps_rate": 1,
-        "gps_rate_hz": 1,
+        "target_imu_rate": 1000,
+        "target_mag_rate": 100,
+        "target_bmp_rate": 25,
+        "target_gps_rate": 5,
+        "gps_rate_hz": 5,
     })
     return cfg
 
@@ -129,6 +136,66 @@ def _find_latest_session(data_root: Path, since: float) -> Optional[Path]:
     return max(candidates, key=lambda p: p.stat().st_mtime)
 
 
+def _gap_jitter_stats_ns(timestamps: List[int]) -> Dict[str, float]:
+    """Return gap-deviation percentiles and mean sample rate from stamps."""
+    if len(timestamps) < 2:
+        return {}
+    ordered = sorted(int(ts) for ts in timestamps)
+    gaps = [b - a for a, b in zip(ordered, ordered[1:]) if b >= a]
+    if not gaps:
+        return {}
+    median_gap = statistics.median(gaps)
+    ordered_dev = sorted(abs(gap - median_gap) for gap in gaps)
+
+    def pct(q: float) -> float:
+        pos = (len(ordered_dev) - 1) * q
+        lo = int(pos)
+        hi = min(len(ordered_dev) - 1, lo + 1)
+        frac = pos - lo
+        return float(
+            ordered_dev[lo] * (1.0 - frac)
+            + ordered_dev[hi] * frac
+        )
+
+    result = {
+        "p50": pct(0.50),
+        "p95": pct(0.95),
+        "p99": pct(0.99),
+        "p999": pct(0.999),
+    }
+    mean_gap = sum(gaps) / len(gaps)
+    if mean_gap > 0:
+        result["mean_hz"] = 1e9 / mean_gap
+    return result
+
+
+def _frame_interval_jitter_ns(per_topic: Dict[str, List[int]]) -> Dict[str, float]:
+    """Return inter-frame jitter percentiles across camera streams."""
+    residuals: List[int] = []
+    for stamps in per_topic.values():
+        ordered = sorted(int(ts) for ts in stamps)
+        intervals = [b - a for a, b in zip(ordered, ordered[1:])]
+        if not intervals:
+            continue
+        reference = statistics.median(intervals)
+        residuals.extend(abs(item - reference) for item in intervals)
+    if not residuals:
+        return {}
+    ordered_res = sorted(residuals)
+
+    def pct(q: float) -> float:
+        pos = (len(ordered_res) - 1) * q
+        lo = int(pos)
+        hi = min(len(ordered_res) - 1, lo + 1)
+        frac = pos - lo
+        return float(
+            ordered_res[lo] * (1.0 - frac)
+            + ordered_res[hi] * frac
+        )
+
+    return {"p50": pct(0.50), "p95": pct(0.95), "p99": pct(0.99)}
+
+
 def analyze_session(session: Optional[Path]) -> Dict[str, Any]:
     result: Dict[str, Any] = {}
     if session is None or not session.is_dir():
@@ -151,21 +218,25 @@ def analyze_session(session: Optional[Path]) -> Dict[str, Any]:
     elif (session / "metadata.yaml").is_file():
         bag_dir = session
 
+    summary: Dict[str, Any] = {}
     summary_path = session / "record_summary.json"
     if summary_path.is_file():
         try:
-            summary = json.loads(summary_path.read_text(encoding="utf-8"))
+            loaded = json.loads(summary_path.read_text(encoding="utf-8"))
+            summary = loaded if isinstance(loaded, dict) else {}
         except Exception:
             summary = {}
-        frames = (
-            summary.get("frames")
-            if isinstance(summary, dict)
-            and isinstance(summary.get("frames"), dict)
-            else {}
-        )
+    frames = (
+        summary.get("frames")
+        if isinstance(summary.get("frames"), dict)
+        else {}
+    )
+    if frames:
         result["basler_frames"] = frames.get("basler_written", frames.get("basler_enqueued"))
         result["lwir_frames"] = frames.get("thermal_written", frames.get("thermal_enqueued"))
-        result["frames_dropped"] = frames.get("dropped", frames.get("frames_dropped"))
+        result["frames_dropped"] = frames.get(
+            "dropped", frames.get("frames_dropped")
+        )
         result["frames_queue_dropped"] = frames.get(
             "queue_dropped", frames.get("frames_queue_dropped")
         )
@@ -180,39 +251,42 @@ def analyze_session(session: Optional[Path]) -> Dict[str, Any]:
             else {}
         )
         result["imu_count"] = sensors.get("imu_count")
+        result["sensors_dropped"] = sensors.get(
+            "sensors_dropped", sensors.get("imu_write_drops", 0)
+        )
+        result["cam1_grab_failures"] = frames.get(
+            "basler_grab_failures", 0
+        )
     imu_path = session / "imu.csv"
-    gaps = []
-    last_ts = None
+    imu_timestamps = []
     try:
         with imu_path.open("r", encoding="utf-8", newline="") as handle:
             reader = csv.DictReader(handle)
             for row in reader:
                 try:
-                    ts = int(row.get("ts_ns"))
-                    if last_ts is not None:
-                        gap = ts - last_ts
-                        if gap >= 0:
-                            gaps.append(gap)
-                    last_ts = ts
+                    imu_timestamps.append(int(row.get("ts_ns")))
                 except (TypeError, ValueError):
                     pass
     except OSError:
         pass
-    if gaps:
-        median_gap = statistics.median(gaps)
-        deviations = [abs(gap - median_gap) for gap in gaps]
-        ordered = sorted(deviations)
-        idx = min(len(ordered) - 1, int(0.99 * (len(ordered) - 1)))
-        result["imu_p99_jitter_ns"] = ordered[idx]
-        mean_gap = sum(gaps) / len(gaps)
-        if mean_gap > 0:
-            result["imu_mean_hz"] = 1e9 / mean_gap
+    csv_stats = _gap_jitter_stats_ns(imu_timestamps)
+    if csv_stats:
+        result["imu_p50_jitter_ns"] = csv_stats["p50"]
+        result["imu_p95_jitter_ns"] = csv_stats["p95"]
+        result["imu_p99_jitter_ns"] = csv_stats["p99"]
+        result["imu_p999_jitter_ns"] = csv_stats["p999"]
+        if "mean_hz" in csv_stats:
+            result["imu_mean_hz"] = csv_stats["mean_hz"]
 
     # Published counts from the session summary stay visible beside the
     # actual bag-written counts below.
     result["published_imu_count"] = result.get("imu_count")
-    result["published_basler_frames"] = result.get("basler_frames")
-    result["published_lwir_frames"] = result.get("lwir_frames")
+    result["published_basler_frames"] = frames.get(
+        "basler_captured", result.get("basler_frames")
+    )
+    result["published_lwir_frames"] = frames.get(
+        "thermal_captured", result.get("lwir_frames")
+    )
 
     # Parse rosbag2 storage when present (ROS 2 sessions).
     rclpy_available = False
@@ -248,6 +322,9 @@ def analyze_session(session: Optional[Path]) -> Dict[str, Any]:
                     continue
             counts = {"/imu": 0, "/camera/frame_m": 0, "/camera/frame_t": 0}
             imu_ts = []
+            camera_ts: Dict[str, List[int]] = {
+                "/camera/frame_m": [], "/camera/frame_t": [],
+            }
             if reader is not None:
                 try:
                     while reader.has_next():
@@ -255,12 +332,19 @@ def analyze_session(session: Optional[Path]) -> Dict[str, Any]:
                         counts[topic] = counts.get(topic, 0) + 1
                         if topic == "/imu":
                             imu_ts.append(int(timestamp))
+                        elif topic in camera_ts:
+                            camera_ts[topic].append(int(timestamp))
                 except Exception:
                     pass
             if reader is not None:
                 result["imu_count"] = counts.get("/imu")
                 result["basler_frames"] = counts.get("/camera/frame_m")
                 result["lwir_frames"] = counts.get("/camera/frame_t")
+            frame_stats = _frame_interval_jitter_ns(camera_ts)
+            if frame_stats:
+                result["frame_jitter_p50_ns"] = frame_stats["p50"]
+                result["frame_jitter_p95_ns"] = frame_stats["p95"]
+                result["frame_jitter_p99_ns"] = frame_stats["p99"]
             # Prefer captured-vs-written counts from the ROS 2 bridge summary.
             summary_path = None
             if bag_dir is not None:
@@ -285,13 +369,22 @@ def analyze_session(session: Optional[Path]) -> Dict[str, Any]:
                         else {}
                     )
                     result["published_basler_frames"] = frames.get(
-                        "basler_written", result.get("basler_frames")
+                        "basler_captured",
+                        frames.get("basler_written", result.get("basler_frames")),
                     )
                     result["published_lwir_frames"] = frames.get(
-                        "thermal_written", result.get("lwir_frames")
+                        "thermal_captured",
+                        frames.get("thermal_written", result.get("lwir_frames")),
                     )
                     result["published_imu_count"] = ros_sensors.get(
                         "imu_count", result.get("imu_count")
+                    )
+                    result["sensors_dropped"] = ros_sensors.get(
+                        "sensors_dropped",
+                        ros_sensors.get("imu_write_drops", 0),
+                    )
+                    result["cam1_grab_failures"] = frames.get(
+                        "basler_grab_failures", 0
                     )
                     ros_camera_drops = int(frames.get("dropped", 0) or 0)
                 except Exception:
@@ -299,22 +392,14 @@ def analyze_session(session: Optional[Path]) -> Dict[str, Any]:
             result.setdefault("camera_drops", ros_camera_drops)
             result.setdefault("frames_dropped", ros_camera_drops)
             result.setdefault("frames_queue_dropped", 0)
-            if len(imu_ts) > 1:
-                gaps_bag = [b - a for a, b in zip(imu_ts, imu_ts[1:]) if b >= a]
-                if gaps_bag:
-                    median_gap_bag = statistics.median(gaps_bag)
-                    deviations_bag = [
-                        abs(gap - median_gap_bag) for gap in gaps_bag
-                    ]
-                    ordered_bag = sorted(deviations_bag)
-                    idxb = min(
-                        len(ordered_bag) - 1,
-                        int(0.99 * (len(ordered_bag) - 1)),
-                    )
-                    result["imu_p99_jitter_ns"] = ordered_bag[idxb]
-                    mean_gap_bag = sum(gaps_bag) / len(gaps_bag)
-                    if mean_gap_bag > 0:
-                        result["imu_mean_hz"] = 1e9 / mean_gap_bag
+            bag_stats = _gap_jitter_stats_ns(imu_ts)
+            if bag_stats:
+                result["imu_p50_jitter_ns"] = bag_stats["p50"]
+                result["imu_p95_jitter_ns"] = bag_stats["p95"]
+                result["imu_p99_jitter_ns"] = bag_stats["p99"]
+                result["imu_p999_jitter_ns"] = bag_stats["p999"]
+                if "mean_hz" in bag_stats:
+                    result["imu_mean_hz"] = bag_stats["mean_hz"]
     return result
 
 
@@ -326,6 +411,7 @@ def run_condition(
     data_root: Path,
     results_dir: Path,
     python_exe: str,
+    config_override: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     row: Dict[str, Any] = {field: None for field in FIELDS}
     row.update({
@@ -351,6 +437,11 @@ def run_condition(
         else "directory"
     )
     config = base_config(target_fps, duration, config_storage)
+    if config_override:
+        config.update(
+            {k: v for k, v in config_override.items() if k != "data_dir"}
+        )
+        config["duration"] = float(duration)
     config_path = run_dir / "config.json"
     config_path.write_text(json.dumps(config, indent=2), encoding="utf-8")
     monitor_dir = Path("/tmp") if Path("/tmp").is_dir() else run_dir

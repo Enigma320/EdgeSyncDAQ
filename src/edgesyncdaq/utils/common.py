@@ -127,6 +127,76 @@ def set_current_thread_affinity(cores):
         return False
 
 
+def apply_current_thread_scheduling(cores, policy="OTHER", priority=0):
+    r"""Apply CPU cores and scheduler policy to the calling thread.
+
+    Args:
+        cores (iterable[int]): Allowed CPU core numbers. A handler can use
+            one or more cores.
+        policy (str, optional): ``"OTHER"``, ``"FIFO"``, or ``"RR"``.
+            Default: ``"OTHER"``.
+        priority (int, optional): Scheduler priority. ``0`` for ``OTHER``,
+            ``1..99`` for ``FIFO`` and ``RR``. Default: ``0``.
+
+    Returns:
+        dict: Applied mapping with keys ``cores``, ``policy``, ``priority``,
+        ``effective_policy``, ``affinity_applied``, ``realtime_applied``,
+        and ``fallback``. A missing permission or unsupported platform is
+        recorded and does not raise.
+    """
+    core_list = sorted({int(core) for core in cores})
+    requested_policy = str(policy or "OTHER").upper()
+    if requested_policy not in {"OTHER", "FIFO", "RR"}:
+        requested_policy = "OTHER"
+    requested_priority = int(priority or 0)
+    affinity_applied = set_current_thread_affinity(core_list) if core_list else False
+    effective_policy = "OTHER"
+    realtime_applied = False
+    fallback = False
+    if requested_policy == "OTHER":
+        if hasattr(os, "sched_setscheduler") and hasattr(os, "SCHED_OTHER"):
+            try:
+                os.sched_setscheduler(
+                    0, os.SCHED_OTHER, os.sched_param(0)
+                )
+                effective_policy = "OTHER"
+            except (OSError, ValueError):
+                fallback = True
+    elif hasattr(os, "sched_setscheduler"):
+        policy_value = {
+            "FIFO": getattr(os, "SCHED_FIFO", None),
+            "RR": getattr(os, "SCHED_RR", None),
+        }.get(requested_policy)
+        try:
+            if policy_value is None:
+                raise OSError("policy unavailable")
+            os.sched_setscheduler(
+                0, policy_value, os.sched_param(requested_priority)
+            )
+            effective_policy = requested_policy
+            realtime_applied = True
+        except (OSError, ValueError):
+            fallback = True
+            try:
+                if hasattr(os, "SCHED_OTHER"):
+                    os.sched_setscheduler(
+                        0, os.SCHED_OTHER, os.sched_param(0)
+                    )
+            except (OSError, ValueError):
+                pass
+    else:
+        fallback = requested_policy != "OTHER"
+    return {
+        "cores": core_list,
+        "policy": requested_policy,
+        "priority": requested_priority,
+        "effective_policy": effective_policy,
+        "affinity_applied": bool(affinity_applied),
+        "realtime_applied": bool(realtime_applied),
+        "fallback": bool(fallback),
+    }
+
+
 def elevate_current_thread_priority(priority=1, nice_value=-5):
     r"""Try to give the calling thread a higher scheduling priority.
 

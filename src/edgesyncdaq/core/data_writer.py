@@ -76,10 +76,14 @@ class DataWriter:
     Args:
         max_flush_interval (float | None, optional): Max CSV flush interval in
             seconds. Default: ``None``.
-        frame_saver_cores (tuple[int, ...] | None, optional): CPU cores for
-            saver threads. Default: ``(2, 3)``.
-        pin_threads (bool, optional): Apply thread CPU affinity.
-            Default: ``True``.
+        frame_saver_cores (tuple[int, ...] | None, optional): Legacy CPU cores
+            for saver threads when ``handler_scheduler`` is not set.
+            Default: ``(2, 3)``.
+        pin_threads (bool, optional): Apply legacy thread CPU affinity when
+            ``handler_scheduler`` is not set. Default: ``True``.
+        handler_scheduler (callable | None, optional): Callback
+            ``(handler_name, thread_name)`` supplied by the collector to apply
+            the unified 12-handler CPU scheduling config. Default: ``None``.
         frame_storage (str, optional): ``directory``, ``blob``, ``tar``, or
             ``mcap``. Default: ``"directory"``.
         storage_buffer_bytes (int, optional): Stream buffer size in bytes.
@@ -141,6 +145,7 @@ class DataWriter:
         frame_worker_backend: str = "thread",
         jpeg_encoder: str = "opencv",
         shm_ring_slots: int = 32,
+        handler_scheduler: Optional[Any] = None,
         num_frame_saver_threads: int = 2,
     ) -> None:
         r"""Initialize the persistence writer (see class docstring for settings)."""
@@ -159,6 +164,7 @@ class DataWriter:
         self.max_flush_interval = max_flush_interval
         self.frame_saver_cores = frame_saver_cores
         self.pin_threads = bool(pin_threads)
+        self.handler_scheduler = handler_scheduler
         self.frame_storage = str(frame_storage or "directory").lower()
         self.storage_buffer_bytes = int(storage_buffer_bytes)
         self.fsync_mode = str(fsync_mode or "end").lower()
@@ -705,7 +711,11 @@ class DataWriter:
         if self.frame_q is None:
             return
 
-        if getattr(self, "pin_threads", True) and self.frame_saver_cores:
+        if (
+            self.handler_scheduler is None
+            and getattr(self, "pin_threads", True)
+            and self.frame_saver_cores
+        ):
             set_current_thread_affinity(self.frame_saver_cores)
 
         if self.frame_worker_backend == "shm_process":
@@ -714,6 +724,122 @@ class DataWriter:
                 self._pipeline_saver_loop(stop_event, pipeline)
                 return
 
+        if self.handler_scheduler is None:
+            try:
+                while True:
+                    timeout = 0.05 if stop_event.is_set() else 0.1
+                    try:
+                        first = self.frame_q.get(timeout=timeout)
+                    except queue.Empty:
+                        if (
+                            (
+                                self.frame_producers_done.is_set()
+                                or self.producers_done.is_set()
+                            )
+                            and self.frame_q.empty()
+                        ):
+                            break
+                        continue
+                    if first is None:
+                        # EOS sentinel: the producer threads have stopped.
+                        break
+
+                    batch = [first]
+                    eos = False
+                    for _ in range(
+                        max(0, self.frame_writer_batch_size - 1)
+                    ):
+                        try:
+                            extra = self.frame_q.get_nowait()
+                        except queue.Empty:
+                            break
+                        if extra is None:
+                            eos = True
+                            break
+                        batch.append(extra)
+
+                    for item in batch:
+                        if len(item) == 4:
+                            typ, data, ts, camera_row = item
+                        else:
+                            typ, data, ts = item
+                            camera_row = None
+                        try:
+                            storage_info = self._save_frame(typ, data, ts)
+                        except Exception as save_err:
+                            self._log_error(
+                                f"[DataWriter] Failed to save frame {ts}: "
+                                f"{save_err}",
+                                drop_key='frames_dropped',
+                                event_type='frame_write_failed',
+                                imtype=typ, ts=ts, error=str(save_err),
+                            )
+                            self._inc_diag(f'{typ}_write_failures')
+                        else:
+                            if camera_row is not None:
+                                self.write_camera_payload(
+                                    self.extend_camera_row(
+                                        camera_row, storage_info
+                                    )
+                                )
+                    if eos:
+                        break
+            except Exception as e:
+                self._log_error(
+                    f"[DataWriter] Frame saver loop error: {e}",
+                    event_type='frame_saver_failed', error=str(e),
+                )
+            return
+
+        # Unified scheduling: encode and write run as separate workers so each
+        # thread applies its handler mapping once instead of once per frame.
+        encoded_q: queue.Queue = queue.Queue(maxsize=16)
+
+        def _writer_worker():
+            self.handler_scheduler(
+                "frame_writer", threading.current_thread().name
+            )
+            while True:
+                item = encoded_q.get()
+                if item is None:
+                    return
+                kind, typ, ts, camera_row, payload, ext = item
+                if kind == "error":
+                    self._log_error(
+                        f"[DataWriter] Failed to save frame {ts}: {payload}",
+                        drop_key='frames_dropped',
+                        event_type='frame_write_failed',
+                        imtype=typ, ts=ts, error=str(payload),
+                    )
+                    self._inc_diag(f'{typ}_write_failures')
+                    continue
+                try:
+                    storage_info = self._save_encoded_frame(
+                        typ, int(ts), payload, ext
+                    )
+                except Exception as save_err:
+                    self._log_error(
+                        f"[DataWriter] Failed to save frame {ts}: {save_err}",
+                        drop_key='frames_dropped',
+                        event_type='frame_write_failed',
+                        imtype=typ, ts=ts, error=str(save_err),
+                    )
+                    self._inc_diag(f'{typ}_write_failures')
+                else:
+                    if camera_row is not None:
+                        self.write_camera_payload(
+                            self.extend_camera_row(
+                                camera_row, storage_info
+                            )
+                        )
+
+        writer_thread = threading.Thread(
+            target=_writer_worker,
+            name=f"{threading.current_thread().name}_writer",
+            daemon=True,
+        )
+        writer_thread.start()
+        last_encode_handler = None
         try:
             while True:
                 timeout = 0.05 if stop_event.is_set() else 0.1
@@ -730,7 +856,6 @@ class DataWriter:
                         break
                     continue
                 if first is None:
-                    # EOS sentinel: the producer threads have stopped.
                     break
 
                 batch = [first]
@@ -751,23 +876,27 @@ class DataWriter:
                     else:
                         typ, data, ts = item
                         camera_row = None
-                    try:
-                        storage_info = self._save_frame(typ, data, ts)
-                    except Exception as save_err:
-                        self._log_error(
-                            f"[DataWriter] Failed to save frame {ts}: {save_err}",
-                            drop_key='frames_dropped',
-                            event_type='frame_write_failed',
-                            imtype=typ, ts=ts, error=str(save_err),
+                    encode_handler = (
+                        "basler_encode" if typ == "frame_m"
+                        else "lwir_encode"
+                    )
+                    if encode_handler != last_encode_handler:
+                        self.handler_scheduler(
+                            encode_handler,
+                            threading.current_thread().name,
                         )
-                        self._inc_diag(f'{typ}_write_failures')
+                        last_encode_handler = encode_handler
+                    try:
+                        payload, ext = self.encoder.encode(data, typ)
+                    except Exception as save_err:
+                        encoded_q.put((
+                            "error", typ, ts, camera_row,
+                            str(save_err), None,
+                        ))
                     else:
-                        if camera_row is not None:
-                            self.write_camera_payload(
-                                self.extend_camera_row(
-                                    camera_row, storage_info
-                                )
-                            )
+                        encoded_q.put((
+                            "frame", typ, ts, camera_row, payload, ext,
+                        ))
                 if eos:
                     break
         except Exception as e:
@@ -775,6 +904,9 @@ class DataWriter:
                 f"[DataWriter] Frame saver loop error: {e}",
                 event_type='frame_saver_failed', error=str(e),
             )
+        finally:
+            encoded_q.put(None)
+            writer_thread.join()
 
     def _pipeline_saver_loop(self, stop_event, pipeline):
         """Consume encoded results from shared-memory worker processes."""

@@ -1,8 +1,31 @@
 API Reference
 =============
 
+Top-level modules
+-----------------
+
+.. automodule:: edgesyncdaq.dataset
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+.. automodule:: edgesyncdaq.verify
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
 Core
 ----
+
+.. automodule:: edgesyncdaq.core.backend_dispatch
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+.. automodule:: edgesyncdaq.core.config
+   :members:
+   :undoc-members:
+   :show-inheritance:
 
 .. automodule:: edgesyncdaq.core.data_collector
    :members:
@@ -19,7 +42,42 @@ Core
    :undoc-members:
    :show-inheritance:
 
+.. automodule:: edgesyncdaq.core.frame_storage
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+.. automodule:: edgesyncdaq.core.gc_controller
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+.. automodule:: edgesyncdaq.core.hil_simulator
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+.. automodule:: edgesyncdaq.core.imu_calibration
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+.. automodule:: edgesyncdaq.core.manifest
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+.. automodule:: edgesyncdaq.core.offline_refine
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
 .. automodule:: edgesyncdaq.core.post_processor
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+.. automodule:: edgesyncdaq.core.preflight
    :members:
    :undoc-members:
    :show-inheritance:
@@ -31,6 +89,11 @@ Core
 
 Hardware
 --------
+
+.. automodule:: edgesyncdaq.core.hardware.protocol
+   :members:
+   :undoc-members:
+   :show-inheritance:
 
 .. automodule:: edgesyncdaq.core.hardware.camera_handler
    :members:
@@ -57,6 +120,11 @@ Hardware
    :undoc-members:
    :show-inheritance:
 
+.. automodule:: edgesyncdaq.core.hardware.ubx_protocol
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
 .. automodule:: edgesyncdaq.core.hardware.board_handler
    :members:
    :undoc-members:
@@ -70,7 +138,23 @@ Utilities
    :undoc-members:
    :show-inheritance:
 
+.. automodule:: edgesyncdaq.utils.connectivity_check
+   :members:
+   :undoc-members:
+   :show-inheritance:
+   :noindex:
+
 .. automodule:: edgesyncdaq.utils.file_lock
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+.. automodule:: edgesyncdaq.utils.force_release
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+.. automodule:: edgesyncdaq.utils.process_check
    :members:
    :undoc-members:
    :show-inheritance:
@@ -80,7 +164,12 @@ Utilities
    :undoc-members:
    :show-inheritance:
 
-.. automodule:: edgesyncdaq.utils.force_release
+.. automodule:: edgesyncdaq.utils.session_reader
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+.. automodule:: edgesyncdaq.utils.structured_log
    :members:
    :undoc-members:
    :show-inheritance:

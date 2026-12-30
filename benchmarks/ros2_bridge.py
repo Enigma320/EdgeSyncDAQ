@@ -145,8 +145,10 @@ def main(argv=None) -> int:
     write_q: "queue.Queue" = queue.Queue(maxsize=1000)
     captured_counts = {"camera_m": 0, "camera_t": 0}
     written_counts = {"camera_m": 0, "camera_t": 0}
-    published_counts = {"/imu": 0}
-    dropped_counts = {"/imu": 0}
+    published_counts: dict[str, int] = {}
+    dropped_counts: dict[str, int] = {}
+    camera_queue_dropped = 0
+    grab_failures = 0
 
     def _encode_frame(img):
         # Use the same encoder settings as the EdgeSyncDAQ comparison path.
@@ -157,24 +159,26 @@ def main(argv=None) -> int:
     def publish(topic: str, msg, ts=None):
         # Publish to the ROS 2 middleware on the capture path; decouple the
         # rosbag2 disk write to a dedicated writer thread via write_q.
+        nonlocal camera_queue_dropped
         publishers[topic].publish(msg)
         try:
             serialized = serialize_message(msg)
         except Exception:
             serialized = None
         if serialized is None:
-            if topic == "/imu":
-                dropped_counts["/imu"] += 1
+            dropped_counts[topic] = dropped_counts.get(topic, 0) + 1
+            if topic.startswith("/camera/"):
+                camera_queue_dropped += 1
             return
         record_ts = int(ts) if ts is not None else TimeKeeper.get_time_ns()
         try:
             write_q.put((topic, serialized, record_ts), timeout=0.01)
         except queue.Full:
-            if topic == "/imu":
-                dropped_counts["/imu"] += 1
+            dropped_counts[topic] = dropped_counts.get(topic, 0) + 1
+            if topic.startswith("/camera/"):
+                camera_queue_dropped += 1
             return
-        if topic == "/imu":
-            published_counts["/imu"] += 1
+        published_counts[topic] = published_counts.get(topic, 0) + 1
 
     producers_done = threading.Event()
 
@@ -291,7 +295,7 @@ def main(argv=None) -> int:
                 else:
                     samples = sensor.read_direct() or []
                 if not samples:
-                    time.sleep(0.001)
+                    time.sleep(0.008 if cfg.use_imu_FIFO else 0.0005)
                     continue
                 for sample in samples:
                     if sample:
@@ -338,6 +342,8 @@ def main(argv=None) -> int:
                     next_t = time.monotonic()
 
         def gps_loop():
+            period = 1.0 / max(1, int(cfg.gps_rate_hz or 1))
+            next_t = time.monotonic()
             while not stop.is_set() and gps is not None:
                 try:
                     data = gps.read_gps_data()
@@ -351,7 +357,12 @@ def main(argv=None) -> int:
                         float(data.get("altitude") or 0.0),
                     ]
                     publish("/gps", msg)
-                time.sleep(0.2)
+                next_t += period
+                delay = next_t - time.monotonic()
+                if delay > 0:
+                    stop.wait(delay)
+                else:
+                    next_t = time.monotonic()
 
         def board_loop():
             while not stop.is_set() and board is not None:
@@ -388,6 +399,7 @@ def main(argv=None) -> int:
             return time.monotonic()
 
         def basler_cam_loop():
+            nonlocal grab_failures
             period = (
                 1.0 / float(cfg.cam1_fps_limit)
                 if cfg.cam1_fps_limit else 0.0
@@ -411,6 +423,7 @@ def main(argv=None) -> int:
                     if grab is not None:
                         grab.Release()
                 except Exception:
+                    grab_failures += 1
                     time.sleep(0.001)
                     continue
                 next_t = _pace(next_t, period)
@@ -491,6 +504,8 @@ def main(argv=None) -> int:
                         int(captured_counts.get("camera_t", 0))
                         - int(written_counts.get("camera_t", 0)),
                     ),
+                    "queue_dropped": int(camera_queue_dropped),
+                    "basler_grab_failures": int(grab_failures),
                     "dropped": max(
                         0,
                         int(captured_counts.get("camera_m", 0))
@@ -503,7 +518,15 @@ def main(argv=None) -> int:
                 },
                 "sensors": {
                     "imu_count": int(published_counts.get("/imu", 0)),
+                    "mag_count": int(published_counts.get("/mag", 0)),
+                    "bmp_count": int(published_counts.get("/bmp", 0)),
+                    "gps_count": int(published_counts.get("/gps", 0)),
+                    "board_count": int(published_counts.get("/board", 0)),
                     "imu_write_drops": int(dropped_counts.get("/imu", 0)),
+                    "sensors_dropped": int(sum(
+                        count for topic, count in dropped_counts.items()
+                        if not topic.startswith("/camera/")
+                    )),
                 },
             }
             (out_dir / "record_summary.json").write_text(

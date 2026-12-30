@@ -1,7 +1,10 @@
 r"""Streamlit control center for EdgeSyncDAQ.
 
-The UI reads state files and sends start/stop commands. It never opens
-hardware directly; the collector daemon owns all hardware.
+The UI reads ``state/collector_settings.json`` for default values and sends
+start/stop commands through state files. It never opens hardware directly;
+the collector daemon owns all hardware. The Control Panel selects the
+runtime backend (python, cpp, or rust), the 12-handler CPU scheduling
+preset, and the deterministic HIL simulation settings.
 """
 import json
 import logging
@@ -74,6 +77,9 @@ if 'sensor_data_history' not in st.session_state:
         'mag': deque(maxlen=100)       # Store last 100 magnetometer readings
     }
 
+if 'sensor_last_stamps' not in st.session_state:
+    st.session_state.sensor_last_stamps = {}
+
 # Custom CSS
 st.markdown("""
 <style>
@@ -144,6 +150,38 @@ def _to_float(value):
     except (TypeError, ValueError):
         return None
     return number if number == number and abs(number) != float("inf") else None
+
+
+def _as_float(value, default=0.0):
+    """Return a finite float, or ``default`` for missing or bad values."""
+    number = _to_float(value)
+    return default if number is None else number
+
+
+def _as_int(value, default=0):
+    """Return an int, or ``default`` for missing or bad values."""
+    number = _to_float(value)
+    return int(number) if number is not None else default
+
+
+def _fmt_count(value):
+    """Format a count with thousands separators, or return ``N/A``."""
+    number = _to_float(value)
+    return f"{int(number):,}" if number is not None else "N/A"
+
+
+def _record_live_sample(key, stamp, record):
+    """Store one new live sample and skip repeated rows from the CSV tail."""
+    history = st.session_state.sensor_data_history.get(key)
+    if history is None:
+        return False
+    stamps = st.session_state.setdefault('sensor_last_stamps', {})
+    if stamp is not None and stamps.get(key) == stamp:
+        return False
+    if stamp is not None:
+        stamps[key] = stamp
+    history.append(record)
+    return True
 
 
 def get_current_state():
@@ -319,6 +357,7 @@ def get_latest_bmp_data(data_dir=DATA_DIR, state=None):
             # Ensure it's valid data and not the header row
             if len(parts) >= 3 and parts[0] != 'ts_ns': 
                 return {
+                    'timestamp': parts[0],
                     'temp': float(parts[1]),
                     'pressure': float(parts[2])
                 }
@@ -350,6 +389,7 @@ def get_latest_gps_data(data_dir=DATA_DIR, state=None):
             last_line = last_line.strip().split(',')
             if len(last_line) >= 8 and last_line[0] != 'ts_ns':
                 return {
+                    'timestamp': last_line[0],
                     'latitude': last_line[1],
                     'longitude': last_line[2],
                     'altitude': last_line[3],
@@ -387,7 +427,10 @@ def get_latest_mag_data(data_dir=DATA_DIR, state=None):
             
             parts = last_line.strip().split(',')
             if len(parts) >= 4 and parts[0] != 'ts_ns':
-                return {'x': parts[1], 'y': parts[2], 'z': parts[3]}
+                return {
+                    'timestamp': parts[0],
+                    'x': parts[1], 'y': parts[2], 'z': parts[3],
+                }
     except Exception as e:
         logger.error(f"Error reading mag.csv: {e}")
     return None
@@ -900,9 +943,19 @@ with tab1:
             )
 
     with st.expander("🧩 CPU Affinity & Thread Priority", expanded=False):
+        unified_scheduling_active = (
+            cfg_default.get("cpu_scheduling") is not None
+        )
+        if unified_scheduling_active:
+            st.info(
+                "Unified cpu_scheduling is active. It overrides these legacy "
+                "pinning fields. Change them on the Native Backend & CPU "
+                "Scheduling panel."
+            )
         pin_threads = st.checkbox(
             "Enable core-isolated acquisition (pin threads)",
             value=bool(cfg_default.get("pin_threads", True)),
+            disabled=unified_scheduling_active,
             help="Uncheck to use the default Linux CFS scheduler without pinning."
         )
         acq_cfg = cfg_default.get("acquisition_cores", [0, 1])
@@ -914,19 +967,113 @@ with tab1:
         acq_cores_str = st.text_input(
             "Acquisition thread cores (comma-separated)",
             value=",".join(str(c) for c in acq_cfg),
-            disabled=not pin_threads,
+            disabled=unified_scheduling_active or not pin_threads,
             help="Low-latency threads: imu_fifo, basler_loop, lwir_loop."
         )
         saver_cores_str = st.text_input(
             "Frame/sensor saver cores (comma-separated)",
             value=",".join(str(c) for c in saver_cfg),
-            disabled=not pin_threads,
+            disabled=unified_scheduling_active or not pin_threads,
             help="Heavy JPEG/PNG workers and sensor saver."
         )
         elevate_imu_priority = st.checkbox(
             "Elevate low-latency thread priority when permitted",
             value=bool(cfg_default.get("elevate_imu_priority", True)),
-            disabled=not pin_threads
+            disabled=unified_scheduling_active or not pin_threads
+        )
+
+    with st.expander("🧠 Native Backend & CPU Scheduling", expanded=False):
+        backend_options = ["python", "cpp", "rust"]
+        backend_default = str(cfg_default.get("backend", "python")).lower()
+        if backend_default not in backend_options:
+            backend_default = "python"
+        backend = st.selectbox(
+            "Collector backend",
+            options=backend_options,
+            index=backend_options.index(backend_default),
+            help="python: reference daemon. cpp/rust: native daemon with 12 CPU handlers."
+        )
+        native_binary_path_text = st.text_input(
+            "Native binary path (optional)",
+            value=str(cfg_default.get("native_binary_path") or ""),
+            disabled=backend == "python",
+            help="Leave empty to use the default build path for the selected backend."
+        )
+        native_binary_path = native_binary_path_text.strip() or None
+
+        sched_cfg = cfg_default.get("cpu_scheduling") or {}
+        if not isinstance(sched_cfg, dict):
+            sched_cfg = {}
+        existing_handlers = sched_cfg.get("handlers")
+        if not isinstance(existing_handlers, dict):
+            existing_handlers = {}
+        sched_presets = [
+            "unpinned", "subsystem", "hybrid_recommended", "pipeline", "custom"
+        ]
+        sched_preset_default = str(
+            sched_cfg.get("preset", "hybrid_recommended")
+        ).lower()
+        if sched_preset_default not in sched_presets:
+            sched_preset_default = "hybrid_recommended"
+        cpu_preset = st.selectbox(
+            "CPU scheduling preset",
+            options=sched_presets,
+            index=sched_presets.index(sched_preset_default),
+            disabled=backend == "python",
+            help="Maps the 12 native handlers to CPU cores and scheduler policies."
+        )
+        mlock_ram = st.checkbox(
+            "Lock native memory in RAM (mlockall)",
+            value=bool(sched_cfg.get("mlock_ram", True)),
+            disabled=backend == "python",
+            help="Call mlockall after native buffers are allocated to avoid page faults."
+        )
+        spi0_shared_thread = st.checkbox(
+            "Keep shared-SPI0 compatibility flag (metadata only)",
+            value=bool(sched_cfg.get("spi0_shared_thread", True)),
+            disabled=backend == "python",
+            help=(
+                "Schema compatibility flag. Native daemons always run "
+                "separate IMU, magnetometer, and barometer threads that "
+                "share one SPI0 bus behind a mutex."
+            )
+        )
+
+    with st.expander("🧪 HIL Simulation", expanded=False):
+        hil_simulate = st.checkbox(
+            "Use deterministic HIL simulation (no hardware)",
+            value=bool(cfg_default.get("hil_simulate", False)),
+            help="Run the collector with simulated sensors and cameras."
+        )
+        hil_seed = st.number_input(
+            "HIL seed", min_value=0, max_value=2147483647,
+            value=int(cfg_default.get("hil_seed", 12345)), step=1,
+            disabled=not hil_simulate
+        )
+        hil_jitter_ns = st.number_input(
+            "HIL jitter (ns)", min_value=0, max_value=1000000000,
+            value=int(cfg_default.get("hil_jitter_ns", 50000)), step=1000,
+            disabled=not hil_simulate
+        )
+        hil_clock_drift_ppm = st.number_input(
+            "HIL clock drift (ppm)", min_value=0.0, max_value=1000.0,
+            value=float(cfg_default.get("hil_clock_drift_ppm", 5.0)),
+            step=0.1, disabled=not hil_simulate
+        )
+        hil_usb_stall_prob = st.number_input(
+            "HIL USB stall probability", min_value=0.0, max_value=1.0,
+            value=float(cfg_default.get("hil_usb_stall_prob", 0.0)),
+            step=0.01, disabled=not hil_simulate
+        )
+        hil_usb_stall_ms = st.number_input(
+            "HIL USB stall duration (ms)", min_value=0.0, max_value=60000.0,
+            value=float(cfg_default.get("hil_usb_stall_ms", 120.0)),
+            step=10.0, disabled=not hil_simulate
+        )
+        hil_disk_latency_ms = st.number_input(
+            "HIL disk latency (ms)", min_value=0.0, max_value=60000.0,
+            value=float(cfg_default.get("hil_disk_latency_ms", 0.5)),
+            step=0.5, disabled=not hil_simulate
         )
 
     def _parse_cores(text, default):
@@ -1075,6 +1222,25 @@ with tab1:
                 'acquisition_cores': acquisition_cores,
                 'frame_saver_cores': frame_saver_cores,
                 'elevate_imu_priority': elevate_imu_priority,
+                'backend': backend,
+                'native_binary_path': native_binary_path,
+                'cpu_scheduling': {
+                    'preset': cpu_preset,
+                    'mlock_ram': mlock_ram,
+                    'spi0_shared_thread': spi0_shared_thread,
+                    **(
+                        {'handlers': existing_handlers}
+                        if cpu_preset == 'custom' and existing_handlers
+                        else {}
+                    ),
+                },
+                'hil_simulate': hil_simulate,
+                'hil_seed': int(hil_seed),
+                'hil_jitter_ns': int(hil_jitter_ns),
+                'hil_clock_drift_ppm': float(hil_clock_drift_ppm),
+                'hil_usb_stall_prob': float(hil_usb_stall_prob),
+                'hil_usb_stall_ms': float(hil_usb_stall_ms),
+                'hil_disk_latency_ms': float(hil_disk_latency_ms),
                 'safe_mode': safe_mode,
                 'dry_run': dry_run,
             }
@@ -1139,8 +1305,12 @@ with tab2:
         current_state = get_current_state()
         current_status = current_state.get('status', 'idle')
 
-        # Clear live plot history when a new recording starts.
-        active_start = current_state.get('start_time')
+        # Clear live plot history when a new recording starts. Native states
+        # have no start_time, so the session data_dir also marks a new run.
+        active_start = (
+            current_state.get('start_time'),
+            current_state.get('data_dir'),
+        )
         if active_start != st.session_state.get('active_start_time'):
             st.session_state.active_start_time = active_start
             st.session_state.queue_history = {
@@ -1152,14 +1322,21 @@ with tab2:
                 'gps': deque(maxlen=100),
                 'mag': deque(maxlen=100),
             }
+            st.session_state.sensor_last_stamps = {}
 
         if current_status == 'running':
-            st.session_state.queue_history['sensor'].append(current_state.get('sensor_queue_size', 0))
-            st.session_state.queue_history['frame'].append(current_state.get('frame_queue_size', 0))
+            st.session_state.queue_history['sensor'].append(
+                _as_float(current_state.get('sensor_queue_size', 0))
+            )
+            st.session_state.queue_history['frame'].append(
+                _as_float(current_state.get('frame_queue_size', 0))
+            )
       
             st.subheader("Recording Progress")
-            elapsed = current_state.get('elapsed_time', 0)
-            duration_val = current_state.get('duration', 0)
+            backend_name = str(current_state.get('backend') or 'python')
+            st.caption(f"Backend: {backend_name}")
+            elapsed = _as_float(current_state.get('elapsed_time', 0))
+            duration_val = _as_float(current_state.get('duration', 0))
             progress = min(elapsed / duration_val, 1.0) if duration_val > 0 else 0
 
             pcol1, pcol2 = st.columns([4, 1])
@@ -1190,7 +1367,7 @@ with tab2:
                 accel = latest_imu["accel"]
                 gyro = latest_imu["gyro"]
 
-                st.session_state.sensor_data_history['imu'].append({
+                _record_live_sample('imu', latest_imu.get('timestamp'), {
                     "time": now,
                     "ax": accel["x"],
                     "ay": accel["y"],
@@ -1206,7 +1383,7 @@ with tab2:
                 my = _to_float(latest_mag.get("y"))
                 mz = _to_float(latest_mag.get("z"))
                 if mx is not None and my is not None and mz is not None:
-                    st.session_state.sensor_data_history['mag'].append({
+                    _record_live_sample('mag', latest_mag.get('timestamp'), {
                         "time": now,
                         "mx": mx,
                         "my": my,
@@ -1215,11 +1392,23 @@ with tab2:
 
 
             if latest_bmp:
-                st.session_state.sensor_data_history['bmp'].append({
+                _record_live_sample('bmp', latest_bmp.get('timestamp'), {
                     "time": now,
                     "temp": latest_bmp["temp"],
                     "pressure": latest_bmp["pressure"]
                 })
+
+            if latest_gps:
+                gps_lat = _to_float(latest_gps.get('latitude'))
+                gps_lon = _to_float(latest_gps.get('longitude'))
+                if gps_lat is not None and gps_lon is not None:
+                    _record_live_sample('gps', latest_gps.get('timestamp'), {
+                        "time": now,
+                        "lat": gps_lat,
+                        "lon": gps_lon,
+                        "alt": _to_float(latest_gps.get('altitude')),
+                        "sats": _to_float(latest_gps.get('num_sats')),
+                    })
             if latest_imu:
                 accel = latest_imu['accel']
                 gyro = latest_imu['gyro']
@@ -1329,32 +1518,32 @@ with tab2:
             with p1:
                 st.metric(
                     "📷 Camera 1",
-                    f"{current_state.get('frame_m_count', 0):,}",
-                    f"{current_state.get('camera1_enqueue_fps', 0):.1f} FPS"
+                    f"{_as_int(current_state.get('frame_m_count', 0)):,}",
+                    f"{_as_float(current_state.get('camera1_enqueue_fps', 0)):.1f} FPS"
                 )
 
             with p2:
                 st.metric(
                     "🌡️ Camera 2",
-                    f"{current_state.get('frame_t_count', 0):,}",
-                    f"{current_state.get('camera2_enqueue_fps', 0):.1f} FPS"
+                    f"{_as_int(current_state.get('frame_t_count', 0)):,}",
+                    f"{_as_float(current_state.get('camera2_enqueue_fps', 0)):.1f} FPS"
                 )
 
             with p3:
                 st.metric(
                     "📥 Overall Enqueue",
-                    f"{current_state.get('overall_enqueue_fps', 0):.1f} FPS"
+                    f"{_as_float(current_state.get('overall_enqueue_fps', 0)):.1f} FPS"
                 )
 
             with p4:
                 st.metric(
                     "💾 Frame Write",
-                    f"{current_state.get('frame_write_fps', 0):.1f} FPS"
+                    f"{_as_float(current_state.get('frame_write_fps', 0)):.1f} FPS"
                 )
 
             with p5:
-                queue_drops = current_state.get('frames_queue_dropped', 0) or 0
-                other_drops = current_state.get('frames_dropped', 0) or 0
+                queue_drops = _as_int(current_state.get('frames_queue_dropped', 0))
+                other_drops = _as_int(current_state.get('frames_dropped', 0))
                 st.metric(
                     "⚠️ Frames Dropped",
                     f"{queue_drops + other_drops:,}",
@@ -1366,34 +1555,34 @@ with tab2:
             with s1:
                 st.metric(
                     "📱 IMU",
-                    f"{current_state.get('imu_count', 0):,}",
-                    f"{current_state.get('imu_rate', 0):.0f} Hz"
+                    f"{_as_int(current_state.get('imu_count', 0)):,}",
+                    f"{_as_float(current_state.get('imu_rate', 0)):.0f} Hz"
                 )
 
             with s2:
                 st.metric(
                     "🧭 Magnetometer",
-                    f"{current_state.get('mag_count', 0):,}",
-                    f"{current_state.get('mag_rate', 0):.0f} Hz"
+                    f"{_as_int(current_state.get('mag_count', 0)):,}",
+                    f"{_as_float(current_state.get('mag_rate', 0)):.0f} Hz"
                 )
 
             with s3:
                 st.metric(
                     "🌡️ Barometer",
-                    f"{current_state.get('bmp_count', 0):,}",
-                    f"{current_state.get('bmp_rate', 0):.0f} Hz"
+                    f"{_as_int(current_state.get('bmp_count', 0)):,}",
+                    f"{_as_float(current_state.get('bmp_rate', 0)):.0f} Hz"
                 )
 
             with s4:
                 st.metric(
                     "📍 GPS",
-                    f"{current_state.get('gps_count', 0):,}"
+                    f"{_as_int(current_state.get('gps_count', 0)):,}"
                 )
 
             with s5:
                 st.metric(
                     "⚠️ Sensors Dropped",
-                    f"{current_state.get('sensors_dropped', 0):,}"
+                    f"{_as_int(current_state.get('sensors_dropped', 0)):,}"
                 )
             
             
@@ -1401,13 +1590,21 @@ with tab2:
             st.markdown("---")
             st.subheader("📈 Camera Pipeline Performance")
 
-            enqueue_history = current_state.get(
-                'overall_enqueue_fps_history', []
-            )
+            enqueue_history = [
+                item for item in (
+                    current_state.get('overall_enqueue_fps_history') or []
+                )
+                if isinstance(item, dict)
+                and 'timestamp' in item and 'value' in item
+            ]
 
-            write_history = current_state.get(
-                'frame_write_fps_history', []
-            )
+            write_history = [
+                item for item in (
+                    current_state.get('frame_write_fps_history') or []
+                )
+                if isinstance(item, dict)
+                and 'timestamp' in item and 'value' in item
+            ]
 
             if enqueue_history or write_history:
 
@@ -1554,9 +1751,64 @@ with tab2:
                     key="chart_magnetometer",
                 )
 
+            if len(st.session_state.sensor_data_history['bmp']) > 2:
+                bmp_df = pd.DataFrame(
+                    list(st.session_state.sensor_data_history['bmp'])
+                )
+                fig = go.Figure()
+                fig.add_trace(go.Scatter(
+                    x=bmp_df["time"], y=bmp_df["temp"],
+                    name="Temperature (°C)"
+                ))
+                fig.add_trace(go.Scatter(
+                    x=bmp_df["time"], y=bmp_df["pressure"],
+                    name="Pressure (hPa)", yaxis="y2"
+                ))
+                fig.update_layout(
+                    title="Barometer",
+                    height=320,
+                    xaxis_title="Time",
+                    yaxis_title="Temperature (°C)",
+                    yaxis2=dict(
+                        title="Pressure (hPa)", overlaying="y", side="right"
+                    ),
+                )
+                st.plotly_chart(
+                    fig,
+                    use_container_width=True,
+                    key="chart_barometer",
+                )
+
+            if len(st.session_state.sensor_data_history['gps']) > 1:
+                gps_df = pd.DataFrame(
+                    list(st.session_state.sensor_data_history['gps'])
+                )
+                fig = go.Figure()
+                fig.add_trace(go.Scatter(
+                    x=gps_df["lon"], y=gps_df["lat"],
+                    mode="lines+markers", name="GPS track"
+                ))
+                fig.update_layout(
+                    title="GPS Track",
+                    height=320,
+                    xaxis_title="Longitude",
+                    yaxis_title="Latitude",
+                )
+                fig.update_xaxes(tickformat=".6f")
+                fig.update_yaxes(tickformat=".6f")
+                st.plotly_chart(
+                    fig,
+                    use_container_width=True,
+                    key="chart_gps",
+                )
+
             st.subheader("🖥️ Raspberry Pi CPU Usage")
 
-            cpu_history = current_state.get('cpu_history', [])
+            cpu_history = [
+                item for item in (current_state.get('cpu_history') or [])
+                if isinstance(item, dict)
+                and 'timestamp' in item and 'cpu' in item
+            ]
 
             if len(cpu_history) > 1:
                 cpu_df = pd.DataFrame(cpu_history)
@@ -1589,7 +1841,13 @@ with tab2:
                 # MODIFICATION: Plot Board Temperature from StateManager
             
             #board temperature plotting
-            board_temp_history = current_state.get('board_temperature_history', [])
+            board_temp_history = [
+                item for item in (
+                    current_state.get('board_temperature_history') or []
+                )
+                if isinstance(item, dict)
+                and 'timestamp' in item and 'temp' in item
+            ]
             if len(board_temp_history) > 1:
                 temp_df = pd.DataFrame(board_temp_history)
             
@@ -1685,23 +1943,24 @@ with tab2:
         elif current_status == 'completed':
             st.success("✅ Recording completed successfully!")
             st.subheader("Final Results")
-            total_frames = (
-                current_state.get('frame_m_count', 0)
-                + current_state.get('frame_t_count', 0)
-            )
+            frame_m = _as_int(current_state.get('frame_m_count', 0))
+            frame_t = _as_int(current_state.get('frame_t_count', 0))
+            total_frames = frame_m + frame_t
+            backend_name = str(current_state.get('backend') or 'python')
+            st.caption(f"Backend: {backend_name}")
 
             fc1, fc2, fc3, fc4, fc = st.columns(5)
 
             with fc1:
                 st.metric(
                     "📷 Camera 1 Frames",
-                    f"{current_state.get('frame_m_count', 0):,}"
+                    f"{frame_m:,}"
                 )
 
             with fc2:
                 st.metric(
                     "🌡️ Camera 2 Frames",
-                    f"{current_state.get('frame_t_count', 0):,}"
+                    f"{frame_t:,}"
                 )
 
             with fc3:
@@ -1711,8 +1970,8 @@ with tab2:
                 )
         
             with fc:
-                queue_drops = current_state.get('frames_queue_dropped', 0) or 0
-                other_drops = current_state.get('frames_dropped', 0) or 0
+                queue_drops = _as_int(current_state.get('frames_queue_dropped', 0))
+                other_drops = _as_int(current_state.get('frames_dropped', 0))
                 st.metric(
                     "📸 dropped Frames",
                     f"{queue_drops + other_drops:,}",
@@ -1723,7 +1982,7 @@ with tab2:
             with fc4:
                 st.metric(
                     "⏱️ Duration",
-                    f"{current_state.get('elapsed_time', 0):.1f}s"
+                    f"{_as_float(current_state.get('elapsed_time', 0)):.1f}s"
                 )
         
 
@@ -1738,13 +1997,17 @@ with tab2:
             st.info("🔴 No active recording. Start a new session from the Control Panel.")
             history = get_run_history()
 
-            if history:
+            last = next(
+                (item for item in reversed(history) if isinstance(item, dict)),
+                None,
+            )
+            if last is not None:
                 st.subheader("Last Completed Run")
-                last = history[-1]
-                lc1, lc2, lc3 = st.columns(3)
-                with lc1: st.metric("Duration", last.get('Duration', 'N/A'))
-                with lc2: st.metric("Frames", f"{last.get('Frames', 0):,}")
-                with lc3: st.metric("IMU Samples", f"{last.get('IMU Samples', 0):,}")
+                lc1, lc2, lc3, lc4 = st.columns(4)
+                with lc1: st.metric("Duration", str(last.get('Duration', 'N/A')))
+                with lc2: st.metric("Frames", _fmt_count(last.get('Frames')))
+                with lc3: st.metric("IMU Samples", _fmt_count(last.get('IMU Samples')))
+                with lc4: st.metric("Backend", str(last.get('Backend', 'N/A')))
 
     render_live_dashboard()
 
@@ -1752,6 +2015,7 @@ with tab2:
 with tab3:
     st.header("Run History")
     if st.button("🔄 Refresh History"):
+        st.cache_data.clear()
         st.rerun()
 
     history = get_run_history()
@@ -1765,7 +2029,11 @@ with tab3:
         else:
             df = pd.DataFrame(valid_history)
             # Reorder columns if they exist
-            col_order = ['Timestamp', 'Duration', 'Frames', 'IMU Samples', 'GPS Points']
+            col_order = [
+                'Timestamp', 'Duration', 'Frames', 'IMU Samples',
+                'GPS Points', 'Frames Dropped', 'Sensors Dropped',
+                'Backend', 'Data Dir',
+            ]
             existing_cols = [col for col in col_order if col in df.columns]
             df = df[existing_cols]
 
@@ -1775,7 +2043,7 @@ with tab3:
             st.download_button(
                 label="📥 Download History as CSV",
                 data=csv,
-                file_name="vio_recorder_history.csv",
+                file_name="edgesyncdaq_history.csv",
                 mime="text/csv",
                 use_container_width=True
             )
@@ -1787,18 +2055,37 @@ with tab4:
     st.header("System Information")
 
     if st.button("🔄 Refresh System Info"):
+        get_storage_usage.clear()
         st.rerun()
 
     st.subheader("Daemon Status")
     running = is_collector_running()
     pid = st.session_state.state_manager.load_pid()
+    collector_state = get_current_state()
+    configured_backend = str(
+        collector_state.get('backend')
+        or cfg_default.get('backend', 'python')
+    ).lower()
+    sched_cfg_display = cfg_default.get('cpu_scheduling') or {}
+    if isinstance(sched_cfg_display, dict):
+        cpu_preset_display = str(
+            sched_cfg_display.get('preset', 'hybrid_recommended')
+        )
+    else:
+        cpu_preset_display = 'hybrid_recommended'
+    if configured_backend == 'python':
+        cpu_preset_display = 'n/a (Python)'
 
-    sys_col1, sys_col2 = st.columns(2)
+    sys_col1, sys_col2, sys_col3, sys_col4 = st.columns(4)
     with sys_col1:
         status_text = "🟢 Running" if running else "🔴 Stopped"
         st.metric("Status", status_text)
     with sys_col2:
         st.metric("Process ID", str(pid) if pid else "—")
+    with sys_col3:
+        st.metric("Backend", configured_backend)
+    with sys_col4:
+        st.metric("CPU preset", cpu_preset_display)
 
     st.subheader("Storage Usage")
     data_dir = Path(DATA_DIR)
@@ -1825,7 +2112,11 @@ with tab4:
         st.warning("📁 Data directory not found. Recordings will create it automatically.")
 
     st.subheader("Hardware Status")
-    collector_state = get_current_state()
+    if configured_backend in ('cpp', 'rust'):
+        st.caption(
+            "Native backends do not publish Python thread names; "
+            "use the live counters on the Live Dashboard tab."
+        )
     threads = collector_state.get("thread_status", {}) or {}
     collector_errors = collector_state.get("errors", []) or []
 

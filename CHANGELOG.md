@@ -2,6 +2,81 @@
 
 All notable changes to EdgeSyncDAQ are recorded in this file.
 
+## [Unreleased]
+
+## [2.7.1] - 2026-12-30
+
+### Added
+
+- Native HIL settings now reject non-default jitter, clock drift, USB stall,
+  and disk latency values because the native daemons do not simulate them.
+- Native config validation rejects unsupported Python-only settings, and the
+  C++20 and Rust daemons mirror the same checks.
+- `collect.py --python-cpu-scheduling` opts the Python backend into the
+  unified CPU preset; native backends still use `--cpu-preset` by default.
+
+### Changed
+
+- Native `record_summary.json` frame accounting now includes acquire, encode,
+  and queue drops per camera in `frames.dropped` and `reconciliation`.
+- Native running and final state files include `frames_queue_dropped`.
+- Python frame writers keep separate encode and write workers under unified
+  scheduling, so each thread applies its handler mapping once.
+- `_cpu_scheduling_metadata` reads the applied map under the scheduling lock.
+- The Streamlit UI marks legacy pinning fields as overridden when unified
+  scheduling is active.
+- Documentation explains the WSL ELF wrapper and the stop-command fallback.
+
+### Fixed
+
+- Native `record_summary.json` reports simulated hardware and deterministic
+  HIL flags only for HIL runs, and uses configured USB stall and disk latency
+  values in the `hil_simulation` section.
+- Paper analysis keeps the direct C++20 vs Rust comparison without overwriting
+  the Rust vs Python comparison row.
+- `live_demo.py` image loading no longer fails when the installed OpenCV module
+  has no `error` attribute.
+- `tests/test_backend_dispatcher.py` no longer uses `Path.is_relative_to`, so
+  the test runs on Python 3.9.
+
+## [2.7.0] - 2026-12-29
+
+### Added
+
+- Native runtime backends: C++20 daemon `edgesyncdaqd` and Rust 2021 daemon
+  `edgesyncdaq-rs` with a Pylon C-ABI shim. Both use the same configuration
+  schema and CLI contract as the Python backend.
+- `backend_dispatch.py`: binary resolution, atomic `state/native_config.json`
+  writes, native daemon launch, and one-shot native runs.
+- `CollectorConfig.backend`, `native_binary_path`, and `cpu_scheduling`.
+  The scheduling config maps 12 handlers (`board`, `state_ipc`, `imu`, `mag`,
+  `bmp`, `gps`, `basler_grab`, `lwir_grab`, `basler_encode`, `lwir_encode`,
+  `sensor_writer`, `frame_writer`) with the presets `unpinned`, `subsystem`,
+  `hybrid_recommended`, `pipeline`, and `custom`.
+- `--backend` and `--cpu-preset` flags for `collect.py` and
+  `collector_daemon.py`.
+- `prepare_daq.py` can build the native daemons (`--build-cpp`, `--build-rust`,
+  `--build-all`, `--build-type`) and grant `cap_sys_nice` and `cap_ipc_lock`
+  with `--setcap`.
+- Streamlit UI panels for the native backend, CPU scheduling, and HIL
+  simulation settings. `state/collector_settings.json` includes these fields.
+- Ablation profiles `runtime-backend`, `cpu-pinning`, and `storage-backend`,
+  plus `--native-backend {cpp,rust,both}`. Ablation rows record `backend`,
+  `cpu_preset`, `frame_storage`, `verify_pass`, `drop_rate_percent`,
+  `peak_cpu_percent`, `rss_mb`, `peak_rss_mb`, `soc_temp_c`, `soc_temp_peak_c`,
+  and jitter percentiles.
+- Integration tests for the native backends, HIL sessions, ablations, and
+  paper analysis.
+
+### Changed
+
+- `collector_daemon.py` delegates native backend runs to the native daemons
+  and tracks their state and history.
+- `process_check.pid_looks_like_daemon()` also accepts `edgesyncdaqd` and
+  `edgesyncdaq-rs` process names.
+- Documentation covers the native backends, CPU scheduling, HIL mode, new
+  ablation fields, and the expanded paper analysis output.
+
 ## [2.6.0] - 2026-12-28
 
 ### Added
@@ -146,6 +221,7 @@ All notable changes to EdgeSyncDAQ are recorded in this file.
 
 - Code was checked with `py_compile`. No Raspberry Pi hardware test was done for this release.
 
+[2.7.0]: https://github.com/Enigma320/EdgeSyncDAQ/releases/tag/v2.7.0
 [2.6.0]: https://github.com/Enigma320/EdgeSyncDAQ/releases/tag/v2.6.0
 [2.5.0]: https://github.com/Enigma320/EdgeSyncDAQ/releases/tag/v2.5.0
 [2.4.0]: https://github.com/Enigma320/EdgeSyncDAQ/releases/tag/v2.4.0

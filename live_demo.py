@@ -402,7 +402,7 @@ def read_image(path, thermal=False):
             image = np.load(path)
         else:
             image = cv2.imread(path, cv2.IMREAD_UNCHANGED)
-    except (OSError, ValueError, EOFError, cv2.error):
+    except Exception:
         return None
     if image is None:
         return None
@@ -579,10 +579,38 @@ def latest_session(data_dir):
     sessions = get_sessions(data_dir)
     if not sessions:
         return None
+
+    def _mtime(path):
+        try:
+            return os.path.getmtime(path)
+        except OSError:
+            return 0.0
+
     return max(
         sessions,
-        key=lambda path: (os.path.getmtime(path), os.path.basename(path)),
+        key=lambda path: (_mtime(path), os.path.basename(path)),
     )
+
+
+def session_frame_counts(folder):
+    """Return mono and thermal frame counts for one session folder."""
+    mono = count_frames(os.path.join(folder, MONO_FOLDER))
+    thermal = count_frames(os.path.join(folder, THERMAL_FOLDER))
+    if mono or thermal:
+        return mono, thermal
+    try:
+        from edgesyncdaq.dataset import SessionDataset
+
+        dataset = SessionDataset(folder)
+        try:
+            return (
+                len(dataset.camera_table(0)),
+                len(dataset.camera_table(1)),
+            )
+        finally:
+            dataset.close()
+    except Exception:
+        return mono, thermal
 
 
 def list_sessions(data_dir):
@@ -594,8 +622,7 @@ def list_sessions(data_dir):
 
     print(f"Sessions in {data_dir}:")
     for folder in sorted(sessions, key=os.path.basename):
-        mono = count_frames(os.path.join(folder, MONO_FOLDER))
-        thermal = count_frames(os.path.join(folder, THERMAL_FOLDER))
+        mono, thermal = session_frame_counts(folder)
         complete = os.path.exists(
             os.path.join(folder, "record_summary.json")
         )
@@ -861,13 +888,16 @@ def run_minimal(args):
     fig.suptitle("Real-Time IMU Monitoring")
     _set_axis(ax_acc, "Accelerometer", "Time (s)", "Acceleration")
     _set_axis(ax_gyro, "Gyroscope", "Time (s)", "Angular velocity")
-    cv2.namedWindow("Live Frame Viewer", cv2.WINDOW_NORMAL)
+    if not args.no_camera:
+        cv2.namedWindow("Live Frame Viewer", cv2.WINDOW_NORMAL)
 
     session = None
     session_path = None
     mono_stream = None
     last_plot = 0.0
     last_frame_poll = 0.0
+    paused = False
+    reset_requested = False
 
     try:
         while True:
@@ -894,9 +924,19 @@ def run_minimal(args):
                 )
                 print(f"Reading session: {folder}")
 
-            if session is not None:
+            if reset_requested:
+                reset_requested = False
+                if session is not None:
+                    session.reset()
+                    mono_stream.reset()
+                print("Reading files again from the start")
+
+            if not paused and session is not None:
                 now = time.time()
-                if now - last_frame_poll >= FRAME_POLL_INTERVAL:
+                if (
+                    not args.no_camera
+                    and now - last_frame_poll >= FRAME_POLL_INTERVAL
+                ):
                     last_frame_poll = now
                     result = mono_stream.latest()
                     if result is not None:
@@ -909,14 +949,23 @@ def run_minimal(args):
                         fig.canvas.draw_idle()
                     last_plot = now
 
-            plt.pause(0.001)
-            key = cv2.waitKey(1) & 0xFF
-            if key in (ord("q"), 27):
-                break
-            time.sleep(POLL_INTERVAL)
+            if args.no_camera:
+                plt.pause(POLL_INTERVAL)
+            else:
+                plt.pause(0.001)
+                key = cv2.waitKey(1) & 0xFF
+                if key in (ord("q"), 27):
+                    break
+                if key == ord("p"):
+                    paused = not paused
+                    print("Paused" if paused else "Resumed")
+                elif key == ord("r"):
+                    reset_requested = True
+                time.sleep(POLL_INTERVAL)
     finally:
         plt.close("all")
-        cv2.destroyAllWindows()
+        if not args.no_camera:
+            cv2.destroyAllWindows()
 
 
 def main(argv=None):
@@ -1032,6 +1081,13 @@ def main(argv=None):
             if keys["pause"] != paused:
                 paused = keys["pause"]
                 print("Paused" if paused else "Resumed")
+                if paused:
+                    fig.suptitle(
+                        "EdgeSyncDAQ Live Monitoring  |  PAUSED  |  "
+                        + session_label,
+                        fontsize=10,
+                    )
+                fig.canvas.draw_idle()
 
             if keys["reset"]:
                 keys["reset"] = False

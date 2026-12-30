@@ -1,4 +1,9 @@
-r"""CLI wrapper that starts collection directly or through the daemon."""
+r"""CLI wrapper that starts collection directly or through the daemon.
+
+Use ``--backend {python,cpp,rust}`` to select the runtime and
+``--cpu-preset`` to select one of the five CPU scheduling presets. Native
+backends run one session with the native executable and return its exit
+code. The wrapper also supports ``--daemon`` and ``--stop``."""
 import json
 import logging
 import os
@@ -24,7 +29,19 @@ def run_standalone(duration=5.0, **kwargs):
     Args:
         duration (float, optional): Recording length in seconds.
         **kwargs: Extra :class:`DataCollector` settings.
+
+    Returns:
+        int | None: Native process exit code for native backends, else
+        ``None`` after the Python collector finishes.
     """
+    if str(kwargs.get("backend", "python")).lower() in {"cpp", "rust"}:
+        from edgesyncdaq.core.backend_dispatch import run_native_oneshot
+        from edgesyncdaq.core.config import CollectorConfig
+
+        config = CollectorConfig().to_dict()
+        config.update(kwargs)
+        config["duration"] = duration
+        return run_native_oneshot(config)
     collector = DataCollector(duration=duration, **kwargs)
 
     def _handle_signal(signum, frame):
@@ -177,16 +194,40 @@ if __name__ == "__main__":
     parser.add_argument('duration', nargs='?', type=float, default=60, help='Recording duration in seconds')
     parser.add_argument('--daemon', action='store_true', help='Run as background daemon')
     parser.add_argument('--stop', action='store_true', help='Stop running daemon')
+    parser.add_argument(
+        '--backend', choices=['python', 'cpp', 'rust'], default='python',
+        help='Acquisition backend (default: python)',
+    )
+    parser.add_argument(
+        '--cpu-preset',
+        choices=['unpinned', 'subsystem', 'hybrid_recommended', 'pipeline', 'custom'],
+        default=None,
+        help=(
+            'Unified 12-handler CPU scheduling preset for native backends '
+            '(default: hybrid_recommended). Python keeps legacy pinning '
+            'unless --python-cpu-scheduling is set.'
+        ),
+    )
+    parser.add_argument(
+        '--python-cpu-scheduling',
+        action='store_true',
+        help='Apply --cpu-preset to the Python backend too',
+    )
     
     args = parser.parse_args()
     
     if args.stop:
         stop_daemon()
         sys.exit(0)
-    
+    from edgesyncdaq.core.config import build_cpu_scheduling_preset
+
+    extra = {'backend': args.backend}
+    if args.backend != 'python' or args.python_cpu_scheduling:
+        preset = args.cpu_preset or 'hybrid_recommended'
+        extra['cpu_scheduling'] = build_cpu_scheduling_preset(preset).to_dict()
     if args.daemon:
         print(f"Starting collector for {args.duration} seconds in daemon mode...")
-        run_daemon(
+        rc = run_daemon(
             duration=args.duration,
             ensure_gps_lock=False,
             target_imu_rate=1000,
@@ -194,10 +235,11 @@ if __name__ == "__main__":
             target_bmp_rate=10,
             target_gps_rate=1,
             gps_rate_hz=1,
+            **extra,
         )
     else:
         print(f"Starting collector for {args.duration} seconds...")
-        run_standalone(
+        rc = run_standalone(
             duration=args.duration,
             ensure_gps_lock=False,
             target_imu_rate=1000,
@@ -205,4 +247,7 @@ if __name__ == "__main__":
             target_bmp_rate=10,
             target_gps_rate=1,
             gps_rate_hz=1,
+            **extra,
         )
+    if isinstance(rc, int) and rc != 0:
+        sys.exit(rc)

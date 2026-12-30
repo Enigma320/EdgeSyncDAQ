@@ -26,4 +26,7 @@ def pid_looks_like_daemon(pid):
     except (OSError, PermissionError):
         return True
     cmdline = raw.replace(b"\x00", b" ").decode(errors="replace")
-    return "collector_daemon" in cmdline
+    return any(
+        name in cmdline
+        for name in ("collector_daemon", "edgesyncdaqd", "edgesyncdaq-rs")
+    )

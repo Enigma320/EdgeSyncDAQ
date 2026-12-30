@@ -43,6 +43,10 @@ if not hasattr(_cv2, "imencode"):
 
     _cv2.IMWRITE_JPEG_QUALITY = 1
     _cv2.IMWRITE_PNG_COMPRESSION = 16
+    _cv2.IMREAD_UNCHANGED = -1
+    _cv2.NORM_MINMAX = 32
+    _cv2.COLORMAP_INFERNO = 20
+    _cv2.WINDOW_NORMAL = 0
 
     def _imencode(ext, img, params=None):
         arr = _np.asarray(img)
@@ -60,6 +64,25 @@ if not hasattr(_cv2, "imencode"):
         return True, _np.frombuffer(buf.getvalue(), dtype=_np.uint8)
 
     _cv2.imencode = _imencode
+
+if not hasattr(_cv2, "error"):
+    class _Cv2Error(Exception):
+        pass
+
+    _cv2.error = _Cv2Error
+
+if not hasattr(_cv2, "imread"):
+    def _imread(path, flags=None):
+        try:
+            with _Image.open(path) as image_obj:
+                arr = _np.array(image_obj)
+        except Exception:
+            return None
+        if arr.ndim == 3:
+            arr = arr[..., ::-1]
+        return _np.ascontiguousarray(arr)
+
+    _cv2.imread = _imread
 
 # linuxpy.video.device is imported by the optional V4L2 thermal backend.
 # The frame decoder tests do not open a device, so empty stand-ins are enough.

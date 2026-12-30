@@ -80,6 +80,7 @@ def test_stop_keeps_pid_file_and_sets_idle_state(daemon_module):
     assert state_manager.load_state()["status"] == "idle"
     # Manual stop must add one history record before the collector clears.
     assert len(state_manager.history) == 1
+    assert state_manager.history[0]["Backend"] == "python"
 
 
 def test_completion_keeps_pid_file_and_sets_completed_state(daemon_module):
@@ -109,6 +110,27 @@ def test_start_failure_keeps_pid_file(daemon_module):
     assert state_manager.load_state()["status"] == "error"
     # Invalid config must not overwrite the last saved config.
     assert state_manager.config is None
+
+
+def test_apply_cli_overrides_preserves_custom_handlers(daemon_module):
+    original = {
+        "cpu_scheduling": {
+            "preset": "custom",
+            "mlock_ram": False,
+            "handlers": {
+                "imu": {"cores": [2], "policy": "RR", "priority": 40}
+            },
+        }
+    }
+    updated = daemon_module.apply_cli_overrides(
+        original, backend="rust", cpu_preset="custom"
+    )
+    assert updated["backend"] == "rust"
+    assert updated["cpu_scheduling"]["preset"] == "custom"
+    assert updated["cpu_scheduling"]["mlock_ram"] is False
+    assert "imu" in updated["cpu_scheduling"]["handlers"]
+    # The original mapping must not be changed.
+    assert "backend" not in original
 
 
 def test_state_fields_include_board_temperature_history_key(daemon_module):

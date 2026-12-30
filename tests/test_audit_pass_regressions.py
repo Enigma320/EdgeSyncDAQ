@@ -59,6 +59,27 @@ def test_hil_uses_active_gps_rate_setting(tmp_path):
     assert simulator.config.gps_rate_hz == 5.0
 
 
+def test_hil_dict_falls_back_to_target_gps_rate(tmp_path):
+    simulator = HILSimulator(
+        tmp_path / "session",
+        {"duration": 1.0, "target_gps_rate": 5, "usb_stall_prob": 0.0},
+    )
+    assert simulator.config.gps_rate_hz == 5.0
+
+
+def test_hil_dict_prefers_explicit_gps_rate(tmp_path):
+    simulator = HILSimulator(
+        tmp_path / "session",
+        {
+            "duration": 1.0,
+            "gps_rate_hz": 2,
+            "target_gps_rate": 5,
+            "usb_stall_prob": 0.0,
+        },
+    )
+    assert simulator.config.gps_rate_hz == 2.0
+
+
 @pytest.mark.parametrize("block_size", [0, -10, True, 1.5])
 def test_read_last_line_rejects_invalid_block_size(block_size):
     with pytest.raises(ValueError, match="block_size"):

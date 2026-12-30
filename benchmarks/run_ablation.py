@@ -1,13 +1,21 @@
-"""Safer factorial ablation runner for RPL Recorder.
+"""Safer factorial ablation runner for EdgeSyncDAQ.
 
-Does not delete recordings automatically. Requires the real hardware and
-rpl_recorder package; this file has only been statically checked.
+Does not delete recordings unless ``--delete-recordings`` is set. Uses the
+real hardware by default. With ``--hil`` it runs the deterministic HIL
+simulator and needs no hardware.
 
-The runner keeps the original threads x sensor_write_buffer_size sweep as its
-default profile. Additional profiles cover the other publishable mechanisms
-in DataCollector: IMU hardware FIFO, CPU pinning, clock-sync estimators,
-and queue bypass. An optional stress mode runs a reproducible CPU/I/O
+The runner keeps the threads x sensor_write_buffer_size sweep as its default
+profile. Other profiles cover the publishable mechanisms: IMU hardware FIFO,
+CPU pinning, clock-sync estimators, queue bypass, runtime backend
+(python/cpp/rust), CPU scheduling on native backends, and storage backend
+(directory/blob). ``--native-backend {cpp,rust,both}`` selects the native
+daemon or compares both. An optional stress mode runs a reproducible CPU/I/O
 load during acquisition.
+
+Each trial writes a CSV row and a JSONL record. The runner checks the session
+with the verification tool and records ``verify_pass``, ``verify_failures``,
+and ``verify_warnings``. Native profiles also record ``backend``,
+``cpu_preset``, and ``frame_storage``.
 
 Sync-estimator columns evaluate the published offset
 (``delta - delivery_ns``), not the raw ``delta`` input. ``*_jitter_ns`` is
@@ -24,7 +32,9 @@ import random
 import shutil
 import statistics
 import subprocess
+import sys
 import tempfile
+import threading
 import time
 import traceback
 from datetime import datetime, timezone
@@ -63,9 +73,9 @@ ABLATION_CONFIG = {
     'enable_cpu_monitor': True,
     'target_imu_rate': 1000,
     'target_mag_rate': 100,
-    'target_bmp_rate': 10,
-    'target_gps_rate': 1,
-    'gps_rate_hz': 1,
+    'target_bmp_rate': 25,
+    'target_gps_rate': 5,
+    'gps_rate_hz': 5,
     'ensure_gps_lock': False,
     'cam1_fps_limit': 30,
     'cam2_fps_limit': 30,
@@ -115,7 +125,8 @@ FIELDS = [
     'mean_cpu_percent', 'total_bytes_saved', 'total_mib_saved',
     'effective_output_mib_s', 'sustained_write_mib_s', 'data_dir',
     'remaining_threads', 'diagnostic_keys', 'imu_hz', 'imu_fifo_overflows',
-    'jitter_p50_ms', 'jitter_p99_ms', 'jitter_p999_ms',
+    'jitter_p50_ms', 'jitter_p95_ms', 'jitter_p99_ms', 'jitter_p999_ms',
+    'frame_jitter_p50_ns', 'frame_jitter_p95_ns', 'frame_jitter_p99_ns',
     'camera_delta_mean_ns', 'camera_delta_std_ns', 'camera_delta_p99_ns',
     'camera_delta_std_raw_ns', 'camera_delta_jitter_ns',
     'camera_delta_input_jitter_ns', 'camera_delta_outlier_rate',
@@ -124,6 +135,10 @@ FIELDS = [
     'lwir_delta_input_jitter_ns', 'lwir_delta_outlier_rate',
     'cpu_scheduling_mode', 'stress_workers',
     'warmup_seconds', 'pre_trial_dirty_kb', 'pre_trial_writeback_kb',
+    'backend', 'cpu_preset', 'frame_storage',
+    'verify_pass', 'verify_failures', 'verify_warnings',
+    'peak_cpu_percent', 'rss_mb', 'peak_rss_mb',
+    'soc_temp_c', 'soc_temp_peak_c',
 ]
 
 
@@ -201,7 +216,7 @@ def sample_queue_sizes(collector, snapshots):
 
 
 def imu_latency_percentiles_ms(data_dir, min_ts_ns=None):
-    """Percentiles of per-sample latency from imu.csv after warm-up."""
+    """Return p50, p95, p99, and p99.9 IMU latency in ms."""
     path = Path(data_dir) / 'imu.csv'
     latencies = []
     if path.exists():
@@ -217,18 +232,19 @@ def imu_latency_percentiles_ms(data_dir, min_ts_ns=None):
                     latencies.append(value * 1000.0)
     return (
         percentile(latencies, 50),
+        percentile(latencies, 95),
         percentile(latencies, 99),
         percentile(latencies, 99.9),
     )
 
 
 def _detrended_channel_stats(xs, values):
-    """Return ``(mean, raw_std, jitter_std, jitter_p99)`` for one channel.
+    """Return ``(mean, raw_std, jitter_std, p50, p95, p99)``.
 
-    ``jitter_std`` and ``jitter_p99`` are residuals from a least-squares
-    line fitted against the frame timestamp in seconds, so a clock drift
-    ramp does not count as jitter. ``raw_std`` keeps the un-detrended
-    spread as the input-channel baseline.
+    Jitter percentiles use absolute residuals from a least-squares line
+    fitted against the frame timestamp in seconds, so a clock drift ramp
+    does not count as jitter. ``raw_std`` keeps the un-detrended spread as
+    the input-channel baseline.
     """
     n = len(values)
     base = values[0]
@@ -249,14 +265,21 @@ def _detrended_channel_stats(xs, values):
             for x, v in zip(xs, shifted)
         ]
         jitter_std = statistics.pstdev(residuals)
-        jitter_p99 = percentile([abs(r) for r in residuals], 99)
+        abs_residuals = [abs(r) for r in residuals]
+        jitter_p50 = percentile(abs_residuals, 50)
+        jitter_p95 = percentile(abs_residuals, 95)
+        jitter_p99 = percentile(abs_residuals, 99)
     else:
         jitter_std = 0.0
+        jitter_p50 = 0.0
+        jitter_p95 = 0.0
         jitter_p99 = 0.0
     return (
         float(mean),
         float(raw_std),
         float(jitter_std),
+        float(jitter_p50),
+        float(jitter_p95),
         float(jitter_p99),
     )
 
@@ -320,16 +343,144 @@ def camera_delta_stats(data_dir, cam_id=0, min_ts_ns=None):
     xs = [(ts_ns - t0_ns) / 1e9 for ts_ns, _, _ in rows]
     published = [offset for _, offset, _ in rows]
     raw = [delta for _, _, delta in rows]
-    mean, raw_std, jitter, p99 = _detrended_channel_stats(xs, published)
-    _, _, input_jitter, _ = _detrended_channel_stats(xs, raw)
+    mean, raw_std, jitter, p50, p95, p99 = _detrended_channel_stats(
+        xs, published
+    )
+    _, _, input_jitter, _, _, _ = _detrended_channel_stats(xs, raw)
     return {
         'mean': mean,
         'std': raw_std,
+        'jitter_std': jitter,
         'jitter': jitter,
+        'p50': p50,
+        'p95': p95,
         'p99': p99,
         'input_jitter': input_jitter,
         'outlier_rate': outliers / len(rows),
     }
+
+
+def fill_camera_delta_fields(result, prefix, stats):
+    """Write one camera's delta statistics into the result row."""
+    stats = stats or {}
+    result[f'{prefix}_delta_mean_ns'] = stats.get('mean')
+    result[f'{prefix}_delta_std_ns'] = stats.get('jitter_std')
+    result[f'{prefix}_delta_std_raw_ns'] = stats.get('std')
+    result[f'{prefix}_delta_jitter_ns'] = stats.get('jitter')
+    result[f'{prefix}_delta_p99_ns'] = stats.get('p99')
+    result[f'{prefix}_delta_input_jitter_ns'] = stats.get('input_jitter')
+    result[f'{prefix}_delta_outlier_rate'] = stats.get('outlier_rate')
+
+
+def frame_jitter_percentiles_ns(data_dir):
+    """Return inter-frame jitter p50, p95, and p99 in ns.
+
+    For each camera stream, the jitter is the absolute deviation of each
+    frame-to-frame timestamp interval from that stream's median interval.
+    Both cameras are combined before the percentiles are computed.
+    """
+    path = Path(data_dir) / 'camera.csv'
+    if not path.exists():
+        return (None, None, None)
+    timestamps = {}
+    with path.open(newline='', encoding='utf-8') as file:
+        for row in csv.DictReader(file):
+            cam_id = str(row.get('cam_id', '')).strip()
+            try:
+                ts_ns = int(str(row.get('ts_ns', '')).strip())
+            except (TypeError, ValueError):
+                continue
+            timestamps.setdefault(cam_id, []).append(ts_ns)
+    residuals = []
+    for values in timestamps.values():
+        ordered = sorted(values)
+        intervals = [b - a for a, b in zip(ordered, ordered[1:])]
+        if not intervals:
+            continue
+        reference = statistics.median(intervals)
+        residuals.extend(abs(item - reference) for item in intervals)
+    if not residuals:
+        return (None, None, None)
+    return (
+        percentile(residuals, 50),
+        percentile(residuals, 95),
+        percentile(residuals, 99),
+    )
+
+
+def board_metrics(data_dir):
+    """Read CPU utilization and SoC temperature from board.csv."""
+    path = Path(data_dir) / 'board.csv'
+    result = {
+        'cpu_mean': None, 'cpu_peak': None,
+        'temp_mean': None, 'temp_peak': None,
+    }
+    if not path.exists():
+        return result
+    cpus = []
+    temps = []
+    with path.open(newline='', encoding='utf-8') as file:
+        for row in csv.DictReader(file):
+            cpu = numeric(row.get('cpu_util'))
+            if cpu is not None:
+                cpus.append(cpu)
+            temp = numeric(row.get('temp'))
+            if temp is not None:
+                temps.append(temp)
+    result['cpu_mean'] = mean_or_none(cpus)
+    result['cpu_peak'] = max(cpus) if cpus else None
+    result['temp_mean'] = mean_or_none(temps)
+    result['temp_peak'] = max(temps) if temps else None
+    return result
+
+
+def verify_session_result(data_dir):
+    """Run scripts/verify_session.py and return pass/fail/warning counts."""
+    script = HERE.parent / 'scripts' / 'verify_session.py'
+    cmd = [
+        sys.executable, str(script), str(data_dir),
+        '--json', '--no-figures',
+    ]
+    try:
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=120,
+            check=False,
+        )
+        payload = json.loads(proc.stdout)
+        if isinstance(payload, list):
+            passed = bool(payload) and all(
+                bool(item.get('passed')) for item in payload
+            )
+            failures = sum(int(item.get('failures', 0)) for item in payload)
+            warnings = sum(int(item.get('warnings', 0)) for item in payload)
+        else:
+            passed = bool(payload.get('passed'))
+            failures = int(payload.get('failures', 0))
+            warnings = int(payload.get('warnings', 0))
+        return bool(passed and proc.returncode == 0), failures, warnings
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False, None, None
+
+
+def _read_rss_mb(pid):
+    """Best-effort resident memory in MiB for one process."""
+    try:
+        import psutil
+        process = psutil.Process(int(pid))
+        return process.memory_info().rss / (1024.0 * 1024.0)
+    except Exception:
+        pass
+    try:
+        status = Path(f'/proc/{int(pid)}/status').read_text(
+            encoding='utf-8', errors='replace'
+        )
+        for line in status.splitlines():
+            if line.startswith('VmRSS:'):
+                parts = line.split()
+                return float(parts[1]) / 1024.0
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
 
 
 def _stress_cpu_worker(stop_event):
@@ -425,8 +576,16 @@ class Stressor:
         self.processes.clear()
 
 
-def profile_variants(profile):
-    """Return ``(variant, config overrides)`` pairs for one profile."""
+def profile_variants(profile, native_backend='cpp'):
+    """Return ``(variant, config overrides)`` pairs for one profile.
+
+    Args:
+        profile: Ablation profile name.
+        native_backend: ``cpp``, ``rust``, or ``both`` for the native
+            profiles. Non-native profiles ignore this value.
+    """
+    if native_backend not in {'cpp', 'rust', 'both'}:
+        raise ValueError(f'Unknown native backend: {native_backend}')
     if profile == 'frame-concurrency':
         return [
             (f'threads={threads}_buffer={buffer_size}', {
@@ -491,10 +650,366 @@ def profile_variants(profile):
                 'background_save_mode': 'disabled',
             }),
         ]
+    if profile == 'runtime-backend':
+        return [
+            ('python', {
+                'backend': 'python',
+                'cpu_scheduling': {'preset': 'hybrid_recommended'},
+            }),
+            ('cpp', {
+                'backend': 'cpp',
+                'cpu_scheduling': {'preset': 'hybrid_recommended'},
+            }),
+            ('rust', {
+                'backend': 'rust',
+                'cpu_scheduling': {'preset': 'hybrid_recommended'},
+            }),
+            ('ros2', {'backend': 'ros2'}),
+        ]
+    if profile == 'cpu-pinning':
+        backends = (
+            ['cpp', 'rust'] if native_backend == 'both'
+            else [native_backend]
+        )
+        variants = []
+        for backend in backends:
+            for preset in (
+                'unpinned', 'subsystem', 'hybrid_recommended', 'pipeline'
+            ):
+                name = (
+                    f'{preset}:{backend}'
+                    if native_backend == 'both' else preset
+                )
+                variants.append((name, {
+                    'backend': backend,
+                    'cpu_scheduling': {'preset': preset},
+                }))
+        return variants
+    if profile == 'storage-backend':
+        backends = (
+            ['cpp', 'rust'] if native_backend == 'both'
+            else [native_backend]
+        )
+        variants = []
+        for backend in backends:
+            for storage in ('directory', 'blob'):
+                name = (
+                    f'{storage}:{backend}'
+                    if native_backend == 'both' else storage
+                )
+                variants.append((name, {
+                    'backend': backend,
+                    'frame_storage': storage,
+                    'cpu_scheduling': {'preset': 'hybrid_recommended'},
+                }))
+        return variants
     raise ValueError(f'Unknown profile: {profile}')
 
 
-def run_one(trial, profile, variant, overrides, stress=False, stress_workers=4):
+
+def apply_session_metrics(result, data_dir, elapsed, config):
+    """Populate frame, sensor, jitter, CPU, and verification metrics."""
+    data_dir = Path(data_dir)
+    summary = json.loads(
+        (data_dir / 'record_summary.json').read_text(encoding='utf-8')
+    )
+    frames = summary.get('frames', {}) or {}
+    sensors = summary.get('sensors', {}) or {}
+    dq = summary.get('data_quality', {}) or {}
+    m = int(frames.get('basler_enqueued', 0) or 0)
+    t = int(frames.get('thermal_enqueued', 0) or 0)
+    written = (
+        int(frames.get('basler_written', 0) or 0)
+        + int(frames.get('thermal_written', 0) or 0)
+    )
+    drops = int(frames.get('dropped', dq.get('frames_dropped', 0)) or 0)
+    q_drops = int(
+        frames.get('queue_dropped', dq.get('frames_queue_dropped', 0)) or 0
+    )
+    result['frame_m_enqueued'] = m
+    result['frame_t_enqueued'] = t
+    result['frames_dropped'] = drops
+    result['frames_queue_dropped'] = q_drops
+    result['sensors_dropped'] = int(dq.get('sensors_dropped', 0) or 0)
+    result['frames_written_reported'] = written
+    attempted = m + t + q_drops
+    result['drop_rate_percent'] = (
+        (100.0 * (q_drops + drops) / attempted) if attempted else 0.0
+    )
+    storage = str(config.get('frame_storage', 'directory')).lower()
+    if storage == 'directory':
+        try:
+            found = counts_on_disk(data_dir)
+        except ValueError:
+            found = written
+    else:
+        found = written
+    result['frames_found_on_disk'] = found
+    result['saved_frame_deficit'] = (m + t - drops) - found
+    byte_count = sum(
+        p.stat().st_size for p in data_dir.rglob('*') if p.is_file()
+    )
+    result['total_bytes_saved'] = byte_count
+    result['total_mib_saved'] = byte_count / (1024 ** 2)
+    result['effective_output_mib_s'] = (
+        result['total_mib_saved'] / max(elapsed, 1e-6)
+    )
+    total_seconds = max(elapsed, 1e-6) + float(
+        result.get('disk_sync_seconds') or 0.0
+    )
+    result['sustained_write_mib_s'] = result['total_mib_saved'] / total_seconds
+    result['mean_enqueue_fps'] = (m + t) / max(elapsed, 1e-6)
+    result['mean_write_fps'] = written / max(elapsed, 1e-6)
+    result['imu_hz'] = (
+        int(sensors.get('imu_count', 0) or 0) / max(elapsed, 1e-6)
+    )
+    result['imu_fifo_overflows'] = int(
+        sensors.get('imu_fifo_overflows', 0) or 0
+    )
+    p50, p95, p99, p999 = imu_latency_percentiles_ms(data_dir)
+    result['jitter_p50_ms'] = p50
+    result['jitter_p95_ms'] = p95
+    result['jitter_p99_ms'] = p99
+    result['jitter_p999_ms'] = p999
+    f_p50, f_p95, f_p99 = frame_jitter_percentiles_ns(data_dir)
+    result['frame_jitter_p50_ns'] = f_p50
+    result['frame_jitter_p95_ns'] = f_p95
+    result['frame_jitter_p99_ns'] = f_p99
+    for prefix, cam_id in (('camera', 0), ('lwir', 1)):
+        stats = camera_delta_stats(data_dir, cam_id=cam_id)
+        fill_camera_delta_fields(result, prefix, stats)
+    board = board_metrics(data_dir)
+    result['mean_cpu_percent'] = board['cpu_mean']
+    result['peak_cpu_percent'] = board['cpu_peak']
+    result['soc_temp_c'] = board['temp_mean']
+    result['soc_temp_peak_c'] = board['temp_peak']
+    result['cpu_scheduling_mode'] = (
+        (summary.get('cpu_scheduling') or {}).get('preset')
+    )
+    passed, failures, warnings = verify_session_result(data_dir)
+    result['verify_pass'] = passed
+    result['verify_failures'] = failures
+    result['verify_warnings'] = warnings
+    deficit = result.get('saved_frame_deficit')
+    if deficit != 0:
+        result['status'] = 'verify_frame_count'
+    elif not passed:
+        result['status'] = 'verify_failed'
+    elif drops or q_drops or result.get('sensors_dropped'):
+        result['status'] = 'verify_drops'
+    else:
+        result['status'] = 'ok'
+
+
+def _run_native_trial(result, config, stress=False, stress_workers=4):
+    """Execute one ablation trial using a native C++20 or Rust daemon."""
+    from edgesyncdaq.core.backend_dispatch import NativeDaemonProcess
+
+    backend = str(config.get('backend', 'cpp')).lower()
+    data_dir = Path(tempfile.mkdtemp(prefix=f'edgesyncdaq_{backend}_ablation_'))
+    state_dir = Path(tempfile.mkdtemp(prefix=f'edgesyncdaq_{backend}_state_'))
+    config = dict(config)
+    result['data_dir'] = str(data_dir.resolve())
+    stressor = None
+    sampler = None
+    stop_sampler = threading.Event()
+    rss_samples = []
+    try:
+        if stress:
+            stressor = Stressor(stress_workers, io=True)
+            stressor.start()
+        daemon = NativeDaemonProcess(
+            backend, config, state_dir=state_dir, data_dir=data_dir
+        )
+        t0 = time.monotonic()
+        daemon.start()
+        child = daemon.process
+
+        def _sample_rss():
+            while not stop_sampler.is_set():
+                if child is not None and child.poll() is None:
+                    value = _read_rss_mb(child.pid)
+                    if value is not None:
+                        rss_samples.append(value)
+                stop_sampler.wait(0.02)
+
+        sampler = threading.Thread(
+            target=_sample_rss, name='rss-sampler', daemon=True
+        )
+        sampler.start()
+        timeout = max(15.0, float(config.get('duration', 1.0)) + 30.0)
+        rc = daemon.wait(timeout=timeout)
+        elapsed = time.monotonic() - t0
+        stop_sampler.set()
+        sampler.join(timeout=2.0)
+        sampler = None
+        if rc != 0:
+            raise RuntimeError(
+                f'{backend} native daemon exited with status {rc}'
+            )
+        result['recording_seconds'] = elapsed
+        result['shutdown_seconds'] = 0.0
+        result['stress_workers'] = stress_workers if stress else 0
+        t_sync = time.monotonic()
+        sync_disks()
+        result['disk_sync_seconds'] = time.monotonic() - t_sync
+        result['disk_shutdown_seconds'] = result['disk_sync_seconds']
+        if rss_samples:
+            result['rss_mb'] = sum(rss_samples) / len(rss_samples)
+            result['peak_rss_mb'] = max(rss_samples)
+        apply_session_metrics(result, data_dir, elapsed, config)
+    except Exception as exc:
+        result['error'] = f'{type(exc).__name__}: {exc}'
+        result['status'] = 'failed'
+    finally:
+        stop_sampler.set()
+        if sampler is not None:
+            sampler.join(timeout=2.0)
+        if stressor is not None:
+            stressor.stop()
+        shutil.rmtree(state_dir, ignore_errors=True)
+    return result
+
+
+def _run_ros2_trial(result, config, trial, stress=False, stress_workers=4):
+    """Execute one ablation trial through the real ROS 2 rosbag2 bridge."""
+    result['backend'] = 'ros2'
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
+    from run_ros2_comparison import run_condition
+
+    if shutil.which('ros2') is None:
+        result['status'] = 'skipped'
+        result['error'] = 'ros2 CLI not installed on this host'
+        return result
+    check = subprocess.run(
+        [sys.executable, '-c', 'import rclpy, rosbag2_py'],
+        capture_output=True,
+        check=False,
+    )
+    if check.returncode != 0:
+        result['status'] = 'skipped'
+        result['error'] = 'ROS 2 Python packages are not installed'
+        return result
+    if config.get('hil_simulate'):
+        result['status'] = 'skipped'
+        result['error'] = (
+            'ROS 2 bridge does not support --hil simulation; '
+            'run ROS 2 trials on hardware without --hil'
+        )
+        return result
+
+    root = Path(tempfile.mkdtemp(prefix='edgesyncdaq_ros2_ablation_'))
+    results_dir = root / 'results'
+    data_root = root / 'data'
+    results_dir.mkdir(parents=True, exist_ok=True)
+    data_root.mkdir(parents=True, exist_ok=True)
+    result['data_dir'] = str(root)
+    condition = {
+        'name': 'ros2_sqlite3_reliable_none',
+        'system': 'ros2',
+        'storage': 'sqlite3',
+        'qos': 'reliable',
+        'compression': 'none',
+    }
+    stressor = None
+    try:
+        if stress:
+            stressor = Stressor(stress_workers, io=True)
+            stressor.start()
+        ros_duration = float(config.get('duration') or RUN_DURATION)
+        target_fps = float(config.get('cam1_fps_limit') or 30)
+        override = dict(config)
+        override['duration'] = ros_duration
+        row = run_condition(
+            condition, target_fps, trial, ros_duration,
+            data_root, results_dir, sys.executable,
+            config_override=override,
+        )
+        result['frame_storage'] = condition['storage']
+        result['recording_seconds'] = row.get('duration_s')
+        result['shutdown_seconds'] = row.get('flush_seconds')
+        result['disk_sync_seconds'] = row.get('disk_sync_seconds')
+        if result['shutdown_seconds'] is not None:
+            result['disk_shutdown_seconds'] = float(
+                result['shutdown_seconds']
+            ) + float(result['disk_sync_seconds'] or 0.0)
+        elapsed = max(ros_duration, 1e-6)
+        payload = row.get('payload_bytes')
+        if payload is not None:
+            result['total_bytes_saved'] = payload
+            result['total_mib_saved'] = payload / (1024.0 ** 2)
+            result['effective_output_mib_s'] = result['total_mib_saved'] / elapsed
+            result['sustained_write_mib_s'] = result['total_mib_saved'] / (
+                elapsed + float(result['disk_sync_seconds'] or 0.0)
+            )
+        result['mean_cpu_percent'] = row.get('cpu_mean_percent')
+        result['peak_cpu_percent'] = row.get('cpu_p95_percent')
+        result['rss_mb'] = row.get('rss_mean_mb')
+        result['peak_rss_mb'] = row.get('rss_max_mb')
+        result['soc_temp_c'] = row.get('soc_temp_mean_c')
+        result['soc_temp_peak_c'] = row.get('soc_temp_max_c')
+        published_m = row.get('published_basler_frames')
+        published_t = row.get('published_lwir_frames')
+        written_m = int(row.get('basler_frames') or 0)
+        written_t = int(row.get('lwir_frames') or 0)
+        result['frame_m_enqueued'] = int(published_m or written_m)
+        result['frame_t_enqueued'] = int(published_t or written_t)
+        result['frames_written_reported'] = written_m + written_t
+        result['frames_dropped'] = int(row.get('frames_dropped') or 0)
+        result['frames_queue_dropped'] = int(
+            row.get('frames_queue_dropped') or 0
+        )
+        attempted = (
+            int(result['frame_m_enqueued']) + int(result['frame_t_enqueued'])
+        )
+        result['drop_rate_percent'] = (
+            100.0 * (
+                result['frames_dropped'] + result['frames_queue_dropped']
+            ) / attempted
+            if attempted else 0.0
+        )
+        result['imu_hz'] = row.get('imu_mean_hz')
+        for field, key in (
+            ('jitter_p50_ms', 'imu_p50_jitter_ns'),
+            ('jitter_p95_ms', 'imu_p95_jitter_ns'),
+            ('jitter_p99_ms', 'imu_p99_jitter_ns'),
+            ('jitter_p999_ms', 'imu_p999_jitter_ns'),
+        ):
+            jitter_ns = row.get(key)
+            if jitter_ns is not None:
+                result[field] = float(jitter_ns) / 1e6
+        for field in (
+            'frame_jitter_p50_ns', 'frame_jitter_p95_ns',
+            'frame_jitter_p99_ns',
+        ):
+            value = row.get(field)
+            if value is not None:
+                result[field] = float(value)
+        result['sensors_dropped'] = int(row.get('sensors_dropped') or 0)
+        result['cam1_grab_failures'] = int(
+            row.get('cam1_grab_failures') or 0
+        )
+        result['stress_workers'] = stress_workers if stress else 0
+        status = str(row.get('status') or 'failed')
+        if status == 'ok':
+            result['status'] = 'ok'
+        elif status == 'skipped':
+            result['status'] = 'skipped'
+            result['error'] = str(row.get('error') or 'ROS 2 trial skipped')
+        else:
+            result['status'] = 'failed'
+            result['error'] = str(row.get('error') or 'ROS 2 trial failed')
+    except Exception as exc:
+        result['status'] = 'failed'
+        result['error'] = f'{type(exc).__name__}: {exc}'
+    finally:
+        if stressor is not None:
+            stressor.stop()
+    return result
+
+
+def run_one(trial, profile, variant, overrides, stress=False, stress_workers=4, hil=False):
     result = {field: None for field in FIELDS}
     result.update(
         timestamp_utc=datetime.now(timezone.utc).isoformat(),
@@ -518,6 +1033,95 @@ def run_one(trial, profile, variant, overrides, stress=False, stress_workers=4):
         config.setdefault('sensor_write_buffer_size', 1000)
     result['threads'] = config.get('num_frame_saver_threads')
     result['buffer_size'] = config.get('sensor_write_buffer_size')
+    backend = str(config.get('backend', 'python')).lower()
+    result['backend'] = backend
+    sched = config.get('cpu_scheduling') or {}
+    result['cpu_preset'] = (
+        sched.get('preset')
+        if isinstance(sched, dict) and sched.get('preset')
+        else 'hybrid_recommended'
+    )
+    result['frame_storage'] = config.get('frame_storage', 'directory')
+    if hil:
+        config['hil_simulate'] = True
+        if isinstance(config.get('cpu_scheduling'), dict):
+            config['cpu_scheduling'] = dict(config['cpu_scheduling'], mlock_ram=False)
+    if backend == 'ros2':
+        return _run_ros2_trial(
+            result, config, trial, stress=stress,
+            stress_workers=stress_workers,
+        )
+    if backend in {'cpp', 'rust'}:
+        if not hil:
+            # Native daemons use the baseline camera exposure and gain. The
+            # Python ablation baseline sets cam1_gain=0, which native
+            # settings validation rejects outside HIL mode.
+            config['cam1_exposure'] = 5000.0
+            config['cam1_gain'] = 10.0
+        return _run_native_trial(
+            result, config, stress=stress, stress_workers=stress_workers
+        )
+    if hil and backend == 'python':
+        from edgesyncdaq.core.config import CollectorConfig
+        from edgesyncdaq.core.hil_simulator import HILSimulator
+        data_dir = Path(tempfile.mkdtemp(prefix='edgesyncdaq_py_hil_'))
+        result['data_dir'] = str(data_dir.resolve())
+        duration = max(0.0, float(config.get('duration') or RUN_DURATION))
+        rss_samples = []
+        stop_sampler = threading.Event()
+
+        def _sample_hil_rss():
+            while not stop_sampler.is_set():
+                value = _read_rss_mb(os.getpid())
+                if value is not None:
+                    rss_samples.append(value)
+                stop_sampler.wait(0.02)
+
+        sampler = threading.Thread(
+            target=_sample_hil_rss, name='rss-sampler', daemon=True
+        )
+        sampler.start()
+        stressor = None
+        try:
+            if stress:
+                stressor = Stressor(stress_workers, io=True)
+                stressor.start()
+            t0_hil = time.monotonic()
+            # Match the native HIL 64x48 frame size and pace the run to the
+            # nominal duration so throughput metrics compare like for like.
+            HILSimulator(
+                data_dir,
+                CollectorConfig.from_dict(config),
+                overrides={'frame_width': 64, 'frame_height': 48},
+            ).run()
+            elapsed_hil = time.monotonic() - t0_hil
+            remaining = duration - elapsed_hil
+            if remaining > 0:
+                time.sleep(remaining)
+            elapsed_total = max(elapsed_hil, duration)
+            stop_sampler.set()
+            sampler.join(timeout=2.0)
+            if stressor is not None:
+                stressor.stop()
+                stressor = None
+            result['recording_seconds'] = elapsed_total
+            result['shutdown_seconds'] = 0.0
+            result['disk_sync_seconds'] = 0.0
+            result['disk_shutdown_seconds'] = 0.0
+            result['stress_workers'] = stress_workers if stress else 0
+            if rss_samples:
+                result['rss_mb'] = sum(rss_samples) / len(rss_samples)
+                result['peak_rss_mb'] = max(rss_samples)
+            apply_session_metrics(result, data_dir, elapsed_total, config)
+        except Exception as exc:
+            result['error'] = f'{type(exc).__name__}: {exc}'
+            result['status'] = 'failed'
+        finally:
+            stop_sampler.set()
+            sampler.join(timeout=2.0)
+            if stressor is not None:
+                stressor.stop()
+        return result
     collector = None
     snapshots = {'frame': [], 'sensor': []}
     t0 = None
@@ -539,6 +1143,10 @@ def run_one(trial, profile, variant, overrides, stress=False, stress_workers=4):
         base_diag = collector.get_diagnostics()
         root = Path(collector.data_dir)
         t0 = time.monotonic()
+        rss_samples = []
+        rss_start = _read_rss_mb(os.getpid())
+        if rss_start is not None:
+            rss_samples.append(rss_start)
         next_sample = t0 + SAMPLE_INTERVAL
         while True:
             now = time.monotonic()
@@ -546,9 +1154,18 @@ def run_one(trial, profile, variant, overrides, stress=False, stress_workers=4):
                 break
             if now >= next_sample:
                 sample_queue_sizes(collector, snapshots)
+                value = _read_rss_mb(os.getpid())
+                if value is not None:
+                    rss_samples.append(value)
                 next_sample += SAMPLE_INTERVAL
             else:
                 time.sleep(min(0.1, next_sample - now, RUN_DURATION - (now - t0)))
+        rss_end = _read_rss_mb(os.getpid())
+        if rss_end is not None:
+            rss_samples.append(rss_end)
+        if rss_samples:
+            result['rss_mb'] = sum(rss_samples) / len(rss_samples)
+            result['peak_rss_mb'] = max(rss_samples)
         result['recording_seconds'] = time.monotonic() - t0
         t_stop = time.monotonic()
         collector.stop_async()
@@ -643,39 +1260,50 @@ def run_one(trial, profile, variant, overrides, stress=False, stress_workers=4):
             if result['recording_seconds'] else None
         )
         result['imu_fifo_overflows'] = _delta('imu_fifo_overflows')
-        p50, p99, p999 = imu_latency_percentiles_ms(
+        p50, p95, p99, p999 = imu_latency_percentiles_ms(
             collector.data_dir, min_ts_ns=warm_end_ns
         )
         result['jitter_p50_ms'] = p50
+        result['jitter_p95_ms'] = p95
         result['jitter_p99_ms'] = p99
         result['jitter_p999_ms'] = p999
-        cam_stats = camera_delta_stats(
-            collector.data_dir, cam_id=0, min_ts_ns=warm_end_ns
-        ) or {}
-        result['camera_delta_mean_ns'] = cam_stats.get('mean')
-        result['camera_delta_std_ns'] = cam_stats.get('std')
-        result['camera_delta_std_raw_ns'] = cam_stats.get('std')
-        result['camera_delta_jitter_ns'] = cam_stats.get('jitter')
-        result['camera_delta_p99_ns'] = cam_stats.get('p99')
-        result['camera_delta_input_jitter_ns'] = cam_stats.get('input_jitter')
-        result['camera_delta_outlier_rate'] = cam_stats.get('outlier_rate')
-        lwir_stats = camera_delta_stats(
-            collector.data_dir, cam_id=1, min_ts_ns=warm_end_ns
-        ) or {}
-        result['lwir_delta_mean_ns'] = lwir_stats.get('mean')
-        result['lwir_delta_std_ns'] = lwir_stats.get('std')
-        result['lwir_delta_std_raw_ns'] = lwir_stats.get('std')
-        result['lwir_delta_jitter_ns'] = lwir_stats.get('jitter')
-        result['lwir_delta_p99_ns'] = lwir_stats.get('p99')
-        result['lwir_delta_input_jitter_ns'] = lwir_stats.get('input_jitter')
-        result['lwir_delta_outlier_rate'] = lwir_stats.get('outlier_rate')
+        f_p50, f_p95, f_p99 = frame_jitter_percentiles_ns(
+            collector.data_dir
+        )
+        result['frame_jitter_p50_ns'] = f_p50
+        result['frame_jitter_p95_ns'] = f_p95
+        result['frame_jitter_p99_ns'] = f_p99
+        fill_camera_delta_fields(
+            result, 'camera',
+            camera_delta_stats(
+                collector.data_dir, cam_id=0, min_ts_ns=warm_end_ns
+            ),
+        )
+        fill_camera_delta_fields(
+            result, 'lwir',
+            camera_delta_stats(
+                collector.data_dir, cam_id=1, min_ts_ns=warm_end_ns
+            ),
+        )
         result['cpu_scheduling_mode'] = (
             diag.get('cpu_scheduling', {}).get('mode')
         )
         result['stress_workers'] = stress_workers if stress else 0
+        board = board_metrics(collector.data_dir)
+        if result.get('mean_cpu_percent') is None:
+            result['mean_cpu_percent'] = board['cpu_mean']
+        result['peak_cpu_percent'] = board['cpu_peak']
+        result['soc_temp_c'] = board['temp_mean']
+        result['soc_temp_peak_c'] = board['temp_peak']
+        p_ok, p_fail, p_warn = verify_session_result(collector.data_dir)
+        result['verify_pass'] = p_ok
+        result['verify_failures'] = p_fail
+        result['verify_warnings'] = p_warn
         deficit = result['saved_frame_deficit']
         if deficit is not None and deficit != 0:
             result['status'] = 'verify_frame_count'
+        elif not p_ok:
+            result['status'] = 'verify_failed'
         elif (
             result['sensors_dropped']
             or result['cam1_grab_failures']
@@ -712,9 +1340,17 @@ def main():
     parser.add_argument(
         '--profile', default='frame-concurrency',
         choices=['frame-concurrency', 'imu-fifo', 'pin-threads',
-                 'sync-estimator', 'queue-bypass', 'all'],
+                 'sync-estimator', 'queue-bypass',
+                 'runtime-backend', 'cpu-pinning', 'storage-backend', 'all'],
         help='Architectural ablation profile to run',
     )
+    parser.add_argument('--hil', action='store_true',
+                        help='Run deterministic HIL simulation mode (no physical hardware needed)')
+    parser.add_argument('--native-backend', default='cpp',
+                        choices=['cpp', 'rust', 'both'],
+                        help='Native backend(s) for cpu-pinning and storage-backend profiles')
+    parser.add_argument('--cooldown', type=float, default=COOLDOWN_SECONDS,
+                        help='Seconds to wait between trials')
     parser.add_argument('--stress', action='store_true',
                         help='Run a background CPU/I/O stressor during each trial')
     parser.add_argument('--stress-workers', type=int, default=4,
@@ -747,13 +1383,14 @@ def main():
 
     profiles = (
         ['frame-concurrency', 'imu-fifo', 'pin-threads',
-         'sync-estimator', 'queue-bypass']
+         'sync-estimator', 'queue-bypass',
+         'runtime-backend', 'cpu-pinning', 'storage-backend']
         if args.profile == 'all' else [args.profile]
     )
     jobs = []
     rng = random.Random(args.seed)
     for profile in profiles:
-        variants = profile_variants(profile)
+        variants = profile_variants(profile, native_backend=args.native_backend)
         for _ in range(repetitions):
             for variant, overrides in variants:
                 jobs.append((profile, variant, overrides))
@@ -778,6 +1415,7 @@ def main():
             result = run_one(
                 index + 1, profile, variant, overrides,
                 stress=args.stress, stress_workers=args.stress_workers,
+                hil=args.hil,
             )
             writer.writerow(result)
             csv_out.flush()
@@ -791,12 +1429,14 @@ def main():
                     'Aborting: background threads remain alive; inspect saved files.'
                 )
             if index + 1 < len(jobs):
-                time.sleep(COOLDOWN_SECONDS)
-                if not wait_for_page_cache_settle():
-                    print(
-                        '  warning: Page Cache did not settle before next trial',
-                        flush=True,
-                    )
+                cooldown = max(0.0, float(args.cooldown))
+                if cooldown > 0:
+                    time.sleep(cooldown)
+                    if not wait_for_page_cache_settle():
+                        print(
+                            '  warning: Page Cache did not settle before next trial',
+                            flush=True,
+                        )
 
 
 if __name__ == '__main__':

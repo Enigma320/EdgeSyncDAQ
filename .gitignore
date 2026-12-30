@@ -5,12 +5,19 @@ __pycache__/
 *.pyd
 .pytest_cache/
 
-# Packaging
+# Packaging and native build output
 build/
 dist/
 *.egg-info/
 .venv/
 venv/
+src/native/rust/target/
+Testing/
+
+# Local editor and generated benchmark output
+.vscode/
+benchmarks/paper/
+benchmarks/results/native_ablation_*
 
 # Data and state
 data/

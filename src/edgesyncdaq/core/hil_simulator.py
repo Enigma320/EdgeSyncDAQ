@@ -155,16 +155,16 @@ class HILSimulator:
         if isinstance(config, HILSimulationConfig):
             hil = HILSimulationConfig(**config.to_dict())
         elif isinstance(config, CollectorConfig):
+            gps_rate = getattr(config, "gps_rate_hz", None)
+            if not gps_rate:
+                gps_rate = getattr(config, "target_gps_rate", 1)
             hil = HILSimulationConfig(
                 duration=float(config.duration if config.duration and config.duration > 0 else 10.0),
                 seed=int(getattr(config, "hil_seed", 12345)),
                 imu_rate_hz=float(getattr(config, "target_imu_rate", 1000)),
                 mag_rate_hz=float(getattr(config, "target_mag_rate", 100)),
                 bmp_rate_hz=float(getattr(config, "target_bmp_rate", 10)),
-                gps_rate_hz=float(
-                    getattr(config, "gps_rate_hz", 1)
-                    or getattr(config, "target_gps_rate", 1)
-                ),
+                gps_rate_hz=float(gps_rate),
                 camera_fps=float(
                     getattr(config, "cam1_fps_limit", None) or 30.0
                 ),
@@ -177,7 +177,12 @@ class HILSimulator:
             )
         elif isinstance(config, dict):
             known = {f.name for f in HILSimulationConfig.__dataclass_fields__.values()}
-            hil = HILSimulationConfig(**{k: v for k, v in config.items() if k in known})
+            options = {k: v for k, v in config.items() if k in known}
+            if options.get("gps_rate_hz") is None:
+                target = config.get("target_gps_rate")
+                if target is not None:
+                    options["gps_rate_hz"] = target
+            hil = HILSimulationConfig(**options)
         else:
             hil = HILSimulationConfig()
         if duration is not None:

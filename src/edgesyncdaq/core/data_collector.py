@@ -2,7 +2,10 @@ r"""Multi-threaded acquisition pipeline for cameras and sensors.
 
 The :class:`DataCollector` owns the hardware handlers, producer threads,
 save queues, diagnostics, and persistence layer. All timestamps use the
-:class:`~edgesyncdaq.utils.common.TimeKeeper` session clock.
+:class:`~edgesyncdaq.utils.common.TimeKeeper` session clock. Configuration is
+validated through :class:`~edgesyncdaq.core.config.CollectorConfig`. When
+``hil_simulate`` is true, the collector writes a deterministic synthetic
+session without opening hardware.
 """
 from __future__ import annotations
 
@@ -320,6 +323,9 @@ class DataCollector:
             hil_usb_stall_prob=_UNSET,
             hil_usb_stall_ms=_UNSET,
             hil_disk_latency_ms=_UNSET,
+            backend=_UNSET,
+            native_binary_path=_UNSET,
+            cpu_scheduling=_UNSET,
             *,
             config=None,
             ):
@@ -447,6 +453,9 @@ class DataCollector:
         if hil_usb_stall_prob is _UNSET: hil_usb_stall_prob = 0.0
         if hil_usb_stall_ms is _UNSET: hil_usb_stall_ms = 120.0
         if hil_disk_latency_ms is _UNSET: hil_disk_latency_ms = 0.5
+        if backend is _UNSET: backend = "python"
+        if native_binary_path is _UNSET: native_binary_path = None
+        if cpu_scheduling is _UNSET: cpu_scheduling = None
 
         # Optional camera_sync_mode maps onto the legacy per-camera flags.
         camera_sync_mode = str(camera_sync_mode or "auto").lower()
@@ -532,8 +541,8 @@ class DataCollector:
             elevate_imu_priority=elevate_imu_priority,
             pin_threads=pin_threads,
             monitoring_deque_size=monitoring_deque_size,
-            safe_mode=bool(safe_mode),
-            dry_run=bool(dry_run),
+            safe_mode=safe_mode,
+            dry_run=dry_run,
             gps_protocol=gps_protocol,
             gps_baudrate=gps_baudrate,
             gps_rate_hz=gps_rate_hz,
@@ -552,17 +561,25 @@ class DataCollector:
             offline_refine_method=offline_refine_method,
             offline_knot_interval_s=offline_knot_interval_s,
             offline_quantile=offline_quantile,
-            imu_calibration=bool(imu_calibration),
-            hil_simulate=bool(hil_simulate),
-            hil_seed=int(hil_seed),
-            hil_jitter_ns=int(hil_jitter_ns),
-            hil_clock_drift_ppm=float(hil_clock_drift_ppm),
-            hil_usb_stall_prob=float(hil_usb_stall_prob),
-            hil_usb_stall_ms=float(hil_usb_stall_ms),
-            hil_disk_latency_ms=float(hil_disk_latency_ms),
+            imu_calibration=imu_calibration,
+            hil_simulate=hil_simulate,
+            hil_seed=hil_seed,
+            hil_jitter_ns=hil_jitter_ns,
+            hil_clock_drift_ppm=hil_clock_drift_ppm,
+            hil_usb_stall_prob=hil_usb_stall_prob,
+            hil_usb_stall_ms=hil_usb_stall_ms,
+            hil_disk_latency_ms=hil_disk_latency_ms,
+            backend=backend,
+            native_binary_path=native_binary_path,
+            cpu_scheduling=cpu_scheduling,
         )
         self.config = cfg
 
+        self.backend = cfg.backend
+        self.native_binary_path = cfg.native_binary_path
+        self.cpu_scheduling = cfg.cpu_scheduling
+        self._scheduling_lock = threading.Lock()
+        self._applied_scheduling = {}
         self.gps_protocol = gps_protocol
         self.gps_baudrate = gps_baudrate
         self.gps_rate_hz = gps_rate_hz
@@ -722,8 +739,8 @@ class DataCollector:
         # Safe mode runs a hardware preflight check before any device opens.
         # The result is stored in the run manifest. Dry run counts frames
         # and sensors without writing payload files to disk.
-        self.safe_mode = bool(safe_mode)
-        self.dry_run = bool(dry_run)
+        self.safe_mode = bool(cfg.safe_mode)
+        self.dry_run = bool(cfg.dry_run)
         self.preflight_result = preflight_result
         self.config_snapshot = cfg.to_dict()
         self.config_snapshot["safe_mode"] = self.safe_mode
@@ -905,6 +922,11 @@ class DataCollector:
             jpeg_encoder=cfg.jpeg_encoder,
             shm_ring_slots=cfg.shm_ring_slots,
             num_frame_saver_threads=cfg.num_frame_saver_threads,
+            handler_scheduler=(
+                self._apply_handler_scheduling
+                if cfg.cpu_scheduling is not None
+                else None
+            ),
         )
 
     def _init_sync_estimators(self):
@@ -1125,6 +1147,10 @@ class DataCollector:
         """
         if not getattr(self, "_opened", False):
             self.open()
+        if getattr(self, "cpu_scheduling", None) is not None:
+            self._apply_handler_scheduling(
+                "state_ipc", threading.current_thread().name or "start"
+            )
         with self._stop_lock:
             if self.is_running or self._starting:
                 logger.warning("Data collector is already running or starting")
@@ -1797,10 +1823,64 @@ class DataCollector:
             ),
         }
 
+    def _handler_affinity(self, name):
+        r"""Return one handler affinity from the unified scheduling config.
+
+        Args:
+            name (str): One of the 12 handler names.
+
+        Returns:
+            HandlerAffinityConfig | None: Requested mapping, or ``None`` when
+            no unified scheduling config is present.
+        """
+        sched = getattr(self, "cpu_scheduling", None)
+        if sched is None:
+            return None
+        return getattr(sched, "handlers", {}).get(name)
+
+    def _apply_handler_scheduling(self, name, thread_name):
+        r"""Apply one handler mapping to the calling thread and record it.
+
+        Args:
+            name (str): One of the 12 handler names.
+            thread_name (str): Name of the thread that runs this handler.
+
+        Returns:
+            dict | None: Applied mapping result, or ``None`` when the handler
+            is not configured or no unified scheduling config is present.
+        """
+        affinity = self._handler_affinity(name)
+        if affinity is None:
+            return None
+        from ..utils.common import apply_current_thread_scheduling
+
+        result = apply_current_thread_scheduling(
+            affinity.cores, affinity.policy, affinity.priority
+        )
+        lock = getattr(self, "_scheduling_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._scheduling_lock = lock
+            self._applied_scheduling = {}
+        with lock:
+            entry = dict(result)
+            previous = self._applied_scheduling.get(name, {})
+            threads = set(previous.get("threads", []))
+            threads.add(str(thread_name))
+            entry["threads"] = sorted(threads)
+            self._applied_scheduling[name] = entry
+        return result
+
     def _cpu_scheduling_metadata(self):
-        r"""Describe the active CPU affinity and priority configuration."""
+        r"""Describe the active 12-handler CPU scheduling and applied map.
+
+        Returns:
+            dict: Legacy affinity keys used by existing checks, plus
+            ``preset``, ``mlock_ram``, ``spi0_shared_thread``, ``handlers``,
+            and ``applied`` when the unified scheduling config is present.
+        """
         pin = bool(getattr(self, "pin_threads", True))
-        return {
+        metadata = {
             "mode": (
                 "core_isolated" if pin else "default_cfs"
             ),
@@ -1815,6 +1895,22 @@ class DataCollector:
                 pin and getattr(self, "elevate_imu_priority", True)
             ),
         }
+        sched = getattr(self, "cpu_scheduling", None)
+        if sched is not None:
+            lock = getattr(self, "_scheduling_lock", None)
+            if lock is not None:
+                with lock:
+                    applied = dict(getattr(self, "_applied_scheduling", {}))
+            else:
+                applied = dict(getattr(self, "_applied_scheduling", {}))
+            metadata.update({
+                "preset": sched.preset,
+                "mlock_ram": bool(sched.mlock_ram),
+                "spi0_shared_thread": bool(sched.spi0_shared_thread),
+                "handlers": sched.to_dict().get("handlers", {}),
+                "applied": applied,
+            })
+        return metadata
 
     def _lwir_timestamp_metadata(self):
         r"""Describe how LWIR frame timestamps are made.
@@ -2195,14 +2291,47 @@ class DataCollector:
         "lwir_loop",
     )
 
-    def _thread_entry(self, name, target, *args):
-        r"""Apply optional CPU affinity and priority, then run the thread.
+    PYTHON_THREAD_HANDLERS = {
+        "imu_fifo": "imu",
+        "mag_loop": "mag",
+        "bmp_loop": "bmp",
+        "gps_loop": "gps",
+        "board_monitor_loop": "board",
+        "basler_loop": "basler_grab",
+        "lwir_loop": "lwir_grab",
+        "dsaver_sensor": "sensor_writer",
+        "state_ipc": "state_ipc",
+    }
 
-        When ``pin_threads`` is ``False``, no thread is pinned and all
-        threads use the default CFS scheduler. Affinity and priority calls
-        catch errors, so an unsupported or unprivileged system continues
-        without them.
+    def _thread_handler_name(self, name):
+        r"""Return the unified handler name for one Python thread name.
+
+        Args:
+            name (str): Thread name such as ``"imu_fifo"`` or
+                ``"dsaver_frame_0"``.
+
+        Returns:
+            str | None: Handler name, or ``None`` for an unknown thread.
         """
+        if name.startswith("dsaver_frame_"):
+            return "frame_writer"
+        return self.PYTHON_THREAD_HANDLERS.get(name)
+
+    def _thread_entry(self, name, target, *args):
+        r"""Apply CPU scheduling for the thread handler, then run the thread.
+
+        When the unified ``cpu_scheduling`` config is present, the thread
+        uses the mapping of its handler (one of the 12 names). Without it,
+        the legacy ``pin_threads``/``acquisition_cores``/``frame_saver_cores``
+        fields are used so older callers keep the same behavior. Affinity and
+        priority calls catch errors, so an unsupported or unprivileged system
+        continues without them.
+        """
+        if getattr(self, "cpu_scheduling", None) is not None:
+            handler = self._thread_handler_name(name)
+            if handler is not None:
+                self._apply_handler_scheduling(handler, name)
+            return target(*args)
         if getattr(self, "pin_threads", True):
             if name in self.ACQUISITION_THREADS:
                 cores = getattr(self, "acquisition_cores", (0, 1))

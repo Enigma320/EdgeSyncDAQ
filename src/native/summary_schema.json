@@ -1,0 +1,103 @@
+{
+  "schema_version": "edgesyncdaq.session.v2",
+  "top_level": [
+    "backend",
+    "config",
+    "cpu_scheduling",
+    "data_quality",
+    "dry_run",
+    "error_table",
+    "frames",
+    "hil_simulation",
+    "manifest",
+    "record",
+    "schema_version",
+    "sensors",
+    "temperature"
+  ],
+  "sections": {
+    "record": [
+      "duration_seconds",
+      "elapsed_time",
+      "end_timestamp",
+      "start_timestamp"
+    ],
+    "dry_run": [
+      "enabled",
+      "simulated"
+    ],
+    "frames": [
+      "basler_enqueued",
+      "basler_write_failures",
+      "basler_written",
+      "dropped",
+      "drain_dropped",
+      "queue_dropped",
+      "reconciliation",
+      "thermal_enqueued",
+      "thermal_write_failures",
+      "thermal_written"
+    ],
+    "frames.reconciliation": [
+      "enqueued",
+      "ok",
+      "unaccounted",
+      "written"
+    ],
+    "sensors": [
+      "bmp_count",
+      "board_count",
+      "gps_count",
+      "imu_count",
+      "imu_fifo_overflows",
+      "imu_partial_drain_bursts",
+      "mag_count"
+    ],
+    "temperature": [
+      "avg",
+      "end",
+      "start"
+    ],
+    "data_quality": [
+      "frames_drain_dropped",
+      "frames_dropped",
+      "frames_queue_dropped",
+      "sensors_dropped"
+    ],
+    "hil_simulation": [
+      "clock_drift_ppm",
+      "deterministic",
+      "disk_latency_ms",
+      "frame_storage",
+      "frames_dropped",
+      "frames_written",
+      "jitter_ns",
+      "seed",
+      "sensors_dropped",
+      "usb_stall_ms",
+      "usb_stall_prob",
+      "usb_stalls"
+    ],
+    "manifest": [
+      "config",
+      "data_dir",
+      "dry_run",
+      "hardware",
+      "preflight",
+      "schema_version",
+      "software",
+      "temperature"
+    ],
+    "manifest.software": [
+      "edgesyncdaq_version"
+    ],
+    "manifest.hardware": [
+      "backend",
+      "simulated"
+    ],
+    "manifest.preflight": [
+      "all_passed",
+      "results"
+    ]
+  }
+}

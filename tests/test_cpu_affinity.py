@@ -1,9 +1,18 @@
 """Unit tests for optional CPU affinity and thread priority."""
 
+import os
+import threading
 from unittest import mock
 
+import pytest
+
 from edgesyncdaq.core import data_collector as dc_module
+from edgesyncdaq.core.config import (
+    CPU_SCHEDULING_HANDLERS,
+    build_cpu_scheduling_preset,
+)
 from edgesyncdaq.core.data_collector import DataCollector
+from edgesyncdaq.utils.common import apply_current_thread_scheduling
 
 
 def make_collector(pin_threads=True):
@@ -134,3 +143,66 @@ def test_spawn_threads_wraps_targets_with_affinity_entry():
         assert t.kwargs["args"][0] == t.name
         assert t.kwargs["daemon"] is True
         assert t.started is True
+
+
+def test_cpu_scheduling_presets_are_not_noops():
+    presets = {
+        name: build_cpu_scheduling_preset(name).to_dict()["handlers"]
+        for name in ("unpinned", "subsystem", "hybrid_recommended", "pipeline")
+    }
+    for handlers in presets.values():
+        assert tuple(handlers.keys()) == CPU_SCHEDULING_HANDLERS
+        assert len(handlers) == 12
+    assert presets["unpinned"]["imu"]["cores"] == [0, 1, 2, 3]
+    assert presets["hybrid_recommended"]["imu"]["cores"] == [1]
+    assert presets["hybrid_recommended"]["basler_grab"]["cores"] == [2]
+    assert presets["pipeline"]["basler_grab"]["cores"] == [1]
+    assert presets["subsystem"]["basler_encode"]["cores"] == [2]
+    assert presets["hybrid_recommended"]["basler_encode"]["cores"] == [3]
+    assert presets["hybrid_recommended"] != presets["subsystem"]
+    assert presets["subsystem"] != presets["pipeline"]
+    assert presets["unpinned"] != presets["hybrid_recommended"]
+
+
+@pytest.mark.skipif(
+    not hasattr(os, "sched_getaffinity"),
+    reason="Linux CPU affinity API is not available",
+)
+def test_effective_affinity_masks_match_presets():
+    available = set(os.sched_getaffinity(0))
+    if not {0, 1, 2, 3}.issubset(available):
+        pytest.skip("CPU cores 0..3 are not available on this host")
+
+    def _run(affinity):
+        outcome = {}
+
+        def _worker():
+            outcome["applied"] = apply_current_thread_scheduling(
+                affinity.cores, affinity.policy, affinity.priority
+            )
+            outcome["mask"] = sorted(os.sched_getaffinity(0))
+
+        thread = threading.Thread(target=_worker)
+        thread.start()
+        thread.join(timeout=5.0)
+        assert not thread.is_alive()
+        return outcome
+
+    seen = {}
+    for preset in ("unpinned", "subsystem", "hybrid_recommended", "pipeline"):
+        config = build_cpu_scheduling_preset(preset)
+        seen[preset] = {}
+        for handler in ("imu", "basler_grab", "basler_encode", "sensor_writer"):
+            affinity = config.handlers[handler]
+            outcome = _run(affinity)
+            assert outcome["mask"] == sorted(affinity.cores)
+            seen[preset][handler] = tuple(outcome["mask"])
+    assert seen["unpinned"]["imu"] == (0, 1, 2, 3)
+    assert len(seen["unpinned"]["imu"]) > 1
+    assert seen["hybrid_recommended"]["imu"] == (1,)
+    assert seen["hybrid_recommended"]["basler_grab"] == (2,)
+    assert seen["pipeline"]["basler_grab"] == (1,)
+    assert seen["subsystem"]["basler_encode"] == (2,)
+    assert seen["hybrid_recommended"]["basler_encode"] == (3,)
+    assert seen["hybrid_recommended"] != seen["subsystem"]
+    assert seen["subsystem"] != seen["pipeline"]

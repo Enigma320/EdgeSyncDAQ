@@ -36,10 +36,16 @@ CURATED_METRICS = [
     "mean_enqueue_fps",
     "mean_write_fps",
     "mean_cpu_percent",
+    "peak_cpu_percent",
+    "rss_mb",
+    "soc_temp_c",
     "saved_frame_deficit",
     "shutdown_seconds",
     "imu_hz",
     "jitter_p99_ms",
+    "frame_jitter_p50_ns",
+    "frame_jitter_p95_ns",
+    "frame_jitter_p99_ns",
     "camera_delta_jitter_ns",
     "mean_frame_queue",
     "max_frame_queue",
@@ -56,14 +62,48 @@ DEFAULT_CONTROLS = {
     "pin-threads": "pin_threads=false",
     "queue-bypass": "queue_bypass",
     "frame-concurrency": "threads=2_buffer=1000",
+    "runtime-backend": "python",
+    "cpu-pinning": "unpinned",
+    "storage-backend": "directory",
+}
+
+METRIC_HEADINGS = {
+    "effective_output_mib_s": "Throughput (MiB/s)",
+    "sustained_write_mib_s": "Sustained write (MiB/s)",
+    "drop_rate_percent": "Drop rate (%)",
+    "mean_enqueue_fps": "Enqueue rate (frame/s)",
+    "mean_write_fps": "Write rate (frame/s)",
+    "mean_cpu_percent": "Mean CPU (%)",
+    "peak_cpu_percent": "Peak CPU (%)",
+    "rss_mb": "Mean RSS (MiB)",
+    "soc_temp_c": "SoC temperature (C)",
+    "saved_frame_deficit": "Frame deficit (frames)",
+    "shutdown_seconds": "Shutdown (s)",
+    "imu_hz": "IMU rate (Hz)",
+    "jitter_p99_ms": "IMU jitter p99 (ms)",
+    "frame_jitter_p50_ns": "Frame jitter p50 (ns)",
+    "frame_jitter_p95_ns": "Frame jitter p95 (ns)",
+    "frame_jitter_p99_ns": "Frame jitter p99 (ns)",
+    "camera_delta_jitter_ns": "Camera jitter (ns)",
+    "mean_frame_queue": "Mean frame queue (frames)",
+    "max_frame_queue": "Max frame queue (frames)",
+    "mean_sensor_queue": "Mean sensor queue (samples)",
+    "sensors_dropped": "Sensors dropped",
+    "imu_fifo_overflows": "IMU FIFO overflows",
 }
 
 LOWER_IS_BETTER = {
     "drop_rate_percent",
     "mean_cpu_percent",
+    "peak_cpu_percent",
+    "rss_mb",
+    "soc_temp_c",
     "saved_frame_deficit",
     "shutdown_seconds",
     "jitter_p99_ms",
+    "frame_jitter_p50_ns",
+    "frame_jitter_p95_ns",
+    "frame_jitter_p99_ns",
     "camera_delta_jitter_ns",
     "mean_frame_queue",
     "max_frame_queue",
@@ -316,6 +356,74 @@ def choose_metrics(rows: List[Dict[str, Any]], fields: List[str]) -> List[str]:
     return metrics
 
 
+def _resolve_control(
+    variant: str, default_control: Optional[str], by_variant: Dict[str, Any]
+) -> Optional[str]:
+    """Pick the matched control variant for one variant in a profile.
+
+    Supports plain controls (``unpinned``), colon groups
+    (``unpinned:cpp`` for ``pipeline:cpp``), and underscore groups
+    (``cpp_unpinned`` or ``unpinned_cpp``).
+    """
+    if default_control in by_variant:
+        return default_control if variant != default_control else None
+    if not default_control:
+        return None
+    candidates: List[str] = []
+    if ":" in variant:
+        group = variant.rsplit(":", 1)[1]
+        candidates.extend([
+            f"{default_control}:{group}", f"{group}:{default_control}",
+        ])
+    if "_" in variant:
+        prefix, _, suffix = variant.partition("_")
+        if prefix and prefix != default_control:
+            candidates.append(f"{prefix}_{default_control}")
+        if suffix and suffix != default_control:
+            candidates.append(f"{default_control}_{suffix}")
+    for candidate in candidates:
+        if candidate == variant:
+            # This variant is the matched control for its own group.
+            return None
+        if candidate in by_variant:
+            return candidate
+    available = sorted(v for v in by_variant if v != variant)
+    return available[0] if available else None
+
+
+def _append_comparison(
+    comparisons: List[Dict[str, Any]],
+    profile: str,
+    metric: str,
+    variant: str,
+    control: str,
+    by_variant: Dict[str, List[float]],
+) -> None:
+    values = by_variant[variant]
+    control_values = by_variant[control]
+    test = mann_whitney_u(values, control_values)
+    delta = cliffs_delta(values, control_values)
+    comparisons.append({
+        "profile": profile,
+        "metric": metric,
+        "variant": variant,
+        "control": control,
+        "n_variant": len(values),
+        "n_control": len(control_values),
+        "median_variant": median(values),
+        "median_control": median(control_values),
+        "cliffs_delta": delta,
+        "effect_size": effect_size_label(delta),
+        "p_raw": test["p"],
+        "u": test["u"],
+        "direction": (
+            "lower_is_better"
+            if metric in LOWER_IS_BETTER
+            else "higher_is_better"
+        ),
+    })
+
+
 def analyze(
     rows: List[Dict[str, Any]],
     metrics: Optional[Sequence[str]] = None,
@@ -371,38 +479,26 @@ def analyze(
                     "metric": metric,
                     **stats,
                 })
-            control = controls.get(profile)
-            if control not in by_variant:
-                available = [v for v in variants if v in by_variant]
-                control = available[0] if available else None
-            if control is None:
-                continue
-            control_values = by_variant[control]
+            # Direct C++20 vs Rust head-to-head comparison. Append it before
+            # the control comparisons so the Rust vs Python row stays last.
+            if (
+                profile == "runtime-backend"
+                and "rust" in by_variant
+                and "cpp" in by_variant
+            ):
+                _append_comparison(
+                    comparisons, profile, metric, "rust", "cpp", by_variant
+                )
+            default_control = controls.get(profile)
             for variant in variants:
-                if variant == control or variant not in by_variant:
+                if variant not in by_variant:
                     continue
-                values = by_variant[variant]
-                test = mann_whitney_u(values, control_values)
-                delta = cliffs_delta(values, control_values)
-                comparisons.append({
-                    "profile": profile,
-                    "metric": metric,
-                    "variant": variant,
-                    "control": control,
-                    "n_variant": len(values),
-                    "n_control": len(control_values),
-                    "median_variant": median(values),
-                    "median_control": median(control_values),
-                    "cliffs_delta": delta,
-                    "effect_size": effect_size_label(delta),
-                    "p_raw": test["p"],
-                    "u": test["u"],
-                    "direction": (
-                        "lower_is_better"
-                        if metric in LOWER_IS_BETTER
-                        else "higher_is_better"
-                    ),
-                })
+                control = _resolve_control(variant, default_control, by_variant)
+                if control is None:
+                    continue
+                _append_comparison(
+                    comparisons, profile, metric, variant, control, by_variant
+                )
 
     # Holm correction across all comparisons per metric.
     by_metric: Dict[str, List[int]] = {}
@@ -520,6 +616,70 @@ def write_tables(analysis: Dict[str, Any], output_dir: Path) -> None:
         "\n".join(comp_lines) + "\n", encoding="utf-8"
     )
 
+    # LaTeX camera-ready descriptive tables (booktabs format)
+    tex_specials = {
+        "\\": r"\textbackslash{}",
+        "_": r"\_",
+        "%": r"\%",
+        "&": r"\&",
+        "#": r"\#",
+        "$": r"\$",
+        "{": r"\{",
+        "}": r"\}",
+    }
+
+    def _tex_escape(text: str) -> str:
+        # Single pass so braces from earlier escapes are not escaped again.
+        return "".join(tex_specials.get(char, char) for char in str(text))
+
+    def _metric_heading(metric: str) -> str:
+        label = METRIC_HEADINGS.get(metric, metric.replace("_", " "))
+        return _tex_escape(label)
+
+    tex_lines: List[str] = [
+        r"% Auto-generated by benchmarks/paper_analysis.py",
+        r"% Requires \usepackage{booktabs}",
+        "",
+    ]
+    for profile in analysis["profiles"]:
+        profile_rows = [d for d in descriptors if d["profile"] == profile]
+        if not profile_rows:
+            continue
+        p_metrics = [m for m in analysis["metrics"] if any(d["metric"] == m for d in profile_rows)][:6]
+        variants = []
+        for row in profile_rows:
+            if row["variant"] not in variants:
+                variants.append(row["variant"])
+        lookup = {(d["variant"], d["metric"]): d for d in profile_rows}
+        col_spec = "l" + "r" * len(p_metrics)
+        tex_lines.append(r"\begin{table}[t]")
+        tex_lines.append(r"\centering")
+        tex_lines.append(
+            rf"\caption{{EdgeSyncDAQ ablation: {_tex_escape(profile)} "
+            rf"(median [95\% CI]).}}"
+        )
+        tex_lines.append(
+            rf"\label{{tab:ablation_{profile.replace('-', '_')}}}"
+        )
+        tex_lines.append(r"\begin{tabular}{" + col_spec + "}")
+        tex_lines.append(r"\toprule")
+        tex_lines.append("Variant & " + " & ".join(_metric_heading(m) for m in p_metrics) + r" \\")
+        tex_lines.append(r"\midrule")
+        for variant in variants:
+            cells = []
+            for metric in p_metrics:
+                d = lookup.get((variant, metric))
+                if d is None:
+                    cells.append("n/a")
+                else:
+                    cells.append(f"{_fmt(d['median'], 2)} [{_fmt(d['ci_low'], 2)}, {_fmt(d['ci_high'], 2)}]")
+            tex_lines.append(_tex_escape(variant) + " & " + " & ".join(cells) + r" \\")
+        tex_lines.append(r"\bottomrule")
+        tex_lines.append(r"\end{tabular}")
+        tex_lines.append(r"\end{table}")
+        tex_lines.append("")
+    (output_dir / "paper_tables.tex").write_text("\n".join(tex_lines), encoding="utf-8")
+
 
 def write_figures(analysis: Dict[str, Any], output_dir: Path) -> List[str]:
     try:
@@ -554,8 +714,16 @@ def write_figures(analysis: Dict[str, Any], output_dir: Path) -> List[str]:
                 continue
             variants = [d["variant"] for d in prows]
             medians = [d["median"] for d in prows]
-            lows = [d["median"] - d["ci_low"] for d in prows]
-            highs = [d["ci_high"] - d["median"] for d in prows]
+            lows = [
+                max(0.0, d["median"] - d["ci_low"])
+                if math.isfinite(d["median"] - d["ci_low"]) else 0.0
+                for d in prows
+            ]
+            highs = [
+                max(0.0, d["ci_high"] - d["median"])
+                if math.isfinite(d["ci_high"] - d["median"]) else 0.0
+                for d in prows
+            ]
             x = np.arange(len(variants))
             ax.bar(x, medians, color="#4C78A8")
             ax.errorbar(
@@ -563,13 +731,15 @@ def write_figures(analysis: Dict[str, Any], output_dir: Path) -> List[str]:
                 ecolor="#222222", capsize=3, linewidth=1.2,
             )
             ax.set_xticks(x)
-            ax.set_xticklabels(variants, rotation=35, ha="right", fontsize=7)
+            ax.set_xticklabels(variants, rotation=45, ha="right", fontsize=7)
             ax.set_title(profile, fontsize=9)
-            ax.set_ylabel(metric, fontsize=8)
+            ax.set_ylabel(METRIC_HEADINGS.get(metric, metric), fontsize=8)
             ax.tick_params(axis="y", labelsize=7)
             ax.grid(axis="y", alpha=0.25)
         fig.suptitle(
-            f"{metric} (median and bootstrap 95% CI)", fontsize=10
+            f"{METRIC_HEADINGS.get(metric, metric)} "
+            "(median and bootstrap 95% CI)",
+            fontsize=10,
         )
         fig.tight_layout(rect=(0, 0, 1, 0.93))
         safe_metric = "".join(

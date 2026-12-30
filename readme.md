@@ -20,7 +20,10 @@
 - **Decoupled Persistence Layer (`DataWriter`):** Mitigates Raspberry Pi SD card I/O limits through zero-flush memory-buffered batch writes (relying on the Linux Page Cache; default `sensor_write_buffer_size` = 1,000 samples per write) for scalar sensors and a configurable multi-threaded worker pool (`num_frame_saver_threads`, `frame_writer_batch_size`) for JPEG/NumPy frame persistence. Supports synchronous queue-bypass modes for controlled ablation studies.
 - **Real-Time Diagnostics & Automated Post-Processing:** `DiagnosticsManager` tracks per-second enqueue/write FPS, queue depths, CPU utilization, SoC temperature, and clock-offset outliers; `PostProcessor` automatically computes clock-delta statistics and writes an atomic `record_summary.json` upon completion.
 - **Decoupled Daemon, Systemd Auto-Start & Web Control UI:** Runs the acquisition pipeline in a persistent background daemon (`collector_daemon.py`) controlled remotely through a Streamlit web interface (`app.py`) via atomic, file-locked IPC (`StateManager`), with built-in `systemd` boot auto-start controls.
-- **Automated Factorial Ablation & Plotting Suite:** Includes randomized, multi-repetition ablation runners (`run_ablation.py`) with disk-integrity verification and headless heatmap generators (`plot_ablation.py`).
+- **Automated Factorial Ablation & Plotting Suite:** Includes randomized, multi-repetition ablation runners (`run_ablation.py`) with disk-integrity verification, headless heatmap generators (`plot_ablation.py`), and paper table/figure generators (`paper_analysis.py`).
+- **Native C++20 and Rust Backends:** Two native daemons (`edgesyncdaqd` in C++20 and `edgesyncdaq-rs` in Rust 2021) implement the same 12 handoff stages as the Python collector. Select them with `backend` in the settings or `--backend` on the CLI.
+- **12-Handler CPU Scheduling:** Maps `board`, `state_ipc`, `imu`, `mag`, `bmp`, `gps`, `basler_grab`, `lwir_grab`, `basler_encode`, `lwir_encode`, `sensor_writer`, and `frame_writer` to CPU cores and scheduler policies. Presets: `unpinned`, `subsystem`, `hybrid_recommended`, `pipeline`, and `custom`.
+- **Deterministic HIL Mode:** Runs full sessions without physical hardware for CI, audits, and ablations. Control it with `hil_simulate` and the `hil_*` settings.
 
 ---
 
@@ -89,52 +92,76 @@ EdgeSyncDAQ/
 ├── CHANGELOG.md
 ├── LICENSE
 ├── app.py                               # Streamlit Web UI (Control Panel, Live Dashboard, History, System Info)
-├── collector_daemon.py                  # Persistent background DAQ daemon (--config, --stop)
-├── collect.py                           # CLI entrypoint (standalone or --daemon mode)
-├── prepare_daq.py                       # Keeps collector_daemon.log to its newest 5000 lines before a run
+├── collector_daemon.py                  # Persistent background DAQ daemon (--config, --stop, --backend, --cpu-preset)
+├── collect.py                           # CLI entrypoint (standalone or --daemon mode, --backend, --cpu-preset)
+├── prepare_daq.py                       # Trims the daemon log and builds native backends (--build-cpp, --build-rust, --setcap)
 ├── live_demo.py                         # Live viewer: camera frames, tabbed sensor plots, --minimal mode
 ├── docs/                                # Sphinx API documentation
 │   ├── conf.py
 │   ├── index.rst
 │   ├── api.rst
+│   ├── measurements.rst                 # Measurement, estimator, and scheduler semantics
 │   └── Makefile
 ├── benchmarks/                          # Unified benchmarking suite
 │   ├── README.md                        # How to run the suite
 │   ├── run_ablation.py                  # Randomized, multi-trial ablation runner with disk verification
 │   ├── plot_ablation.py                 # Headless Matplotlib heatmap & summary generator
+│   ├── paper_analysis.py                # Paper tables, comparisons, and figures
 │   ├── results/                         # Ablation CSV and JSONL results
-│   └── plots/                           # Generated heatmaps and summary statistics
+│   ├── plots/                           # Generated heatmaps and summary statistics
+│   └── paper/                           # Generated paper tables, figures, and manifest
 ├── scripts/                             # Helper tools
 │   └── fix_thermal_camera.sh            # Raspberry Pi UVC driver reset helper
 ├── src/
-│   └── edgesyncdaq/
-│       ├── __init__.py                  # Package exports and version
-│       ├── _version.py                  # Single source of truth for __version__
-│       ├── core/
-│       │   ├── data_collector.py        # Central multi-threaded pipeline orchestrator
-│       │   ├── data_writer.py           # Async batched & sync ablation persistence layer
-│       │   ├── diagnostics.py           # Real-time rate, queue, thermal, and CPU telemetry
-│       │   ├── post_processor.py        # Post-run clock-delta statistics & summary writer
-│       │   ├── state_manager.py         # Atomic file-based IPC between UI and daemon
-│       │   └── hardware/
-│       │       ├── camera_handler.py    # Basler Pylon SDK driver, clock sync & auto-exposure
-│       │       ├── lwir_handler.py      # LWIR thermal OpenCV V4L2 driver & clock sync
-│       │       ├── lwir_handler_v4l2.py # Native linuxpy V4L2 buffer-timestamp LWIR driver
-│       │       ├── sensor_handler.py    # Low-level SPI driver (MPU-9250 FIFO/direct, AK8963, BMP280)
-│       │       ├── gps_handler.py       # Serial UART NMEA GGA reader
-│       │       └── board_handler.py     # Raspberry Pi SoC temperature & CPU monitor
-│       └── utils/
-│           ├── common.py                # TimeKeeper, MovingAverageWithOutlierRejection, helpers
-│           ├── file_lock.py             # Cross-process sidecar flock & POSIX atomic JSON I/O
-│           ├── sensory.py               # Pylon exposure/gain & camera availability utilities
-│           └── force_release.py         # Emergency USB/process reset for locked Basler cameras
-├── tests/                               # Unit tests (no hardware needed)
+│   ├── edgesyncdaq/
+│   │   ├── __init__.py                  # Package exports and version
+│   │   ├── _version.py                  # Single source of truth for __version__
+│   │   ├── dataset.py                   # Session loader and MCAP/HDF5/Parquet exporters
+│   │   ├── verify.py                    # Dataset quality audit and `edgesyncdaq verify` command
+│   │   ├── core/
+│   │   │   ├── backend_dispatch.py      # Launcher for the C++20 and Rust daemons
+│   │   │   ├── config.py                # Typed CollectorConfig, 12 handlers, 5 CPU presets
+│   │   │   ├── data_collector.py        # Central multi-threaded pipeline orchestrator
+│   │   │   ├── data_writer.py           # Async batched & sync ablation persistence layer
+│   │   │   ├── diagnostics.py           # Real-time rate, queue, thermal, and CPU telemetry
+│   │   │   ├── frame_storage.py         # Directory, blob, tar, and MCAP frame stores
+│   │   │   ├── gc_controller.py         # GC pause control and event recording
+│   │   │   ├── hil_simulator.py         # Deterministic hardware-in-the-loop simulator
+│   │   │   ├── imu_calibration.py       # Offline IMU bias and thermal-drift calibration
+│   │   │   ├── manifest.py              # Reproducible run manifest
+│   │   │   ├── offline_refine.py        # Offline camera timestamp refinement
+│   │   │   ├── post_processor.py        # Post-run clock-delta statistics & summary writer
+│   │   │   ├── preflight.py             # Preflight hardware and capacity checks
+│   │   │   ├── state_manager.py         # Atomic file-based IPC between UI and daemon
+│   │   │   └── hardware/
+│   │   │       ├── camera_handler.py    # Basler Pylon SDK driver, clock sync & auto-exposure
+│   │   │       ├── lwir_handler.py      # LWIR thermal OpenCV V4L2 driver & clock sync
+│   │   │       ├── lwir_handler_v4l2.py # Native linuxpy V4L2 buffer-timestamp LWIR driver
+│   │   │       ├── sensor_handler.py    # Low-level SPI driver (MPU-9250 FIFO/direct, AK8963, BMP280)
+│   │   │       ├── gps_handler.py       # Serial UART NMEA/UBX reader
+│   │   │       ├── ubx_protocol.py      # Pure-Python UBX frame builder, checksum, and NAV-PVT parser
+│   │   │       └── board_handler.py     # Raspberry Pi SoC temperature & CPU monitor
+│   │   └── utils/
+│   │       ├── common.py                # TimeKeeper, MovingAverageWithOutlierRejection, helpers
+│   │       ├── connectivity_check.py    # Sequential hardware connectivity diagnostics
+│   │       ├── file_lock.py             # Cross-process sidecar flock & POSIX atomic JSON I/O
+│   │       ├── process_check.py         # Stale PID identity check
+│   │       ├── sensory.py               # Pylon exposure/gain & camera availability utilities
+│   │       ├── session_reader.py        # Shared session CSV and frame readers
+│   │       ├── structured_log.py        # JSON-lines structured logging
+│   │       └── force_release.py         # Emergency USB/process reset for locked Basler cameras
+│   └── native/
+│       ├── cpp/                         # C++20 daemon (edgesyncdaqd), CMake, tests, ASAN/UBSAN/TSAN options
+│       └── rust/                        # Rust 2021 daemon (edgesyncdaq-rs), Cargo, Pylon C-ABI shim
+├── tests/                               # Unit and integration tests
 └── state/                               # Runtime IPC state (local, not tracked)
-    ├── collector_settings.json          # Default acquisition & ablation configuration
+    ├── collector_settings.json          # Default acquisition, backend, and CPU scheduling configuration
+    ├── native_config.json               # Last expanded config sent to a native daemon
     ├── collector_state.json             # Live daemon telemetry & status IPC file
     ├── collector_pid.txt                # Active daemon process ID
     ├── run_history.json                 # Historical session metadata (last 50 runs)
-    └── commands/                        # Queued IPC command files (start/stop)
+    ├── commands/                        # Queued IPC command files (start/stop)
+    └── native/<session>/                # Private per-run state/commands for native daemons
 ```
 
 ---
@@ -198,6 +225,10 @@ python3 collect.py 60
 
 # Trigger a 120-second recording via the background daemon
 python3 collect.py 120 --daemon
+
+# Use a native backend and a CPU scheduling preset
+python3 collect.py 60 --backend cpp --cpu-preset hybrid_recommended
+python3 collect.py 60 --backend rust --cpu-preset pipeline
 
 # Stop an active daemon recording
 python3 collect.py --stop
@@ -272,9 +303,84 @@ Parameters are configured via `state/collector_settings.json` or directly in the
   "cam2_offset_avg_size": 200,
   "cam2_calibration_frames": 10,
   "use_cam1_outlier_rejection": true,
-  "use_cam2_outlier_rejection": true
+  "use_cam2_outlier_rejection": true,
+  "backend": "python",
+  "native_binary_path": null,
+  "cpu_scheduling": {
+    "preset": "hybrid_recommended",
+    "mlock_ram": true,
+    "spi0_shared_thread": true
+  },
+  "hil_simulate": false,
+  "hil_seed": 12345,
+  "hil_jitter_ns": 50000,
+  "hil_clock_drift_ppm": 5.0,
+  "hil_usb_stall_prob": 0.0,
+  "hil_usb_stall_ms": 120.0,
+  "hil_disk_latency_ms": 0.5
 }
 ```
+
+The Streamlit UI also exposes the same settings in the **Native Backend &
+CPU Scheduling** and **HIL Simulation** panels.
+
+### Native Backends and CPU Scheduling
+
+`backend` selects `python` (default), `cpp`, or `rust`. The native daemons
+receive the same validated configuration. `backend_dispatch.py` writes the
+expanded config to the public `state/native_config.json` and starts the binary
+with a private native state folder:
+
+```text
+<binary> --config state/native_config.json --state-dir state/native/<session> --data-dir <session> [--hil]
+```
+
+Native PID, state, commands, and history live in that private folder, so they
+cannot collide with the Python daemon's public files. Stop requests are sent
+as a `stop` command file; SIGTERM/kill is only a fallback. Unsupported native
+settings are rejected before launch (including non-default HIL jitter, clock
+drift, USB stall, and disk latency values, which the native daemons do not
+simulate), and `safe_mode` runs the Python preflight before a native HIL-off
+start. After a successful run, Python adds one public history record from
+`record_summary.json`.
+
+WSL note: on Windows, `backend_dispatch.py` wraps a Linux ELF native binary
+with `wsl.exe` and converts path arguments to `/mnt/<drive>` paths. This
+wrapper applies only to ELF binaries. A SIGTERM sent to `wsl.exe` may not
+reach the Linux daemon, so the launcher writes a `stop` command file into the
+private native state folder before it falls back to signals. Keep the daemon
+state folder until the process exits so that clean stop can work.
+
+Build the native daemons before you select them:
+
+```bash
+python3 prepare_daq.py --build-cpp     # CMake Release build -> src/native/cpp/build/edgesyncdaqd
+python3 prepare_daq.py --build-rust    # Cargo Release build -> src/native/rust/target/release/edgesyncdaq-rs
+python3 prepare_daq.py --build-all
+python3 prepare_daq.py --setcap --binary path/to/edgesyncdaqd  # optional cap_sys_nice, cap_ipc_lock
+```
+
+`native_binary_path` overrides the default binary path. `cpu_scheduling`
+accepts `mlock_ram`, `spi0_shared_thread`, and a `handlers` map for custom
+per-handler cores, policy (`OTHER`, `FIFO`, `RR`), and priority. The five
+presets are:
+
+| Preset | Intent |
+| :--- | :--- |
+| `unpinned` | All 12 handlers may run on cores 0–3 with `SCHED_OTHER`. |
+| `subsystem` | Sensors on core 1, cameras on core 2, writers on core 3. |
+| `hybrid_recommended` | Default. Sensors on core 1, grab threads on core 2, encode/writers on core 3. |
+| `pipeline` | Sensors and grab threads share core 1; encode on core 2; writers on core 3. |
+| `custom` | Start from `hybrid_recommended` and override selected handlers. |
+
+All 12 handlers run on separate threads in the native backends: `imu`, `mag`,
+and `bmp` share one SPI0 bus behind a mutex; `basler_encode` and
+`lwir_encode` each own an encoder; and `frame_writer` and `sensor_writer`
+write independently. Python maps its worker threads to the same handlers.
+`record_summary.json` reports the configured mapping plus an `applied` map
+under `cpu_scheduling`. Each applied entry records `cores`, `policy`,
+`priority`, `effective_policy`, `affinity_applied`, `realtime_applied`,
+`fallback`, and the thread names that used the mapping.
 
 ---
 
@@ -345,6 +451,22 @@ python3 benchmarks/run_ablation.py --profile pin-threads --stress
 
 # Generate high-DPI heatmaps and summary statistics into benchmarks/plots/
 python3 benchmarks/plot_ablation.py
+```
+
+The runner also supports native and storage profiles. Use `--hil` for deterministic runs without physical hardware, and `--native-backend both` to compare both native daemons:
+
+```bash
+# Runtime backend comparison: python, cpp, rust
+python3 benchmarks/run_ablation.py --profile runtime-backend --duration 0.5 --repetitions 3 --hil
+
+# CPU scheduling ablation across all 5 presets on both native backends
+python3 benchmarks/run_ablation.py --profile cpu-pinning --native-backend both --duration 0.5 --repetitions 3 --hil
+
+# Storage backend comparison: directory and blob on both native backends
+python3 benchmarks/run_ablation.py --profile storage-backend --native-backend both --duration 0.5 --repetitions 3 --hil
+
+# Paper tables, comparisons, and figures from all results
+python3 benchmarks/paper_analysis.py
 ```
 
 All runners, plotting scripts and results are in the `benchmarks/` folder. See `benchmarks/README.md`.
